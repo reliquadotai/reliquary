@@ -475,42 +475,6 @@ def test_a_skip_whose_swap_never_settles_is_a_503(walk, fake_r2, seeded_job):
 # --------------------------------------------------------------------------
 
 
-def test_a_submission_signature_is_refused_as_a_skip_and_vice_versa(fake_r2, seeded_job):
-    bt = pytest.importorskip("bittensor")
-    from reliquary.protocol.signatures import (
-        sign_corpus_skip,
-        sign_corpus_submission,
-        verify_corpus_signature,
-        verify_corpus_skip_signature,
-    )
-
-    keypair = bt.Keypair.create_from_mnemonic(bt.Keypair.generate_mnemonic())
-    wallet = SimpleNamespace(hotkey=keypair)
-    hotkey = keypair.ss58_address
-    job = _declare(fake_r2)
-    index = job_walk_index(job, hotkey, 0)
-    _seed(fake_r2, JOB, slots={index: 1})
-    client = _client(_router(seeded_job, verify_signature=verify_corpus_signature,
-                             verify_skip_signature=verify_corpus_skip_signature))
-
-    submission = _submission(job, hotkey=hotkey, signature="00").model_dump()
-    submission["signature"] = sign_corpus_submission(wallet, dict(submission, signature=""))
-    skip = _skip_body(job, hotkey=hotkey, signature="00")
-
-    replayed = client.post("/corpus/skip", json=dict(skip, signature=submission["signature"]))
-    assert replayed.json()["reason"] == "bad_signature"
-
-    skip["signature"] = sign_corpus_skip(wallet, skip)
-    as_submission = client.post("/corpus/submit", json=dict(submission, signature=skip["signature"]))
-    assert as_submission.json()["reason"] == "bad_signature"
-    assert _ledger(fake_r2)["cursors"] == {}
-
-    assert client.post("/corpus/skip", json=skip).json()["skipped"] is True
-    # A resend of the same signed skip is stale, not a second step.
-    assert client.post("/corpus/skip", json=skip).json()["reason"] == "bad_cursor"
-    assert _ledger(fake_r2)["cursors"] == {hotkey: 1}
-
-
 # --------------------------------------------------------------------------
 # old miners
 # --------------------------------------------------------------------------

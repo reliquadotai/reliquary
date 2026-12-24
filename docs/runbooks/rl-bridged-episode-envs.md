@@ -84,34 +84,14 @@ A catalogue env whose name is also an installed env is refused. A bridged env ne
 
 ## 4. Mining it
 
-Miners need no code for a catalogue env either. `reliquary mine-episodes --episode-envs <name>` accepts the
-name of an env the order's catalogue describes. When the stack is built, the miner reads the announcement and
-builds the same task source as the validator, from the same catalogue, over its own install of the env
-package. It refuses to start (exit 4) when:
-
-- the installed identity is not the order's `episode.env_package`;
-- the installed lock is not the catalogue's `image_lock_sha256`;
-- the announcement does not name the env.
-
-So a miner installs exactly the pinned wheel (`pip install --no-deps`) and the reliquary-sandbox bridge. The
-legacy `mine` command never mines these envs and refuses their names.
-
-An env added to a running run (a schedule row carrying `added`) is mined the same way, from the row's
-catalogue. The miner binds its prompts once, when its stack is built, so:
-
-1. wait until the announcement names the new env;
-2. install its pinned package;
-3. add its name to `--episode-envs` and restart the miner.
-
-One miner engine serves only envs whose episode caps (`max_episode_tokens`, `max_tokens_per_turn`) are equal.
-An added env whose caps differ from a launch env's is refused beside it at start: mine it with a miner process
-of its own (`--episode-envs <added env>` alone, on its own `--generate-port`).
+Miners no longer play episodes: `mine-episodes` is removed (phase 4, 2026-12). Episodes are played on our side and
+each turn is a job of the base's market ([base-market-agentic.md](base-market-agentic.md)).
 
 ## 5. Adding it to a running run
 
 The steps (gateways and pre-pull first, install and allowlist, the conformance gate, `add`, the miners'
 restart, `set --active`), the waiting status and the automatic switch-off are in "Operating multi-turn RL
-capacity (phase 2)" of `docs/next-rl-run-decisions.md`. The conformance report must be a gate of exactly this
+capacity (phase 2)" of `docs/archive/next-rl-run-decisions.md`. The conformance report must be a gate of exactly this
 env under the catalogue's image lock: it records `image_lock_sha256`, and the validator refuses a report whose
 lock is not the catalogue's, or that names none.
 

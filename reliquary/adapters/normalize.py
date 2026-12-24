@@ -9,7 +9,7 @@ from pathlib import Path
 
 from safetensors.torch import load_file, save
 
-from reliquary.adapters.validate import AdapterRefused, read_config, weights_path
+from reliquary.adapters.validate import AdapterRefused, peft_key, read_config, weights_path
 from reliquary.models.spec import Family
 
 
@@ -22,12 +22,13 @@ def _member(name: str, data: bytes) -> tuple[tarfile.TarInfo, io.BytesIO]:
 
 
 def normalize_adapter(adapter_dir: Path, *, family: Family) -> tuple[bytes, str]:
-    """Tar bytes (sorted members, mtime 0, bf16 weights) and their sha256. Qwen4 ships in published form, no fusion."""
+    """Tar bytes (sorted members, mtime 0, bf16 weights, PEFT tensor names) and their sha256.
+    Qwen4 ships in published form, no fusion."""
     if not family.lora_published_vllm_form:
         raise AdapterRefused("family not served")
     adapter_dir = Path(adapter_dir)
     cfg = read_config(adapter_dir)
-    tensors = load_file(str(weights_path(adapter_dir)))
+    tensors = {peft_key(k): t for k, t in load_file(str(weights_path(adapter_dir))).items()}
     buf = io.BytesIO()
     weights = save({k: tensors[k].bfloat16().contiguous() for k in sorted(tensors)})
     config = json.dumps(cfg, sort_keys=True, indent=1).encode()

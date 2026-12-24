@@ -22,11 +22,8 @@ old task and waits for its open leases to end before it goes.
 """
 from __future__ import annotations
 
-import asyncio
-import contextlib
 import logging
 import re
-import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import Any
 
@@ -169,14 +166,6 @@ def _best(tasks: list[dict], *, served_envs, asks, model, current, excluded,
     return best
 
 
-def choose_task(tasks: list[dict], *, served_envs: set[str], asks: Mapping[str, float],
-                model: Mapping[str, Any] | None = None, current: str | None = None,
-                excluded: Iterable[str] = ()) -> str | None:
-    """The best paying task this engine (``model``) can play, ``excluded`` aside."""
-    best = _best(tasks, served_envs=served_envs, asks=asks, model=model, current=current, excluded=set(excluded))
-    return None if best is None else best[1]
-
-
 class ModelFingerprint:
     """The engine's model, as the first checkpoint index it syncs names it: the SHA-256 of its config and tokenizer
     files. A later index (another task's) matches only with the same files."""
@@ -202,29 +191,6 @@ class ModelFingerprint:
 
 class TaskListUnavailable(Exception):
     pass
-
-
-async def fetch_own_view(client, validator_url: str, hotkey: str, task_id: str) -> Mapping[str, Any] | None:
-    """``GET {task}/auction?hotkey=``: this hotkey's view of the task (its own contracts), None when unreadable."""
-    response = await client.get(validator_url.rstrip("/") + task_prefix(task_id) + "/auction",
-                                params={"hotkey": hotkey})
-    if response.status_code != 200:
-        return None
-    body = response.json()
-    return body if isinstance(body, Mapping) else None
-
-
-async def fetch_tasks(client, validator_url: str) -> list[dict] | None:
-    """``GET /rl/tasks``; None when the validator has no such route (an old validator: bare ``/rl``)."""
-    response = await client.get(validator_url.rstrip("/") + "/rl/tasks")
-    if response.status_code == 404:
-        return None
-    if response.status_code != 200:
-        raise TaskListUnavailable(str(response.status_code))
-    body = response.json()
-    if not isinstance(body, list):
-        raise TaskListUnavailable("not a list")
-    return body
 
 
 class TaskChooser:
@@ -313,65 +279,5 @@ class TaskChooser:
         return current
 
 
-async def mine_until_moved(miner, chooser: TaskChooser, current: str | None, *, period_s: float | None = None,
-                           signal_min_s: float | None = None, idle_poll_s: float | None = None,
-                           vet: Callable[[str | None], Awaitable[bool | None]] | None = None,
-                           clock: Callable[[], float] = time.monotonic) -> tuple[bool, str | None]:
-    """Run ``miner`` on ``current`` until another task is chosen: then lease nothing more, wait for the open leases
-    to end, stop it and return ``(True, task)``. ``vet(task)``: whether the engine can play the candidate (False:
-    denied, chosen again; None: unknown now, the miner stays). A miner whose checkpoint is not the engine's model (``model_mismatch``) denies its task. A miner
-    that stops on its own returns ``(False, current)`` (its error raised)."""
-    period_s = RECHOOSE_S if period_s is None else period_s
-    signal_min_s = SIGNAL_MIN_S if signal_min_s is None else signal_min_s
-    idle_poll_s = IDLE_POLL_S if idle_poll_s is None else idle_poll_s
-    stop = asyncio.Event()
-    running = asyncio.create_task(miner.run(stop))
-
-    async def watch() -> str | None:
-        last = clock()
-        while True:
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(miner.task_signal.wait(), timeout=max(0.0, period_s - (clock() - last)))
-            if miner.task_signal.is_set() and clock() - last < signal_min_s:
-                await asyncio.sleep(signal_min_s - (clock() - last))
-            miner.task_signal.clear()
-            last = clock()
-            if getattr(miner, "model_mismatch", False):
-                chooser.deny(current)
-            chooser.note_own_view(current, getattr(miner, "auction_view", None))
-            choice = await chooser.choose(current)
-            while choice != current and vet is not None:
-                playable = await vet(choice)
-                if playable:
-                    break
-                if playable is None or choice is None:     # unknown now, or the bare routes: stay
-                    choice = current
-                    break
-                chooser.deny(choice)
-                choice = await chooser.choose(current)
-            if choice != current:
-                logger.info("rl task: moving from %s to %s once the open leases end", task_prefix(current),
-                            task_prefix(choice))
-                miner.wind_down()
-                while not miner.idle():
-                    await asyncio.sleep(idle_poll_s)
-                return choice
-
-    watching = asyncio.create_task(watch())
-    try:
-        done, _ = await asyncio.wait({running, watching}, return_when=asyncio.FIRST_COMPLETED)
-        if running in done:
-            running.result()
-            return False, current
-        stop.set()
-        await running
-        return True, watching.result()
-    finally:
-        for task in (running, watching):
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(running, watching, return_exceptions=True)
-
-
-__all__ = ["BARE_PREFIX", "MOVE_GAIN", "RECHOOSE_S", "ModelFingerprint", "TaskChooser", "TaskListUnavailable", "choose_task", "expected_pay",
-           "fetch_own_view", "fetch_tasks", "holds_contract", "mine_until_moved", "task_prefix"]
+__all__ = ["BARE_PREFIX", "MOVE_GAIN", "RECHOOSE_S", "ModelFingerprint", "TaskChooser", "TaskListUnavailable",
+    "expected_pay", "holds_contract", "task_prefix"]

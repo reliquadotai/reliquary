@@ -24,7 +24,7 @@ EVAL_TASKS_PATH = "/customer-tasks"
 EPISODE_PROMPTS_PATH = "/episode-prompts"
 """Under an eval job's routes: a bridged env job's task prompts by source row, rendered by the order control."""
 EVAL_CONTROL_URL_ENV = "RELIQUARY_CUSTOMER_EVAL_CONTROL_URL"
-"""The order control a miner reads its eval jobs' version tasks from (``corpus mine-agentic`` sets it)."""
+"""The order control a miner reads its eval jobs' version tasks from (set by the process that plays them)."""
 TOOLS = {"harbor": ("bash", "edit"), "verifiers": ("bash", "edit"), "openenv": ("step",)}
 """A format's tools for a model without a native family."""
 HARNESS = {"openenv": ("openenv-step", "1")}

@@ -20,6 +20,7 @@ MAX_BYTES = 4 * 1024 * 1024
 MAX_FILES = 512
 _METRICS = frozenset(
     {
+        "train/reward",
         "train/entropy",
         "train/kl",
         "train/kl_term_computed_ratio",
@@ -30,10 +31,12 @@ _METRICS = frozenset(
         "train/ppo_clip_active_ratio",
         "train/ppo_ratio_outside_clip_ratio",
         "batch/degenerate_ratio",
+        "async/resume_batch",
         "async/completion_tokens",
         "async/completion_tokens_per_s",
         "async/step_s",
         "async/train_s",
+        "async/snapshot_s",
         "async/wait_s",
         "async/lag_mean",
         "async/steps_skipped_total",
@@ -54,6 +57,7 @@ def finite(value):
     return (
         isinstance(value, (int, float))
         and not isinstance(value, bool)
+        and (not isinstance(value, int) or value.bit_length() <= 1023)
         and math.isfinite(value)
     )
 
@@ -70,16 +74,76 @@ def metrics_key(run: str) -> str:
     return f"{run_prefix(run)}/metrics.json"
 
 
+# Only numerical fields observed by the managed loop may reach the metrics bucket.
+# The cookbook config also contains credentials, paths and customer identifiers.
+_CONFIG_SCHEMA = "reliquary/training-configuration/v1"
+_POSITIVE_INTS = frozenset({
+    "model.lora_rank", "rollout.max_new_tokens", "rollout.samples_per_prompt",
+    "batch.groups", "repro.checkpoint_interval", "limits.max_tokens",
+})
+_NONNEGATIVE = frozenset({"optimizer.learning_rate", "rl.kl_coefficient", "rollout.temperature"})
+_MAX_INT = 2**53 - 1
+
+
+def valid_step(n):
+    return finite(n) and 0 <= n <= _MAX_INT and int(n) == n
+
+
+def configuration_values(values: Mapping) -> dict:
+    clean = {}
+    for key, n in values.items():
+        if key in _POSITIVE_INTS and valid_step(n) and n > 0:
+            clean[key] = int(n)
+        elif key == "repro.data_seed" and valid_step(n):
+            clean[key] = int(n)
+        elif key in _NONNEGATIVE and finite(n) and 0 <= n <= (10 if key == "rollout.temperature" else _MAX_INT):
+            clean[key] = float(n)
+    return clean
+
+
+def _step_parameters(fields):
+    """Keep the numeric settings measured on this update only."""
+    clean = configuration_values(fields) if isinstance(fields, Mapping) else {}
+    return {"parameters": clean} if clean else {}
+
+
+def _configuration(data):
+    if not isinstance(data, Mapping) or data.get("schema") != _CONFIG_SCHEMA:
+        return None
+    step, at, fields = data.get("checkpoint"), data.get("observed_at"), data.get("values")
+    if not valid_step(step) or not finite(at) or not 0 < at < 1e11 or not isinstance(fields, Mapping):
+        return None
+    values = configuration_values(fields)
+    if values:
+        return {"schema": _CONFIG_SCHEMA, "checkpoint": int(step), "observed_at": at, "values": values}
+    return None
+
+
 def append_metrics(
     previous, run: str, checkpoint: int, observed_at: float, values: Mapping
 ) -> dict:
-    if (
-        isinstance(checkpoint, bool)
-        or not isinstance(checkpoint, int)
-        or checkpoint < 0
-        or not finite(observed_at)
-    ):
-        raise ValueError("invalid checkpoint measurement")
+    return append_measurements(previous, run, [(checkpoint, observed_at, values, {})])
+
+
+def adapter_saves(records):
+    """The latest 128 distinct resume positions, with no names or storage locations."""
+    if not isinstance(records, list):
+        return []
+    saves = {}
+    for entry in records:
+        if isinstance(entry, Mapping) and valid_step(entry.get("batch")):
+            batch = int(entry["batch"])
+            saves[batch] = entry.get("final") is True or entry.get("name") == "final"
+    return [{"batch": k, "final": saves[k]} for k in sorted(saves)[-128:]]
+
+
+def append_measurements(previous, run: str, measurements, *, saves=None) -> dict:
+    """Merge a backlog once, including any numeric configuration captured at a successful step."""
+    previous_doc = previous or {}
+    config = _configuration(previous_doc.get("training_configuration"))
+    saved = adapter_saves(previous_doc.get("adapter_saves"))
+    if saves:
+        saved = adapter_saves(saved + saves)
     rows = {}
     truncated = False
     if previous is not None:
@@ -96,12 +160,22 @@ def append_metrics(
                     "checkpoint": k,
                     "observed_at": at,
                     "values": metric_values(row["values"]),
+                    **_step_parameters(row.get("parameters")),
                 }
-    rows[checkpoint] = {
-        "checkpoint": checkpoint,
-        "observed_at": observed_at,
-        "values": metric_values(values),
-    }
+    for checkpoint, observed_at, values, fields in measurements:
+        if not isinstance(checkpoint, int) or not valid_step(checkpoint) or not finite(observed_at):
+            raise ValueError("invalid checkpoint measurement")
+        rows[checkpoint] = {
+            "checkpoint": checkpoint,
+            "observed_at": observed_at,
+            "values": metric_values(values),
+            **_step_parameters(fields),
+        }
+        if fields and (not config or checkpoint >= config["checkpoint"]):
+            config = _configuration({
+                "schema": _CONFIG_SCHEMA, "checkpoint": checkpoint,
+                "observed_at": observed_at, "values": fields,
+            }) or config
     keys = sorted(rows)
     truncated |= len(keys) > MAX_POINTS
     out = {
@@ -110,9 +184,20 @@ def append_metrics(
         "metrics": [rows[k] for k in keys[-MAX_POINTS:]],
         "metrics_truncated": truncated,
     }
+    if config:
+        out["training_configuration"] = config
+    if saved:
+        out["adapter_saves"] = saved
     # Leave room for the checkpoint index in the combined admin response.
-    while len(json.dumps(out).encode()) > MAX_BYTES // 2:
-        out["metrics"].pop(0)
+    excess = len(json.dumps(out).encode()) - MAX_BYTES // 2
+    if excess > 0:
+        count = 0
+        for row in out["metrics"]:
+            count += 1
+            excess -= len(json.dumps(row).encode()) + 2
+            if excess <= 0:
+                break
+        del out["metrics"][:count]
         out["metrics_truncated"] = True
     return out
 
@@ -265,11 +350,14 @@ class TrainingOutputsStore:
                         "checkpoint": checkpoint,
                         "observed_at": at,
                         "values": metric_values(row["values"]),
+                        **_step_parameters(row.get("parameters")),
                     }
                 )
         rows = [] if clean is None else clean["metrics"]
         checkpoints, truncated = checkpoint_entries(index, task_id)
         latest = None if index is None else index.get("latest", {}).get("version")
+        # Resume batches have their own axis. They never imply a downloadable full checkpoint.
+        saved = adapter_saves((metrics or {}).get("adapter_saves"))
         times = [r["observed_at"] for r in rows]
         if index is not None and finite(index.get("published_at")):
             times.append(index["published_at"])
@@ -283,6 +371,11 @@ class TrainingOutputsStore:
             "metrics_truncated": bool(clean and clean["metrics_truncated"]),
             "checkpoints_truncated": truncated,
         }
+        if saved:
+            result["adapter_saves"] = saved
+        config = _configuration((metrics or {}).get("training_configuration"))
+        if config:
+            result["training_configuration"] = config
         if len(json.dumps(result).encode()) > MAX_BYTES:
             raise ValueError("training outputs too large")
         return result

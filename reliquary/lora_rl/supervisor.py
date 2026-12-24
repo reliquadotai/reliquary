@@ -39,7 +39,8 @@ import httpx
 from reliquary.environment import native_versions
 from reliquary.lora_rl.keys import MIN_SECRET_BYTES, SECRET_ENV, loop_key, secret_fingerprint
 from reliquary.lora_rl.loop import EXIT_SAVE_FAILED, SESSIONS_FILE, LoopSpec, write_spec_file
-from reliquary.lora_rl.metrics import MetricsPublisher, metric_env, row_step
+from reliquary.lora_rl.metrics import MetricsPublisher, metric_env, metric_step
+from reliquary.shared.training_outputs import finite
 from reliquary.lora_rl.status import (
     LoopStatus, read_loop_status, write_loop_status, write_runner_status,
 )
@@ -68,6 +69,7 @@ class _Loop:
     proc: Any = None
     attempt_rows: int = 0               # metrics rows when the attempt started
     attempt_batch: int = -1             # the highest batch logged when the attempt started
+    attempt_started: float = 0.0
     attempt_checkpoints: int = 0        # resumable checkpoint records when the attempt started
     resumed: bool = False               # the attempt wrote a row of its own (it may re-do logged batches)
     progressed: bool = False            # ... past the highest batch logged before it, or a new checkpoint
@@ -275,6 +277,11 @@ class LoraLoopSupervisor:
             if self._alive() >= self._limit:
                 loop.status.state = "starting"
                 continue
+            # Snapshot before spawn. The child can truncate the previous attempt's log on resume.
+            rows = _metric_rows(loop.spec.log_path)
+            loop.attempt_rows, loop.attempt_batch = len(rows), _max_batch(rows)
+            loop.attempt_started = now
+            loop.attempt_checkpoints = len(_checkpoint_records(loop.spec.log_path))
             spec_path = self._state_dir / task_id / "spec.json"
             write_spec_file(spec_path, loop.spec, admin_url=self._admin_url,
                             admin_secret=self._admin_secret.encode())
@@ -285,9 +292,6 @@ class LoraLoopSupervisor:
                 loop.restart_at = now + loop.backoff
                 continue
             logger.info("lora loops: started the loop of %s", task_id)
-            rows = _metric_rows(loop.spec.log_path)
-            loop.attempt_rows, loop.attempt_batch = len(rows), _max_batch(rows)
-            loop.attempt_checkpoints = len(_checkpoint_records(loop.spec.log_path))
             loop.resumed = loop.progressed = False
             loop.status.state = "starting"
 
@@ -296,11 +300,14 @@ class LoraLoopSupervisor:
         for task_id, loop in self._loops.items():
             rows = _metric_rows(loop.spec.log_path)
             if rows:
-                loop.status.step = row_step(rows[-1])
-            checkpoints = len(_checkpoint_records(loop.spec.log_path))
+                loop.status.step = int(rows[-1]["progress/batch"])
+            records = _checkpoint_records(loop.spec.log_path)
+            checkpoints = len(records)
             if checkpoints > loop.checkpoints:
                 loop.checkpoints, loop.status.last_checkpoint_at = checkpoints, now
-            if loop.proc is not None and not loop.resumed and len(rows) > loop.attempt_rows:
+            if loop.proc is not None and not loop.resumed and (
+                len(rows) > loop.attempt_rows or _has_fresh_start(rows, loop.attempt_started)
+            ):
                 loop.resumed = True
                 if loop.kill_at is None:
                     loop.status.state = "running"
@@ -313,7 +320,7 @@ class LoraLoopSupervisor:
                 loop.progressed, loop.backoff = True, BACKOFF_START_S
             try:
                 await MetricsPublisher(task_id, self._put, self._get, clock=self._clock).publish(
-                    Path(loop.spec.log_path) / "metrics.jsonl", loop.tags)
+                    Path(loop.spec.log_path) / "metrics.jsonl", loop.tags, rows=rows, records=records)
             except Exception as exc:  # noqa: BLE001 - the next tick publishes them
                 logger.warning("lora loops: the metrics of %s were not published (%r)", task_id, exc)
 
@@ -450,15 +457,22 @@ def _note_exit(log_path: str, now: float, code: int, cause: str, step: int | Non
 
 def row_step_last(loop) -> int | None:
     rows = _metric_rows(loop.spec.log_path)
-    return row_step(rows[-1]) if rows else None
+    return int(rows[-1]["progress/batch"]) if rows else None
 
 
 def _metric_rows(log_path: str) -> list[dict]:
-    return [r for r in _jsonl(Path(log_path) / "metrics.jsonl") if row_step(r) is not None]
+    return [{**r, "progress/batch": step} for r in _jsonl(Path(log_path) / "metrics.jsonl")
+            if (step := metric_step(r)) is not None]
+
+
+def _has_fresh_start(rows: list[dict], started: float) -> bool:
+    # A resumed log can be shorter than its predecessor until the replay catches up.
+    return any(r.get("reliquary/attempt_start") == 1 and finite(r.get("reliquary/observed_at"))
+               and r["reliquary/observed_at"] >= started for r in reversed(rows))
 
 
 def _max_batch(rows: list[dict]) -> int:
-    return max((row_step(r) for r in rows), default=-1)
+    return max((int(r["progress/batch"]) for r in rows), default=-1)
 
 
 def _checkpoint_records(log_path: str) -> list[dict]:

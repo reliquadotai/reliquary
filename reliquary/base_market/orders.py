@@ -172,6 +172,7 @@ class OrderSource:
         self._consumed: dict[int, int] = {}                      # deliveries per prompt (the ledger's slots)
         self._failed: dict[int, list[tuple[str, int, str]]] = {}  # failed verdicts per prompt
         self._outbox: dict[str, dict] = {}                       # records not written yet
+        self._written: dict[str, dict] = {}                      # records read back for the audit (load_written)
         self._ledger_sha: str | None = None
         self._open: list[int] = []                               # heap: prompts that may hold a slot to do
         self._opened: set[int] = set()
@@ -327,8 +328,23 @@ class OrderSource:
         return dict(self._sids)
 
     def record(self, sid: str) -> dict | None:
-        """A submission record not written yet."""
-        return self._outbox.get(sid)
+        """A submission's record: not written yet, or read back once by ``load_written``."""
+        found = self._outbox.get(sid)
+        return found if found is not None else self._written.pop(sid, None)
+
+    async def load_written(self, holds) -> int:
+        """At attach: the records of awaiting submissions the audit does not hold (``holds``) that were already
+        written, read back so it can take them again. Returns how many were found."""
+        from reliquary.tinker_market.ledger import bounded_gather, raise_first
+
+        async def read(sid: str) -> None:
+            record = await self.records.read_submission(self.job.job_id, sid)
+            if record is not None:
+                self._written[sid] = record
+
+        lost = [sid for sid in self._sids if sid not in self._outbox and not holds(sid)]
+        raise_first(await bounded_gather(lost, read))
+        return len(self._written)
 
     def submission(self, sid: str) -> tuple[int, int, str] | None:
         """(prompt, slot, hotkey) of a submission awaiting its verdict."""

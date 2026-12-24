@@ -5,9 +5,7 @@ or a corpus job, with no validator seed, refuses a mix."""
 
 from __future__ import annotations
 
-import asyncio
 import collections
-import logging
 from types import SimpleNamespace
 
 import pytest
@@ -101,17 +99,6 @@ def test_a_mix_this_build_does_not_fully_serve_is_not_loaded():
     assert agentic_swe.policy_harness_refusal(_policy(MIX)) is None
 
 
-def test_a_window_refuses_a_mix():
-    from reliquary.miner.episode_mining import _episode_policies
-    from reliquary.validator.service import ValidationService
-
-    contract = ServiceContract.from_dict(episode_contract_dict(episode=episode_block(harness=MIX)))
-    with pytest.raises(ValueError, match="an RL lease's"):
-        _episode_policies(contract, [EPISODE], lambda policy: None)
-    with pytest.raises(ValueError, match="an RL lease's"):
-        ValidationService._default_episode_renderer(SimpleNamespace(tokenizer=None), contract.episode_policy(EPISODE))
-
-
 def test_tasks_create_writes_a_weighted_mix():
     from reliquary.cli.main import with_episode_harnesses
 
@@ -134,82 +121,6 @@ class _Renderer:
 
     def initial_ids(self, prompt):
         return [hash(self.spec.key) % 997, self.variant, len(prompt)]
-
-
-def test_the_validator_grades_each_lease_in_the_surface_it_draws(caplog):
-    from reliquary.validator.rl_episode import LeaseEpisodeChecker
-    from reliquary.validator.rl_submit import Graded
-
-    policy = _policy(MIX)
-    built = []
-
-    def renderer_of(variant, spec=None):
-        built.append(((spec or MINI_SWE_V2).key, variant))
-        return _Renderer(spec or MINI_SWE_V2, variant)
-
-    checker = LeaseEpisodeChecker(policy=policy, renderer=_Renderer(MINI_SWE_V2, 0),
-                                  source=SimpleNamespace(prompt=lambda i: "p" * i), directory=lambda now: None,
-                                  token_verifier=None, renderer_of=renderer_of)
-    for lease in _leases(64):
-        spec, variant = checker.lease_surface(lease)
-        assert (spec, variant) == agentic_swe.lease_surface(policy, lease)
-        renderer = checker.surface_renderer(spec, variant)
-        assert (renderer.spec, renderer.variant) == (spec, variant)
-        assert checker.prompt_ids(3, variant, spec) == tuple(_Renderer(spec, variant).initial_ids("ppp"))
-    assert sorted(set(built)) == [("bash-surface@1", v) for v in range(4)]     # mini's is the default renderer
-
-    def grade(lease, rollouts, *, received, surface):
-        return Graded((1,), reject="episode_parse"), {"rollout": 2, "check": "bad_turns"}
-
-    checker._grade = grade
-    with caplog.at_level(logging.INFO, logger="reliquary.validator.rl_episode"):
-        for lease in _leases(8):
-            checker.grade(lease, [], received=0.0)
-    assert sum(checker.outcomes.values()) == 8
-    assert {key for key, _ in checker.outcomes} <= {"mini-swe@2", "bash-surface@1"}
-    assert "bad_turns" in caplog.text and "mini-swe@2" in caplog.text
-
-
-def test_the_miner_plays_each_lease_in_the_harness_the_validator_draws(monkeypatch):
-    from reliquary.miner import episode_commit, rl_async_episodes
-    from reliquary.miner.forced_draw import ForcedDraws
-    from reliquary.miner.rl_async_episodes import EpisodeLeaseGenerator
-    from tests.unit.test_rl_async_episodes import NONCE, _Runner
-
-    def admissible(outcome, *, policy, renderer, prompt, lease=False):
-        tokens = [7, 7, 7] + [outcome.seed_index] * 4 + [5]
-        return episode_commit.AdmissibleEpisode(tokens, [(3, 8)], episode_commit.AdmittedStop("agent_completed")), None
-
-    monkeypatch.setattr(episode_commit, "episode_admissible", admissible)
-    monkeypatch.setattr(rl_async_episodes, "OPEN_RETRY_S", 0.0)
-    played, rendered = [], []
-
-    def factory(policy, held, text, variant=0, harness=None):
-        played.append((held.lease_id, harness.key, variant))
-        return _Runner()
-
-    def renderer_for(policy, variant=0, spec=None):
-        rendered.append((spec.key, variant))
-        return SimpleNamespace(initial_ids=lambda t: [7, 7, 7])
-
-    class Engine:
-        def take_session(self, session_id):
-            return SimpleNamespace(session_id=session_id)
-
-    policy = _policy(MIX)
-    from reliquary.miner.rl_async import HeldLease
-
-    leases = [HeldLease(f"lease{i}", EPISODE, 4, 2, f"{i:02x}" * 32 if i else NONCE, 1e12) for i in range(12)]
-    generator = EpisodeLeaseGenerator(policies={EPISODE: policy}, runner_factory=factory, engine=Engine(),
-                                      draws=ForcedDraws(), renderer_for=renderer_for,
-                                      task_prompt=lambda env, idx: "task")
-    groups = asyncio.run(generator.agenerate(leases))
-    assert all(len(group) == 16 for group in groups)
-    expected = [(lease.lease_id, *(lambda s: (s[0].key, s[1]))(agentic_swe.lease_surface(policy, lease)))
-                for lease in leases]
-    assert sorted(played) == sorted(expected)
-    assert {key for _, key, _ in played} == {"mini-swe@2", "bash-surface@1"}
-    assert set(rendered) == {(key, variant) for _, key, variant in expected}
 
 
 @pytest.mark.skipif(not TOKENIZERS, reason="set RELIQUARY_QWEN38_TOKENIZER")

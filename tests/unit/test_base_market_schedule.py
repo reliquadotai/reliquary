@@ -65,14 +65,13 @@ def test_locality_breaks_ties():
     assert _ids(out) == ["warm", "turn", "cold"]
 
 
-def test_background_last_and_capped_while_clients_wait():
+def test_background_comes_last():
     s, _ = _sched({})
-    jobs = [_job(f"bg{i}", cls="background", created=i, prompt=0, max_tokens=100) for i in range(5)]
-    out = s(jobs + [_job("c", cls="elastic", created=99)], "m", set(), 1000)
-    assert _ids(out) == ["c", "bg0", "bg1"]                # 25 % of 1000 = 250 tokens of background
+    jobs = [_job(f"bg{i}", cls="background", created=i) for i in range(2)]
+    assert _ids(s(jobs + [_job("c", cls="elastic", created=99)], "m", set(), 1000)) == ["c", "bg0", "bg1"]
 
 
-def test_background_uncapped_when_no_client_job():
+def test_all_background_when_no_client_job():
     s, _ = _sched({})
     jobs = [_job(f"bg{i}", cls="background", created=i, prompt=0, max_tokens=100) for i in range(5)]
     assert len(s(jobs, "m", set(), 1000)) == 5

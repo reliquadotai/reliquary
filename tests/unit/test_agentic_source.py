@@ -142,47 +142,6 @@ def test_prepare_corpus_job_writes_the_episode_and_the_agentic_contract(supporte
     assert list(entry.contract["environments"]) == [AGENTIC_SWE_ENVIRONMENT]
 
 
-def _prepared_entry():
-    from reliquary.cli.main import prepare_corpus_job
-    from tests.unit.test_corpus_job_episode import _episode
-
-    _, entry = prepare_corpus_job(
-        job_id="swe-agentic-v1", task_id=None, model="Qwen/Qwen3.8-27B", model_revision="rev1",
-        model_architecture="Qwen3_5ForConditionalGeneration", checkpoint_sha256="c" * 64,
-        from_profile=None, prompt_encoding=None, prompt_source=AGENTIC_SWE_ENVIRONMENT,
-        prompt_count=3, prompt_start=0, renderer_id="renderers:qwen38@0.1.11",
-        eos_token_id=248046, slots_per_prompt=2, max_new_tokens=8192, cap=0.05,
-        min_incentive_share=0.0, audit_params={"audit_q": 1.0}, prompt_order="free",
-        episode=_episode(),
-    )
-    return entry
-
-
-def test_a_corpus_task_accepts_the_agentic_environment(supported):
-    from reliquary.validator.task_config import resolve_task_config
-
-    entry = _prepared_entry()
-    config = resolve_task_config({entry.task_id: entry}, entry.task_id, profile_id=entry.profile_id,
-                                 generation_contract=entry.contract)
-    assert config is not None
-
-
-def test_an_rl_task_refuses_the_agentic_environment():
-    from reliquary.environment.abi import canonical_sha256
-    from reliquary.shared.task_registry import MECHANISM_RL_DISCOVERED_PRICE, TaskEntry
-    from reliquary.validator.task_config import TaskConfigError, resolve_task_config
-
-    contract = {"model_id": "demo", "environments": {AGENTIC_SWE_ENVIRONMENT: {}}}
-    params = {"start": 1.0, "decay": 0.99, "rounds_per_step": 1000, "deadband": 0.80,
-              "snap": 1.20, "floor": 0.05, "cap": 0.6, "median_rounds": 4800,
-              "last_good_fills": 50}
-    entry = TaskEntry(task_id="t", profile_id="p", profile_sha256=canonical_sha256(contract),
-                      mechanism=MECHANISM_RL_DISCOVERED_PRICE, params=params, status="active",
-                      retired_at=None, contract=contract)
-    with pytest.raises(TaskConfigError, match="does not install"):
-        resolve_task_config({"t": entry}, "t", profile_id="p", generation_contract=contract)
-
-
 def test_the_renderer_pin_is_enforced(monkeypatch):
     from tests.unit.test_corpus_job_episode import _episode
 

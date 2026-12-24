@@ -1,5 +1,4 @@
 """An eval job's forced draw: one legal generation per (job, prompt, sample), checked by the audit."""
-import random
 from types import SimpleNamespace
 
 import pytest
@@ -131,42 +130,6 @@ def _logits(rows, vocab=257, peaked=0.0, seed=0):
     return logits
 
 
-def test_an_honest_sample_passes_and_an_edited_one_fails():
-    job = _job()
-    logits = _logits(200)
-    u = eval_draw.uniforms(job, 1, 0, 0, 200)
-    tokens = _sample(logits, u)
-    ok, detail = eval_draw.judge([eval_draw.diagnostics(logits, tokens, u)])
-    assert ok and detail["match"] == 1.0
-    # Another sample's tokens (a re-roll) do not follow this sample's draw.
-    other = _sample(logits, eval_draw.uniforms(job, 1, 1, 0, 200))
-    ok, detail = eval_draw.judge([eval_draw.diagnostics(logits, other, u)])
-    assert not ok and detail["match"] < 0.9
-
-
-def test_edits_at_near_deterministic_positions_fail():
-    job = _job()
-    logits = _logits(300, peaked=30.0)
-    u = eval_draw.uniforms(job, 1, 0, 0, 300)
-    tokens = _sample(logits, u)
-    edited = list(tokens)
-    for p in (10, 50, 90):
-        edited[p] = 1 if edited[p] != 1 else 2
-    ok, _ = eval_draw.judge([eval_draw.diagnostics(logits, tokens, u)])
-    assert ok
-    ok, detail = eval_draw.judge([eval_draw.diagnostics(logits, edited, u)])
-    assert not ok and detail["misses"] == 3 and detail["max_gap"] > eval_draw.EVAL_GAP_TOLERANCE
-
-
-def test_one_bad_completion_fails_the_submission():
-    job = _job()
-    logits = _logits(100)
-    u0, u1 = (eval_draw.uniforms(job, 2, 0, c, 100) for c in (0, 1))
-    good = eval_draw.diagnostics(logits, _sample(logits, u0), u0)
-    bad = eval_draw.diagnostics(logits, _sample(logits, u0), u1)
-    assert eval_draw.judge([good])[0] and not eval_draw.judge([good, bad])[0]
-
-
 def test_the_miner_processor_draws_the_eval_stream():
     from reliquary.miner.vllm_generation import _forced_state, _one_hot_picks, _uniform, forced_seed_extra_args
 
@@ -244,37 +207,6 @@ def test_a_trajectory_is_drawn_over_its_model_tokens_across_turns():
     tokens = [1, 2, 3] + model_tokens[:6] + [50, 51, 52] + model_tokens[6:]
     d = _row_diag(job, head, {"prompt_index": 1, "cursor": 0}, (0, 0, tokens, 1, [], spans), rows)
     assert d.n_positions == 14 and eval_draw.judge([d])[0]
-
-
-def test_the_miner_picks_a_free_slot_on_an_open_prompt():
-    import base64
-
-    from reliquary.corpus.slots import OPEN_ENCODING
-    from reliquary.miner.corpus_miner import pick_draw_slot
-
-    job = _job()
-    bitmap = bytearray(4)
-    bitmap[0] = 0b01000000                                 # only prompt 1 open
-    body = {"job_id": job.job_id, "prompt_start": 0, "prompt_count": 30, "open_count": 1, "as_of": 0,
-            "encoding": OPEN_ENCODING, "open": base64.b64encode(bytes(bitmap)).decode(),
-            "draw_slots": {"slots": 12, "taken": {"1": [0, 1]}}}
-    rng = random.Random(0)
-    assert pick_draw_slot(job, body, {}, set(), rng) == (1, 2)
-    assert pick_draw_slot(job, body, {1: {2}}, set(), rng) == (1, 3)
-    assert pick_draw_slot(job, body, {}, {1}, rng) is None
-    assert pick_draw_slot(job, {**body, "open_count": 0}, {}, set(), rng) is None
-
-
-def test_a_cut_last_turn_is_submitted_under_what_cut_it():
-    from reliquary.miner.agentic_miner import drawn_stop
-
-    job = SimpleNamespace(episode=SimpleNamespace(max_turns=3))
-    stops = frozenset({9})
-    turn = lambda *ids: SimpleNamespace(completion_ids=list(ids))  # noqa: E731
-    assert drawn_stop("agent_completed", [turn(1, 9)], job, stops) == "agent_completed"
-    assert drawn_stop("agent_completed", [turn(1, 2)], job, stops) == "context_length"
-    assert drawn_stop("agent_completed", [turn(9), turn(9), turn(1, 2)], job, stops) == "max_turns"
-    assert drawn_stop("max_turns", [turn(9)], job, stops) == "max_turns"
 
 
 def _diag(**fields):

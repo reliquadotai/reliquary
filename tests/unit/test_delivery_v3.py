@@ -225,6 +225,25 @@ def test_v3_openai_jsonl_answers_a_chat_request_with_a_chat_completion(tmp_path)
     assert body["choices"][0]["message"] == {"role": "assistant", "content": "p0s0"}
 
 
+@pytest.mark.parametrize("tail,text,message", [
+    ([248068], "work it out\n</think>\n\n42", {"content": "42", "reasoning_content": "work it out"}),
+    ([248068, 198], "a</think>b</think>c", {"content": "b</think>c", "reasoning_content": "a"}),
+    ([248068], "cut at the budget", {"content": "", "reasoning_content": "cut at the budget"}),
+    # Thinking off: the prompt closes the block, the answer is left as it is.
+    ([248068, 248069], "42 </think> x", {"content": "42 </think> x"}),
+    ([248068, 271, 248069, 271], "42", {"content": "42"}),
+])
+def test_v3_openai_jsonl_separates_the_reasoning_from_the_answer(tmp_path, tail, text, message):
+    job, records = _job(), _Records()
+    job.checkpoint_repo = "Qwen/Qwen4-35B-A3B"
+    records.subs[_sid(0)]["completions"][0]["text"] = text
+    rows = tuple({**r, "url": "/v1/chat/completions", "prompt_token_ids": [5, *tail]} for r in SET_ROWS)
+    _, root = _export(tmp_path, job, records, set_rows=rows, output_format="openai_jsonl")
+    body = json.loads((root / "output-00000.jsonl").read_text().splitlines()[0])["response"]["body"]
+    assert body["choices"][0]["message"] == {"role": "assistant", **message}
+
+
+
 class _Restart(Exception):
     """The admin stops mid-export (a crash, an OOM, a restart on the same build)."""
 

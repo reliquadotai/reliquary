@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.6
-# The order control (`reliquary corpus order-control`): the validator image,
+# The service image (the admin, `reliquary rl supervise`, the base markets, the LoRA loops): the validator image,
 # plus the packaged sources generation orders draw from, layered the way the
 # production corpus image is (prod image + `pip install` of the reviewed
 # environment wheels from reliquary-environments). See docs/runbooks/order-control.md.
@@ -21,7 +21,8 @@
 # The other RL training envs (a training order may name any env of a Gumbel profile with live RL
 # rows: `reliquary.admin.training.trainable_environments`) are installed from reliquary-environments
 # at a pinned commit, below; their artifact pins each file's digest and the version, so the source
-# of the bytes does not matter and a wrong commit fails `order-control-check`.
+# of the bytes does not matter and a wrong commit fails the build
+# (`python -m reliquary.validator.order_control_check`).
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 
@@ -36,7 +37,7 @@ RUN --mount=type=bind,from=envs,target=/tmp/envs \
 # with its verifiers bridge at SANDBOX_COMMIT, and the env packages at the commit the
 # agentic eval sets pin (record 0's env_package). reliquary-harness comes with the base.
 ARG ENVS=15ad131b473f59f46b62d363bfacf430f4931f39
-ARG SBX=60488cfbb056e14e637395f44cda9adc0c78778d
+ARG SBX=492a0b3a7899ac76cd9d52a65fe17ff941c6e8ad
 ARG SWE_ENV_PACKAGE=reliquary-swe==0.3.0+ge8e1f1ed62a639ae.vfb2
 ARG TERMINAL_ENV_PACKAGE=reliquary-terminal==0.3.1+gcd4df2dcc1aaf175.vfb2
 # Terminal-Bench 2.1 (reliquary-terminal-bench): its own commit of the envs repository.
@@ -91,6 +92,9 @@ RUN E="git+https://github.com/reliquadotai/reliquary-environments.git" \
 # release later than the venv's requires it, and the venv's transformers, which loads it when
 # it is importable, fails on it at the first `from transformers import PreTrainedModel`. It is
 # removed: the tasksets load without it (checked below).
+# `opentelemetry` is another: a namespace package, so Python joins this directory's modules to the venv's. The API's
+# 1.46 brings `opentelemetry.logs`, which FastAPI loads when it is there and which fails on the venv's 1.44: no
+# service would start. It is removed too: the tasksets use the venv's.
 ARG TASKSETS_REPO=git+https://github.com/PrimeIntellect-ai/research-environments.git@f2e0d70968f9d89421c8035091febee8e9ac3975
 RUN R="${TASKSETS_REPO}#subdirectory=environments" \
  && pip install --target /opt/evalsets-site \
@@ -99,6 +103,7 @@ RUN R="${TASKSETS_REPO}#subdirectory=environments" \
       "ifbench @ ${R}/if/ifbench" "mmlu-pro @ ${R}/knowledge/mmlu_pro" \
       "livecodebench @ ${R}/code/livecodebench" \
  && rm -rf /opt/evalsets-site/kernels /opt/evalsets-site/kernels-*.dist-info \
+           /opt/evalsets-site/opentelemetry /opt/evalsets-site/opentelemetry_*.dist-info \
  && echo /opt/evalsets-site > "$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')/zzz-evalsets.pth"
 # Reliquary's own single-turn tasksets (tasksets/): HMMT Feb 2026, GraphWalks, OpenAI MRCR,
 # HLE-Diamond deterministic subset, SciCode (graded by the SciCode grading service). Non-editable
@@ -129,7 +134,7 @@ RUN pip freeze | grep -iE "^(torch|torchvision|transformers|numpy|pydantic|httpx
 RUN python -m pip install --no-deps "setuptools==77.0.3" \
  && (python -m pip check || true) | grep -v "^tinker-cookbook 0.8.0 has requirement torch>=2.10" \
     | grep -v "^No broken requirements" | (! grep .) \
- && reliquary corpus order-control-check
+ && python -m reliquary.validator.order_control_check
 
 # Fails the build unless what the services of this image import when they start loads
 # with /opt/evalsets-site on the path: the order control, the admin, `reliquary rl supervise`,
@@ -198,4 +203,6 @@ EXPOSE 8791
 #   -e RELIQUARY_ORDER_SANDBOX_KEY_FILE=/run/reliquary/sandbox-order-control.pem
 #   -e RELIQUARY_ORDER_SANDBOX_KEY_ID=<its key id> -e RELIQUARY_ORDER_SANDBOX_HOTKEY=<ss58>
 #   -e RELIQUARY_SANDBOX_MACHINE_IDS='["<gateway id>", ...]'
-ENTRYPOINT ["reliquary", "corpus", "order-control", "--host", "0.0.0.0", "--port", "8791"]
+# One image for the admin, the RL supervisor, the base markets and the LoRA loops: the command is given at run time.
+ENTRYPOINT ["reliquary"]
+CMD ["--help"]

@@ -24,6 +24,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from reliquary.shared.modeling import VISION_AUDIT_MARK
+
 
 def _batch_of(args: tuple, kwargs: dict) -> int | None:
     for name in ("input_ids", "inputs_embeds"):
@@ -36,7 +38,10 @@ def _batch_of(args: tuple, kwargs: dict) -> int | None:
 
 
 def _decoder(model: nn.Module) -> nn.Module:
-    return model.model if hasattr(model, "model") else model.get_decoder()
+    """The module a text forward calls (``corpus_audit._decoder``): on a checkpoint loaded with its vision tower,
+    its language model alone."""
+    decoder = model.model if hasattr(model, "model") else model.get_decoder()
+    return decoder.language_model if getattr(model, VISION_AUDIT_MARK, False) else decoder
 
 
 def _segments(input_ids: torch.Tensor, attention_mask, position_ids) -> list[tuple[int, list[int]]]:

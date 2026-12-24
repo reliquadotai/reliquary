@@ -80,6 +80,8 @@ def gateway_command(model_path, settings: dict, pod: dict, config: dict) -> list
              f"--tinker-public-url {pod['public_url']} --tinker-task-id {config['task_id']}")
     if settings["extra_args"]:
         extra += " " + settings["extra_args"]
+    if config.get("vision"):
+        extra += " " + vision_args(config["model_id"])
     gpus = str(settings["gpus"])
     ep = int(settings.get("ep", 1))
     return [settings["python"], settings["launcher"], "serve", "--mode", "lora",
@@ -88,6 +90,18 @@ def gateway_command(model_path, settings: dict, pod: dict, config: dict) -> list
             "--actor-num-gpus", gpus, "--num-gpus-per-node", gpus, "--tinker-port", str(settings["port"]),
             "--lora-rank", str(int(config.get("max_lora_rank") or 32)), "--n-adapters", str(pod["adapters"]),
             "--output-dir", str(settings["output_dir"]), "--extra-args", extra]
+
+
+def vision_args(model_id: str) -> str:
+    """A gateway that trains images: the family's multimodal provider (after the model type's own, so it wins) and
+    the gateway's image preprocessing."""
+    from reliquary.models.registry import family_for_repo
+
+    family = family_for_repo(model_id)
+    provider = family.lora.vision_provider if family is not None and family.lora is not None else None
+    if provider is None:
+        raise RuntimeError(f"the market asks for images but {model_id} has no vision provider")
+    return f"--tinker-vision --custom-model-provider-path {provider}"
 
 
 def pod_keys(env: Mapping[str, str], config: Mapping) -> str:

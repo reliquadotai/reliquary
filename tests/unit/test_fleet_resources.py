@@ -13,9 +13,6 @@ from reliquary.sandbox.tasks import ResolvedTask, SweTaskResolver, task_cpu_mill
 from tests.unit.sandbox_fixtures import (  # noqa: E402
     ADDRESS, GIB, MACHINE, NOW, capacity_report, machine_document, signer,
 )
-from tests.unit.test_rl_engagements import (  # noqa: E402
-    HOTKEY, build as build_rl, close as close_rl, engagement, open_ as open_rl,
-)
 from tests.unit.test_sandbox_fleet import PICK, make  # noqa: E402
 from tests.unit.test_sandbox_sessions import build as build_corpus, open_ as open_corpus  # noqa: E402
 
@@ -169,13 +166,6 @@ def test_a_machine_without_resources_gets_no_rl_session_once_resources_are_requi
     assert fleet.pick(now=NOW, **PICK) is not None                      # corpus: slots, unchanged
 
 
-def test_the_production_wiring_requires_resources(tmp_path):
-    from tests.unit.test_rl_episode_wiring import _services
-
-    assert _services(tmp_path / "a", require_resources=True)[0].fleet.resources_required is True
-    assert _services(tmp_path / "b")[0].fleet.resources_required is False
-
-
 @pytest.mark.parametrize("broken", [{"free_cpu_millis": "2000"}, {"boxes_per_episode": 0}, {"cpu_millis": -1},
                                     {"max_box_cpu_millis": 0}, {"free_memory_bytes": True}])
 def test_a_malformed_resources_block_places_nothing(tmp_path, broken):
@@ -221,37 +211,6 @@ def test_the_least_loaded_by_cpu_and_memory_is_picked_and_held(tmp_path):
 
 # --- the issuer ------------------------------------------------------------------------------------------------
 
-def test_rl_terms_carry_the_tasks_cpus_and_memory(tmp_path):
-    env = build_rl(tmp_path)
-    grant = open_rl(env, 0)
-    picked = env.issuer._fleet.picked[-1]
-    memory = env.issuer._fleet.picked[-1]["budgets"]["memory_bytes"]
-    assert picked["reserve"] == {"cpu_millis": None, "memory_bytes": memory}
-    kw = env.issuer._fleet.issued_kw[-1]
-    record = env.book.get(grant.session_id)
-    assert kw == {"reserve": {"cpu_millis": None, "memory_bytes": memory},
-                  "hold_s": min(record.expires_at - record.issued_at, PRESENT_WINDOW_S),
-                  "session_id": grant.session_id}
-    assert kw["hold_s"] == PRESENT_WINDOW_S                      # a token longer than its present window
-    close_rl(env, grant, "graded")
-    assert env.issuer._fleet.settled[-1] == grant.session_id      # the fleet drops its hold
-
-
-def test_lapsed_and_voided_sessions_drop_their_holds(tmp_path):
-    env = build_rl(tmp_path)
-    grant = open_rl(env, 0)
-
-    async def void():
-        env.issuer.void_machine(MACHINE)
-        await env.issuer.drain(5)
-    asyncio.run(void())
-    assert env.issuer._fleet.settled == [grant.session_id]
-    second = open_rl(env, 1)
-    record = env.book.get(second.session_id)
-    env.issuer._clock.now = record.expires_at + 10_000
-    asyncio.run(env.issuer.maintain())
-    assert env.issuer._fleet.settled == [grant.session_id, second.session_id]
-
 
 def test_corpus_placement_keeps_its_exact_call(tmp_path):
     env = build_corpus(tmp_path)
@@ -274,33 +233,6 @@ class Recorder:
     def nearest(self, **kw):
         self.calls.append(("nearest", kw))
         return "m-1"
-
-
-class HoldingQueue:
-    def __init__(self):
-        self.held, self.missed_rooms = None, []
-
-    def should_hold(self, ticket):
-        return True
-
-    def hold(self, ticket, target):
-        self.held = target
-
-    def missed(self, ticket, *, room=None):
-        self.missed_rooms.append(room)
-
-
-def test_the_queue_looks_for_room_and_holds_a_machine_by_the_reservation(tmp_path):
-    env = build_rl(tmp_path)
-    terms = asyncio.run(env.issuer._engagements["rl_precommit"].terms(HOTKEY, engagement(env.precommit, 0)))
-    fleet, queue = Recorder(), HoldingQueue()
-    env.issuer._fleet, env.issuer._queue = fleet, queue
-    assert env.issuer._no_room_now(terms, frozenset({"m-2"})) is True
-    env.issuer._missed(object(), terms, "room")
-    assert queue.held == "m-1"
-    assert [name for name, _ in fleet.calls] == ["pick", "could_place", "nearest"]
-    assert all(kw["reserve"] == terms.reserve for _, kw in fleet.calls)
-    assert fleet.calls[0][1]["exclude"] == frozenset({"m-2"})
 
 
 def test_the_resolver_reads_the_tasks_cpus():

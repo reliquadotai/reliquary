@@ -1,5 +1,6 @@
-"""The HF auditor's router replay on a tiny random Qwen4 (transformers 5.27): the claimed experts are the ones used,
-rows past the claim keep the model's own top-k, and the statistic counts the completion cells over ``inv_epsilon``."""
+"""The HF auditor's router replay on a tiny random Qwen4 (transformers 5.27; before it, on a tiny Qwen3.5 mixture of
+experts, whose decoder and routers have the same shape): the claimed experts are the ones used, rows past the claim keep
+the model's own top-k, and the statistic counts the completion cells over ``inv_epsilon``."""
 from __future__ import annotations
 
 import pytest
@@ -10,21 +11,42 @@ transformers = pytest.importorskip("transformers")
 EPS = 0.1
 IDS = [1, 5, 9, 17, 33, 65, 3, 7, 11, 2]
 PROMPT_LEN = 4
+IMAGE = 120                               # the image placeholder's id, inside the tiny vocabulary
 
 
 @pytest.fixture(scope="module")
-def model(tmp_path_factory):
-    from reliquary.shared.modeling import load_text_only_model
-    from tests.unit.test_moe_loading import _qwen4_moe
+def checkpoint(tmp_path_factory):
+    from tests.unit.test_moe_loading import _qwen4_moe, _qwen35_moe
 
     torch.manual_seed(0)
-    path = tmp_path_factory.mktemp("qwen4")
-    _qwen4_moe().save_pretrained(path)
-    loaded = load_text_only_model(str(path), torch_dtype=torch.float32).eval()
+    path = tmp_path_factory.mktemp("moe")
+    saved = (_qwen4_moe if hasattr(transformers, "Qwen4MoeForConditionalGeneration") else _qwen35_moe)()
+    saved.config.image_token_id = IMAGE
+    saved.save_pretrained(path)
+    return str(path)
+
+
+def _spread(loaded):
     with torch.no_grad():
         for m in _routers(loaded):
             m.weight.mul_(20.0)      # random init logits are ~0.1 apart: spread them past the epsilon
+            m.norm_topk_prob = getattr(m, "norm_topk_prob", True)       # a Qwen3.5 router always renormalises
     return loaded
+
+
+@pytest.fixture(scope="module")
+def model(checkpoint):
+    from reliquary.shared.modeling import load_text_only_model
+
+    return _spread(load_text_only_model(checkpoint, torch_dtype=torch.float32).eval())
+
+
+@pytest.fixture(scope="module")
+def whole(checkpoint):
+    """The same checkpoint loaded with its vision tower."""
+    from reliquary.shared.modeling import load_vision_model
+
+    return _spread(load_vision_model(checkpoint, torch_dtype=torch.float32).eval())
 
 
 def _routers(model):
@@ -36,13 +58,24 @@ def _forward(model, ids=IDS):
         return model(input_ids=torch.tensor([ids]), use_cache=False).logits[0]
 
 
-def _captured(model, ids=IDS):
+def _with_image(model, ids):
+    """The completion states of a sequence holding one image of 2 x 2 patches, read by the whole model."""
+    from reliquary.validator.corpus_audit import batch_completion_hidden_states, vision
+
+    inputs = {"pixel_values": torch.randn(4, 12, generator=torch.Generator().manual_seed(1)),
+              "image_grid_thw": torch.tensor([[1, 2, 2]]),
+              "mm_token_type_ids": (torch.tensor([ids]) == IMAGE).long()}
+    with vision(inputs):
+        return batch_completion_hidden_states(model, [(ids, PROMPT_LEN)])[0]
+
+
+def _captured(model, ids=IDS, forward=_forward):
     """Logits, and per layer the (router logits, indices) the routers returned."""
     seen = []
     handles = [r.register_forward_hook(lambda _m, _i, out: seen.append((out[0].detach(), out[2].detach())))
                for r in _routers(model)]
     try:
-        logits = _forward(model, ids)
+        logits = forward(model, ids)
     finally:
         for h in handles:
             h.remove()
@@ -55,13 +88,13 @@ def _canonical(per_layer, rows):
     return stacked.sort(dim=-1).values.to(torch.uint8).numpy().tobytes()
 
 
-def _own(model, ids=IDS):
-    logits, seen = _captured(model, ids)
+def _own(model, ids=IDS, forward=_forward):
+    logits, seen = _captured(model, ids, forward)
     return logits, _canonical([idx for _, idx in seen], len(ids) - 1)
 
 
-def _bottom(model, ids=IDS):
-    _, seen = _captured(model, ids)
+def _bottom(model, ids=IDS, forward=_forward):
+    _, seen = _captured(model, ids, forward)
     k = _routers(model)[0].top_k
     return _canonical([lg.topk(k, dim=-1, largest=False).indices for lg, _ in seen], len(ids) - 1)
 
@@ -189,7 +222,7 @@ def test_stats_between_count_one_turns_rows(model):
 
 
 def test_stats_between_on_recorded_rows():
-    """Without a Qwen4 in this transformers: the per-row record ``_measure`` keeps, read back per turn."""
+    """Without a model: the per-row record ``_measure`` keeps, read back per turn."""
     from torch import nn
 
     from reliquary.moe.replay import RouterReplay
@@ -278,7 +311,7 @@ def test_a_batch_refuses_a_sequence_it_was_not_given_and_twin_entries(model):
 
 
 def test_the_executor_gives_the_same_verdicts_batched_as_one_by_one(model):
-    """The audit executor end to end on the tiny Qwen4: real replay, real scorer, forced-draw items. Batched, each
+    """The audit executor end to end on the tiny model: real replay, real scorer, forced-draw items. Batched, each
     item's draw diagnostics and routing statistic are the ones it gets scored alone."""
     from reliquary.base_market.draw import audit_spec
     from reliquary.moe.replay import RouterReplay
@@ -315,3 +348,37 @@ def test_the_executor_gives_the_same_verdicts_batched_as_one_by_one(model):
         assert b["draw"].keys() == a["draw"].keys()
         for key, value in b["draw"].items():
             assert value == pytest.approx(a["draw"][key], rel=1e-4, abs=1e-5), key
+
+
+def test_a_batch_is_replayed_on_a_checkpoint_loaded_with_its_vision_tower(model, whole):
+    """Its text is forwarded through the language model alone: the claims are laid out there."""
+    from reliquary.moe.replay import RouterReplay
+    from reliquary.validator.corpus_audit import batch_completion_hidden_states
+
+    claims = [(IDS, _bottom(model), PROMPT_LEN), (OTHER, _own(model, OTHER)[1], 3)]
+    alone = [_single(model, ids, c, p) for ids, c, p in claims]
+    with RouterReplay(whole, inv_epsilon=EPS) as replay:
+        replay.set_many([(ids, c, len(ids) - 1, p) for ids, c, p in claims])
+        batched = batch_completion_hidden_states(whole, [(IDS, PROMPT_LEN), (OTHER, 3)])
+        assert [replay.stats_of(0), replay.stats_of(1)] == [alone[0][1], alone[1][1]]
+    for got, (expected, _) in zip(batched, alone):
+        torch.testing.assert_close(got, expected, atol=1e-5, rtol=1e-5)
+
+
+def test_a_sequence_with_an_image_is_replayed_through_the_whole_model(whole):
+    """The image is read, the claimed experts are the ones used, and the statistic is the sequence's own."""
+    from reliquary.moe.replay import RouterReplay
+
+    ids = [1, *[IMAGE] * 4, 9, 17, 33, 65, 3, 7]
+    plain, own = _own(whole, ids, _with_image)
+    bottom = _bottom(whole, ids, _with_image)
+    cells = (len(ids) - PROMPT_LEN) * len(_routers(whole))
+    with RouterReplay(whole, inv_epsilon=EPS) as replay:
+        replay.set(own, rows=len(ids) - 1, prompt_len=PROMPT_LEN)
+        torch.testing.assert_close(_with_image(whole, ids), plain, atol=1e-6, rtol=0)
+        assert replay.stats() == (0, cells)
+        replay.set(bottom, rows=len(ids) - 1, prompt_len=PROMPT_LEN)
+        assert not torch.allclose(_with_image(whole, ids), plain, atol=1e-3)
+        assert replay.stats() == (cells, cells)
+    as_text = _single(whole, ids, own, PROMPT_LEN)[0]
+    assert not torch.allclose(as_text, plain, atol=1e-3)

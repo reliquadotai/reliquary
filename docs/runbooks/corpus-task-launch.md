@@ -1,5 +1,8 @@
 # Corpus task launch
 
+> Phase 4 (2026-12): the commands this page describes were removed with the per-order and miner-side paths.
+> Work is served by the base markets ([mining-tinker.md](../mining-tinker.md)). Kept as history.
+
 This runbook takes one corpus generation job from nothing to a delivered
 dataset: a frozen checkpoint, a prompt source, miners paid per verified token
 out of a fixed share of emission. The order of the sections is the production
@@ -716,7 +719,7 @@ answers for ANY job, `free` or `miner_walk`:
   your episode ends, and submit still answers `prompt_full` then. Nothing in
   admission changes.
 
-`reliquary corpus mine-agentic` reads it on its own: before starting an
+The agentic miner (`corpus mine-agentic`, removed in phase 4) read it on its own: before starting an
 episode it uses a map at most 30 s old (read again otherwise, one read shared
 by every hotkey of the process), passes over the positions of each hotkey's
 walk whose prompt is full (count `skipped_full`) and starts no more episodes

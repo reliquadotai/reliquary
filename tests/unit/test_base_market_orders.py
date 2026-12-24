@@ -51,6 +51,9 @@ class Records:
         box[sid] = json.loads(json.dumps(record))
         return True
 
+    async def read_submission(self, job_id, sid):
+        return self.subs.get(job_id, {}).get(sid)
+
 
 class Ledgers:
     def __init__(self):
@@ -470,3 +473,57 @@ def test_the_record_carries_the_jobs_draw_offset():
     [job] = plain.pending_jobs(1)
     [sid] = _deliver(plain, job)
     assert "draw_offset" not in plain.record(sid)["market"], "the record's shape unchanged without one"
+
+
+class HoldingAudit(Audit):
+    """An audit that lost what it was handed since its last save: a restart asks it to take it again."""
+
+    def __init__(self):
+        super().__init__()
+        self.taken = {}
+
+    def holds(self, sid):
+        return sid in self.taken
+
+    def reconcile(self, order_id, job_id, source):
+        for sid in source.awaiting():
+            if not self.holds(sid) and (record := source.record(sid)) is not None:
+                self.taken[sid] = record
+        return len(self.taken)
+
+
+def test_a_restart_reads_back_the_written_records_the_audit_lost(tmp_path):
+    records = Records()
+    m = _market(tmp_path, records, audit=Audit())
+    src = m.orders[ORDER].source
+    [job] = src.pending_jobs(1)
+    sids = _deliver(src, job)
+    asyncio.run(src.flush())                            # written, and gone from the source's outbox
+    m.save_source(ORDER, force=True)
+    assert all(src.record(sid) is None for sid in sids)
+
+    audit = HoldingAudit()
+    again = _market(tmp_path, records, audit=audit).orders[ORDER].source
+    assert sorted(audit.taken) == sorted(sids)
+    assert audit.taken[sids[0]]["market"]["job_id"] == job.job_id
+    assert not again._written, "kept no longer than the hand-over"
+
+
+def test_an_unreadable_record_leaves_the_order_for_the_next_refresh(tmp_path):
+    records = Records()
+    m = _market(tmp_path, records, audit=Audit())
+    src = m.orders[ORDER].source
+    sids = _deliver(src, src.pending_jobs(1)[0])
+    asyncio.run(src.flush())
+    m.save_source(ORDER, force=True)
+
+    async def down(job_id, sid):
+        raise OSError("store down")
+
+    read, records.read_submission = records.read_submission, down
+    audit = HoldingAudit()
+    again = _market(tmp_path, records, audit=audit)
+    assert again.orders[ORDER].source is None and not audit.taken
+    records.read_submission = read
+    asyncio.run(again.refresh())
+    assert again.orders[ORDER].source is not None and sorted(audit.taken) == sorted(sids)

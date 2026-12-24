@@ -14,14 +14,9 @@ exercised end to end.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import time
-from types import SimpleNamespace
-from unittest.mock import MagicMock
 
-import pytest
-import torch
 
 from reliquary import constants as C
 from reliquary.environment.logic_tasks import generate_logic_task
@@ -33,18 +28,12 @@ from reliquary.protocol.submission import (
     BatchSubmissionRequest,
     RolloutSubmission,
 )
-from reliquary.shared.training_payload import (
-    decode_training_payload,
-    encode_training_payload,
-)
-from reliquary.trainer.train_runner import TrainRunner
 from reliquary.validator.admission import (
     AdmissionContext,
     AdmissionRuntimeMaterials,
     ParsedSubmission,
     score_and_finalize_submission,
 )
-from reliquary.validator.batcher import GrpoWindowBatcher
 from reliquary.validator.dedup import compute_rollout_hash
 from reliquary.validator.prompt_content import (
     prompt_content_sha256,
@@ -53,21 +42,10 @@ from reliquary.validator.prompt_content import (
 from reliquary.validator.selection_digest import (
     compute_rollouts_selection_digest,
 )
-from reliquary.validator.service import ValidationService
-from reliquary.validator.verifier import ProofResult
 
 
 ENVIRONMENT = "reliquarylogic_v1"
 PROFILE = "qwen3-4b-reliquary-logic-v8-dev1"
-
-
-class _Wallet:
-    class hotkey:
-        ss58_address = "validator-test"
-
-        @staticmethod
-        def sign(data: bytes) -> bytes:
-            return hashlib.sha256(data).digest()
 
 
 class _Tokenizer:
@@ -90,14 +68,6 @@ class _Model:
 
     def gradient_checkpointing_enable(self):
         return None
-
-
-def _index_for(check: str) -> int:
-    """First index whose family uses the given reward check."""
-    for index in range(20_000):
-        if generate_logic_task(index).check == check:
-            return index
-    raise AssertionError(f"no active family uses {check!r}")
 
 
 def _request(environment, prompt_idx: int, hotkey: str):
@@ -212,113 +182,3 @@ def test_profile_declares_the_environment_on_the_cpu_lane():
     # A logic puzzle must never start the code grader.
     assert spec.admission_resource_class == "cpu"
     assert spec.validator_authoritative_reward is True
-
-
-@pytest.mark.asyncio
-async def test_logic_environment_admission_seal_and_trainer(monkeypatch):
-    service = ValidationService(
-        wallet=_Wallet(),
-        model=_Model(),
-        tokenizer=_Tokenizer(),
-        env_mix=[(ENVIRONMENT, 2)],
-        use_drand=False,
-    )
-    assert service.env_targets == {ENVIRONMENT: 2}
-    environment = service.envs[ENVIRONMENT]
-
-    batcher = GrpoWindowBatcher(
-        window_start=50,
-        env=environment,
-        model=_Model(),
-        tokenizer=_Tokenizer(),
-        completion_text_fn=lambda rollout: "accepted"
-        if rollout.reward > 0.5
-        else "rejected",
-        verify_commitment_proofs_fn=lambda *_args, **_kwargs: ProofResult(
-            all_passed=True,
-            passed=1,
-            checked=1,
-            logits=torch.empty(0),
-        ),
-        verify_signature_fn=lambda *_args, **_kwargs: True,
-        drand_round_check_enabled=False,
-        batch_target=2,
-    )
-    batcher.difficulty_auction_enabled = True
-    batcher.randomness = "cd" * 16
-    batcher.seal_randomness = "ef" * 16
-
-    # One family per reward branch: equality and constraint satisfaction.
-    indices = [_index_for("equality"), _index_for("numbrix_path")]
-    families = {generate_logic_task(index).family for index in indices}
-    assert len(families) == 2
-
-    for position, prompt_idx in enumerate(indices):
-        prepared = _prepare(environment, prompt_idx, f"miner-{position}")
-        assert prepared.reject_reason is None
-        # The miner claimed 1.0 on every rollout; admission is authoritative.
-        assert prepared.rewards == [1.0] * (C.M_ROLLOUTS // 2) + [0.0] * (
-            C.M_ROLLOUTS // 2
-        )
-        assert prepared.task_family == "logic_v1"
-        reserved, reason, stage = batcher.reserve_prepared_identity(
-            prepared.request, prepared.rollout_hashes
-        )
-        assert (reserved, reason, stage) == (True, None, None)
-        assert batcher.accept_prepared_submission(prepared).accepted
-
-    selected, payouts = batcher.seal_batch()
-    assert len(selected) == 2
-    assert payouts == {"miner-0": 0.5, "miner-1": 0.5}
-    assert all(group.task_family == "logic_v1" for group in selected)
-
-    archived = {}
-    service._utility_telemetry.write_window = MagicMock()
-    import reliquary.infrastructure.archive_queue as archive_queue
-
-    monkeypatch.setattr(
-        archive_queue,
-        "get_archive_queue",
-        lambda: SimpleNamespace(
-            enqueue=lambda _window, payload: archived.update(payload)
-        ),
-    )
-    await service._archive_window(
-        {ENVIRONMENT: batcher},
-        {ENVIRONMENT: (selected, payouts)},
-    )
-    assert archived["batch_targets"] == {ENVIRONMENT: 2}
-    # Read the pin rather than repeating it: that the profile and registry
-    # agree is asserted in the unit tests, and repeating it here would make
-    # every regeneration break an unrelated file.
-    assert archived["environment_manifest_sha256_by_environment"] == {
-        ENVIRONMENT: get_environment_spec(ENVIRONMENT).environment_manifest_sha256
-    }
-    assert archived["batch"][0]["task_family"] == "logic_v1"
-    assert archived["batch"][0]["target_content_sha256"]
-
-    monkeypatch.setattr(C, "PROTOCOL_VERSION", 8)
-    encoded = encode_training_payload(
-        {ENVIRONMENT: selected},
-        window_start=50,
-        checkpoint_revision="candidate-base",
-        env_order=[ENVIRONMENT],
-        env_targets={ENVIRONMENT: 2},
-        window_quarantine={"quarantined": False, "reasons": []},
-    )
-    decoded = decode_training_payload(encoded)
-    assert decoded.env_targets == {ENVIRONMENT: 2}
-
-    trained = []
-    runner = TrainRunner(
-        object(),
-        ref_model=object(),
-        env_targets={ENVIRONMENT: 2},
-        env_order=[ENVIRONMENT],
-        assess_fn=lambda *_args, **_kwargs: SimpleNamespace(quarantined=False),
-        train_step_fn=lambda model, batches, **_kwargs: (
-            trained.append(len(batches[0])) or model
-        ),
-    )
-    assert runner.step(decoded) is True
-    assert trained == [2]

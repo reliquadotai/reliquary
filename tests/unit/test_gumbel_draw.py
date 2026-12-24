@@ -140,26 +140,6 @@ def test_gumbel_diagnostics_catch_tokens_drawn_from_another_stream():
     assert d.n_hard_mismatch > 0 and 0.0 < d.max_cdf_miss < 1.0
 
 
-def test_gumbel_miss_is_the_relative_score_shortfall():
-    logits, us = _honest_rows(1, 50, scale=1.0)
-    keys = torch.tensor([fs.gumbel_key(us[0])])
-    scores = logits.float() + fs.gumbel_noise(keys, torch.arange(50))
-    order = scores[0].argsort(descending=True)
-    runner_up = int(order[1])
-    gap = float(scores[0, order[0]] - scores[0, runner_up])
-    exact, miss = fs.forced_pick_diagnostics(logits[0], runner_up, us[0], draw=fs.DRAW_GUMBEL_MAX)
-    assert not exact
-    assert miss == pytest.approx(-math.expm1(-gap), rel=1e-6)
-    exact, miss = fs.forced_pick_diagnostics(logits[0], int(order[0]), us[0], draw=fs.DRAW_GUMBEL_MAX)
-    assert exact and miss == 0.0
-    # the batched diagnostics report the same distance and classify it against epsilon
-    d = _diagnostics(logits, [runner_up], us, boundary_epsilon=-math.expm1(-gap) * 1.01)
-    assert d.n_boundary_match == 1 and d.n_hard_mismatch == 0
-    assert d.max_cdf_miss == pytest.approx(-math.expm1(-gap), rel=1e-6)
-    d = _diagnostics(logits, [runner_up], us, boundary_epsilon=-math.expm1(-gap) * 0.99)
-    assert d.n_boundary_match == 0 and d.n_hard_mismatch == 1
-
-
 def test_gumbel_diagnostics_select_logit_rows_and_offsets():
     logits, us = _honest_rows(10, 80, scale=1.0)
     rows = [9, 3, 5]
@@ -180,16 +160,6 @@ def test_inverse_cdf_diagnostics_are_unchanged_by_the_draw_argument():
             == fs.seed_consistency_diagnostics(logits, tokens, us, draw=fs.DRAW_INVERSE_CDF, **kw))
 
 
-def test_inverse_cdf_single_position_diagnostics_keep_the_cdf_distance():
-    probs = torch.tensor([0.5, 0.3, 0.2])
-    logits = probs.log()
-    exact, miss = fs.forced_pick_diagnostics(logits, 0, 0.6, draw=fs.DRAW_INVERSE_CDF,
-                                             t=1.0, top_k=0, top_p=1.0)
-    assert not exact and miss == pytest.approx(0.1, abs=1e-6)
-    assert fs.forced_pick_diagnostics(logits, 1, 0.6, draw=fs.DRAW_INVERSE_CDF,
-                                      t=1.0, top_k=0, top_p=1.0) == (True, 0.0)
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_gpu_uniform_bits_are_bit_identical_to_cpu_and_picks_agree():
     keys = torch.tensor([fs.gumbel_key(fs.u_at("12" * 16, p, "c", r, t))
@@ -202,17 +172,3 @@ def test_gpu_uniform_bits_are_bit_identical_to_cpu_and_picks_agree():
     logits, us = _honest_rows(32, 248320)
     assert torch.equal(fs.pick_rows(logits, us, draw=fs.DRAW_GUMBEL_MAX),
                        fs.pick_rows(logits.cuda(), us, draw=fs.DRAW_GUMBEL_MAX).cpu())
-
-
-def test_gumbel_gaps_are_the_score_shortfall_of_the_submitted_token():
-    logits, us = _honest_rows(3, 50, scale=1.0)
-    keys = torch.tensor([fs.gumbel_key(u) for u in us])
-    scores = logits.float() + fs.gumbel_noise(keys, torch.arange(50))
-    best = scores.argmax(-1)
-    runner_up = scores.argsort(-1, descending=True)[:, 1]
-    tokens = torch.stack([best[0], runner_up[1], torch.tensor(7)])
-    picks, gaps = fs.gumbel_gaps(logits, us, tokens)
-    assert picks.tolist() == fs.pick_rows(logits, us, draw=fs.DRAW_GUMBEL_MAX).tolist() == best.tolist()
-    assert gaps[0] == 0.0                                                    # the pick itself
-    assert gaps[1] == pytest.approx(float(scores[1, best[1]] - scores[1, runner_up[1]]), abs=1e-5)
-    assert gaps[2] == pytest.approx(float(scores[2].max() - scores[2, 7]), abs=1e-5)

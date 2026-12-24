@@ -427,80 +427,6 @@ def test_the_fleet_counts_the_slots_of_machines_serving_the_signed_envs():
 
 # --- the miner ---
 
-from tests.unit import test_signed_miner as tm  # noqa: E402
-
-
-def _miner_run(tmp_path, *, grant_extra, max_live, episodes=24, concurrency=16):
-    signed = tm._transcript(tmp_path, status="expired")
-    sessions = tm.FakeSessions(grant={**tm._grant(signed), **grant_extra})
-    signed_runner = tm.runner(sessions, tm.FakeSandboxRunner(signed, status="expired", delay=0.01),
-                              max_live=max_live)
-    tm._mine_signed(signed_runner, episodes=episodes, concurrency=concurrency)
-    return sessions, signed_runner
-
-
-def test_the_miner_grows_to_the_announced_allowance(tmp_path):
-    sessions, signed_runner = _miner_run(tmp_path, grant_extra={"allowance": 10}, max_live=64)
-    assert signed_runner.allowance == 10 and signed_runner.live_limit == 10
-    assert sessions.peak == 10 and len(sessions.closed) == 24
-
-
-def test_the_miner_never_exceeds_its_own_bound(tmp_path):
-    sessions, signed_runner = _miner_run(tmp_path, grant_extra={"allowance": 50}, max_live=6)
-    assert signed_runner.live_limit == 6 and sessions.peak == 6
-
-
-def test_an_old_validator_keeps_the_miner_at_four(tmp_path):
-    sessions, signed_runner = _miner_run(tmp_path, grant_extra={}, max_live=64)
-    assert signed_runner.allowance is None and signed_runner.live_limit == 4 and sessions.peak == 4
-
-
-def test_a_quota_refusal_lowers_the_limit_and_holds_the_gate(tmp_path):
-    signed = tm._transcript(tmp_path)
-    signed_runner = tm.runner(tm.FakeSessions(grant=tm._grant(signed)), tm.FakeSandboxRunner(signed), max_live=64)
-    signed_runner._note_allowance(20)
-    assert signed_runner.live_limit == 20
-    refused = tm.SessionRefused("quota_live", {"allowance": 2, "max": 2}, retry_after=10.0, status=429)
-    assert signed_runner._note_refusal(refused) is refused
-    assert signed_runner.live_limit == 2 and signed_runner._not_before >= 10.0
-    signed_runner._note_allowance(0)
-    assert signed_runner.live_limit == 1                  # always at least one try
-    signed_runner._note_allowance(True)                   # not a count: ignored
-    assert signed_runner.live_limit == 1
-
-
-def test_the_live_limit_moves_both_ways():
-    from reliquary.miner.signed_episode import _LiveLimit
-
-    async def main():
-        limit = _LiveLimit(1)
-        await limit.acquire()
-        waiters = [asyncio.ensure_future(limit.acquire()) for _ in range(3)]
-        await asyncio.sleep(0)
-        assert limit.held == 1
-        limit.set_limit(3)                                  # grows: two waiters enter at once
-        await asyncio.sleep(0)
-        assert limit.held == 3 and sum(w.done() for w in waiters) == 2
-        limit.set_limit(1)                                  # shrinks: holders finish, nobody new enters
-        limit.release()
-        await asyncio.sleep(0)
-        assert limit.held == 2 and sum(w.done() for w in waiters) == 2
-        pending = next(w for w in waiters if not w.done())
-        pending.cancel()
-        await asyncio.gather(pending, return_exceptions=True)
-        limit.release()
-        limit.release()
-        await limit.acquire()
-        assert limit.held == 1
-
-    asyncio.run(main())
-
-
-def test_the_rl_runner_ignores_allowances():
-    from reliquary.miner.rl_episode_client import RlSignedEpisodeRunner
-
-    assert RlSignedEpisodeRunner.follows_allowance is False
-
 
 def test_fleet_full_refusals_are_counted_per_job_for_ten_minutes():
     book = SessionBook(SandboxPolicy())
@@ -646,7 +572,7 @@ def test_the_open_request_bounds_the_want(want, ok):
 
 
 def test_the_want_is_signed_with_the_engagement():
-    from reliquary.miner.signed_episode import signed_open_request
+    from tests.unit.session_requests import signed_open_request  # noqa: E402
     from reliquary.protocol.signatures import build_sandbox_open_binding
 
     kw = dict(hotkey="5Hot", job_id=JOB, prompt_index=3, sign_binding=lambda b: b.hex(), now=NOW,
@@ -657,90 +583,3 @@ def test_the_want_is_signed_with_the_engagement():
     bound = build_sandbox_open_binding(declared, validator_hotkey="5Val", path="/corpus/sandbox/sessions")
     assert bound.hex() == declared["signature"]
     assert signed_open_request(**kw, want=10_000)["engagement"]["want"] == MAX_SESSION_WANT
-
-
-def test_the_miner_declares_its_want_only_once_the_validator_reads_it(tmp_path):
-    sessions, signed_runner = _miner_run(tmp_path, grant_extra={"allowance": 10, WANT_ACCEPTED: True}, max_live=64)
-    wants = [body["engagement"].get("want") for body in sessions.opened]
-    assert wants[0] is None and set(wants[1:]) == {64}      # the first open learns it
-    assert signed_runner.declares_want and signed_runner.want == 64
-    (tmp_path / "old").mkdir()
-    old, old_runner = _miner_run(tmp_path / "old", grant_extra={"allowance": 10}, max_live=64)
-    assert not old_runner.declares_want
-    assert all("want" not in body["engagement"] for body in old.opened)
-
-
-def test_the_miners_want_is_its_batch_within_its_bound(tmp_path):
-    signed = tm._transcript(tmp_path)
-    signed_runner = tm.runner(tm.FakeSessions(grant=tm._grant(signed)), tm.FakeSandboxRunner(signed), max_live=64)
-    assert signed_runner.want == 64
-    from reliquary.miner.signed_episode import SignedSweEpisodeRunner
-
-    smaller = SignedSweEpisodeRunner(**{**_runner_kwargs(signed_runner), "max_live": 64, "want": 24})
-    assert smaller.want == 24
-    capped = SignedSweEpisodeRunner(**{**_runner_kwargs(signed_runner), "max_live": 6, "want": 24})
-    assert capped.want == 6
-
-
-def _runner_kwargs(signed_runner):
-    return dict(job=tm.JOB, hotkey=tm.HOT, sign_binding=lambda binding: "s", sessions=signed_runner._sessions,
-                model_name="m", renderer_model_dir="/ck", generate_url="http://127.0.0.1:1",
-                sampling=tm.JOB.sampling, source=signed_runner._source)
-
-
-def test_a_quota_refusal_also_turns_the_declaration_on(tmp_path):
-    signed = tm._transcript(tmp_path)
-    signed_runner = tm.runner(tm.FakeSessions(grant=tm._grant(signed)), tm.FakeSandboxRunner(signed), max_live=32)
-    refused = tm.SessionRefused("quota_live", {"allowance": 2, WANT_ACCEPTED: True}, retry_after=10.0, status=429)
-    signed_runner._note_refusal(refused)
-    assert signed_runner.declares_want and signed_runner._declared_want() == 32
-
-
-class RolledBackSessions(tm.FakeSessions):
-    """A validator that read wants, then was rolled back: it refuses the unknown field."""
-
-    def open(self, body):
-        if "want" in body["engagement"]:
-            self.opened.append(body)
-            raise tm.SessionRefused("malformed_request", {"errors": [{"loc": ["engagement", "want"],
-                                                                      "type": "extra_forbidden"}]}, status=422)
-        return super().open(body)
-
-
-def test_a_rolled_back_validator_turns_the_declaration_off_and_the_open_goes_through(tmp_path):
-    signed = tm._transcript(tmp_path)
-    sessions = RolledBackSessions(grant=tm._grant(signed))
-    ids = iter(f"{i:032x}" for i in range(1, 100))
-    signed_runner = tm.runner(sessions, tm.FakeSandboxRunner(signed), max_live=16, new_request_id=lambda: next(ids))
-    signed_runner.declares_want = True
-
-    async def main():
-        return await signed_runner._open(3, object())
-
-    grant = asyncio.run(main())
-    assert grant["session_id"] and not signed_runner.declares_want
-    first, second = sessions.opened
-    assert first["engagement"]["want"] == 16 and "want" not in second["engagement"]
-    assert first["request_id"] != second["request_id"] and signed_runner._wants == {}
-    # Other malformed refusals of an open without a want are raised as before.
-    bare = tm.runner(tm.FakeSessions(refuse=tm.SessionRefused("malformed_request", {}, status=422)),
-                     tm.FakeSandboxRunner(signed), max_live=16)
-    with pytest.raises(tm.SessionRefused):
-        asyncio.run(bare._open(3, object()))
-
-
-def test_the_rl_runner_never_declares():
-    from reliquary.miner.rl_episode_client import RlSignedEpisodeRunner
-
-    runner = object.__new__(RlSignedEpisodeRunner)
-    runner.declares_want, runner.want = True, 16
-    assert runner._declared_want() is None
-
-
-def test_each_hotkey_declares_its_share_of_the_process_batch():
-    from reliquary.miner.agentic_miner import declared_want
-
-    assert declared_want(64, 8, 1) == 8                  # the default --concurrency
-    assert declared_want(64, 128, 1) == 64               # bounded by --max-live-per-job
-    assert declared_want(64, 100, 3) == 34               # shared by its identities, rounded up
-    assert declared_want(64, 1, 4) == 1

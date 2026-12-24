@@ -348,15 +348,6 @@ def toolace(row: Mapping):
     return f"{system.strip()}\n\n{user}", None
 
 
-def unknown_schema(dataset: str) -> RowToPrompt:
-    """A placeholder for a source whose row schema is not written yet: ``check_sources``
-    refuses it before any streaming."""
-    def row_to_prompt(row: Mapping):
-        raise NotImplementedError(f"the row schema of {dataset} is not known yet")
-    row_to_prompt.unknown_schema = True
-    return row_to_prompt
-
-
 # --- the table ---------------------------------------------------------------
 # Verified on the Hub 2026-11-29 (dataset_info + a 3-row streaming peek through
 # row_to_prompt); see the base-task stock report.
@@ -430,15 +421,5 @@ def stream_hf_rows(source: StockSource) -> Iterable[Mapping]:
     return load_dataset(source.hf_repo, source.config, split=source.split, streaming=True)
 
 
-__all__ = [
-    "DOMAIN_WEIGHTS",
-    "EXCLUDED",
-    "GATED_SOURCES",
-    "SOURCES",
-    "StockSource",
-    "check_sources",
-    "exclusion_of",
-    "mcq_letter",
-    "stream_hf_rows",
-    "unknown_schema",
-]
+__all__ = ["DOMAIN_WEIGHTS", "EXCLUDED", "GATED_SOURCES", "SOURCES", "StockSource", "check_sources", "exclusion_of",
+    "mcq_letter", "stream_hf_rows"]

@@ -45,11 +45,16 @@ logger = logging.getLogger(__name__)
 CURRENT_ORDER: ContextVar[str | None] = ContextVar("base_market_order", default=None)
 RATE_WINDOW_S = 300.0      # measured units/s: units verified-delivered over this window
 DRAIN_S = 600.0            # queued units are wanted within this
+OPEN_AFTER_S = 450.0       # customers' work queued this long is open to every offer (an agentic turn waits 660 s)
 UPKEEP_EVERY_S, TICK_EVERY_S, SETTLE_EVERY_S, REFRESH_EVERY_S = 10.0, 30.0, 60.0, 60.0
 # Liveness beats on its own task: a slow upkeep (awaiting the bucket) is not downtime, a blocked loop is.
 ALIVE_EVERY_S = 5.0
+AUDIT_EVERY_S = 10.0              # the audit's sweep on its own loop: a slow upkeep (bucket writes) never delays a card's work
 REFILL_EVERY_S = 2.0              # an order's board slots refilled on their own loop, not after a whole upkeep pass
+LEASE_PACE_STALE_S = 5.0    # a lease ranks orders on remaining units at most this old
 SLOW_UPKEEP_STEP_S = 5.0          # an upkeep step this slow is logged with its time
+SLOW_SETTLE_S = 60.0              # so is a settle pass
+SETTLED_RECHECK_S = 3600.0        # a retired order with nothing left to pay is read again this often, not every pass
 # An order source's changes go to its journal as they happen; its full state is written (and the journal emptied)
 # at most this often, or once the journal passes JOURNAL_COMPACT_BYTES.
 JOURNAL_COMPACT_S, JOURNAL_COMPACT_BYTES = 60.0, 256 << 20
@@ -58,6 +63,9 @@ JOURNAL_COMPACT_S, JOURNAL_COMPACT_BYTES = 60.0, 256 << 20
 BACKGROUND_QUEUED_PER_MINER, BACKGROUND_WINDOW_MIN, BACKGROUND_WINDOW_MAX = 16, 64, 8192
 _AUTO = object()
 
+
+# Audit cards kept while the base serves orders, so that none waits for a card to boot.
+AUDIT_FLOOR_WITH_ORDERS = 1
 
 class _Journal:
     """One order source's journal file: a line per change, written whole or not at all (a failed write is cut
@@ -177,13 +185,17 @@ class BaseBoard(JobBoard):
         if owner is not None and owner != (order or CURRENT_ORDER.get()):
             raise JobError(f"unknown job {job_id}")
 
-    async def result(self, job_id: str, timeout_s: float, *, order: str | None = None):
+    async def result(self, job_id: str, timeout_s: float, *, order: str | None = None, reread: bool = False):
         """``order``: the reader's order when it is not the request's (an in-process source)."""
         self._mine(job_id, order)
-        out = await super().result(job_id, timeout_s)
-        if out is not None:
+        out = await super().result(job_id, timeout_s, reread=reread)
+        if out is not None and not reread:
             self._owner.pop(job_id, None)
         return out
+
+    def _forget(self, job_id: str) -> None:
+        super()._forget(job_id)
+        self._owner.pop(job_id, None)
 
     def cancel(self, job_id: str, *, order: str | None = None) -> None:
         self._mine(job_id, order)
@@ -336,6 +348,11 @@ class BaseMarket:
         self._detached_at: dict[str, float] = {}            # when an order left the registry
         self.detached: dict[str, OrderRuntime] = {}        # left the registry: settled on, not routable
         self._closed: set[str] = set()                     # retired client orders whose closing is written
+        self._written: dict[str, int] = {}                 # order -> pay documents flushed to its record store
+        self._settle_seen: dict[str, int] = {}             # order -> ``_written`` as its last settle pass started
+        self._open_seen: dict[str, int] = {}               # the same, for a whole pass that counted its open periods
+        self._idle_since: dict[str, float] = {}            # closed orders with nothing left to settle -> last read
+        self._settling: str | None = None                  # the order whose pay is being settled now
         if family is _AUTO:
             from reliquary.models.registry import family_for_repo
 
@@ -345,7 +362,8 @@ class BaseMarket:
         self.admission = Admission(ceiling_usd=ceiling_usd, reliability=reliability, trust=trust or TrustRamp(),
                                    coldkey_of=coldkey_of, clock=clock)
         self.admission.probation_open = lambda: self._audit_demand()["probation_open"]
-        self.scheduler = Scheduler(self.paces, clock=clock, silent=self._miner_silent)
+        self._lease_remaining: dict[str, tuple[object, float, float]] = {}     # order -> source, read at, units
+        self.scheduler = Scheduler(self._lease_paces, clock=clock, silent=self._miner_silent)
         self.continuations = Continuations(clock=clock)     # the gateway's delivered sequences (prefix continuation)
         self._store = JobStore(self.state / "base-jobs.sqlite3")
         audit = family.moe_audit if family is not None else None
@@ -366,6 +384,7 @@ class BaseMarket:
         self.pay_on_from_period: int | None = None
         self.audit = None          # the order audit coordinator (``audit.for_market``)
         self._finish_task: asyncio.Task | None = None   # the audit's verdicts being finished (one at a time)
+        self._audit_lock = asyncio.Lock()               # one audit sweep at a time (upkeep and its own loop)
         from reliquary.base_market.audit_pool import AuditPool
         self.audit_pool = AuditPool(clock=clock, default_card_units_s=float(
             os.environ.get("RELIQUARY_AUDIT_CARD_UNITS_S", "40000")))      # the cards the audit wants rented
@@ -400,18 +419,24 @@ class BaseMarket:
         try:
             d = json.loads(self._path().read_text())
         except (OSError, ValueError):
+            self.audit_pool.restore(None)
             return
         self.admission.restore(d.get("admission", {}))
         self._delivered_units = {str(k): float(v) for k, v in (d.get("delivered_units") or {}).items()}
         self._stops = d.get("stops") or {}
         self.pay_on_from_period = d.get("pay_on_from_period")
         self._final = set(d.get("final") or ())
+        try:
+            self.audit_pool.restore(d.get("audit_pool"))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            logger.exception("base market: audit pool state unreadable; starting from the cards that answer")
+            self.audit_pool.restore(None)
 
     def save(self) -> None:
         stops = {t: [o.stopped_at, o.stop_reason] for t, o in self.orders.items() if o.stopped_at is not None}
         body = json.dumps({"admission": self.admission.snapshot(), "delivered_units": self._delivered_units,
                            "stops": stops, "pay_on_from_period": self.pay_on_from_period,
-                           "final": sorted(self._final)})
+                           "final": sorted(self._final), "audit_pool": self.audit_pool.snapshot()})
         tmp = self._path().with_suffix(".tmp")
         tmp.write_text(body)
         tmp.replace(self._path())
@@ -433,6 +458,8 @@ class BaseMarket:
             logger.warning("base market: the registry lists none of its %d orders; detaching nothing", len(self.orders))
             return
         stops = getattr(self, "_stops", {})
+        ceiling = usd_to_share(self.admission.ceiling_usd, usd_per_alpha=self.usd_per_alpha,
+                               miner_alpha_per_period=self.miner_alpha_per_period)
         for task_id, task in tasks.items():
             if task_id in self._final:
                 continue                                    # settled for good (``_let_go``)
@@ -445,8 +472,10 @@ class BaseMarket:
                     runtime.stopped_at, runtime.stop_reason = stops[task_id]
             else:
                 runtime.task = task
-                if runtime.pay is not None:
+                # Terms never change under a settlement in progress: the next refresh brings them.
+                if runtime.pay is not None and task_id != self._settling:
                     runtime.pay.update(task)
+                    self._bound_price(runtime, ceiling)     # at once: the settle loop runs between two awaits
         for task_id, runtime in list(self.orders.items()):     # awaits inside: snapshot the orders
             if runtime.source is None and runtime.source_factory is not None:
                 await self._attach_source(task_id, runtime)
@@ -457,13 +486,15 @@ class BaseMarket:
             self._close_journal(task_id)
             self.detached[task_id] = self.orders.pop(task_id)
         now = self.clock()
-        ceiling = usd_to_share(self.admission.ceiling_usd, usd_per_alpha=self.usd_per_alpha,
-                               miner_alpha_per_period=self.miner_alpha_per_period)
         for task_id, runtime in self.orders.items():
-            if self.pricing.applied and runtime.pay is not None and not runtime.background:
-                runtime.pay.settler.set_max_price(settler_bound(runtime, ceiling))
+            if task_id != self._settling:
+                self._bound_price(runtime, ceiling)
             if runtime.check_stop(now):
                 self.board.fail_order(task_id)
+
+    def _bound_price(self, runtime: OrderRuntime, ceiling: float) -> None:
+        if self.pricing.applied and runtime.pay is not None and not runtime.background:
+            runtime.pay.settler.set_max_price(settler_bound(runtime, ceiling))
 
     def current(self) -> OrderRuntime | None:
         """The request's order: attached, or detached (its results and verdicts still served, no new jobs)."""
@@ -477,7 +508,19 @@ class BaseMarket:
         seen = self.board._contact.get(miner)           # phase 1 liveness book
         return seen is not None and self.clock() - seen > MINER_SILENT_S
 
-    def paces(self) -> dict[str, OrderPace]:
+    def _lease_paces(self) -> dict[str, OrderPace]:
+        """``paces`` for ranking a lease: counting an order's slots on every lease call held the event loop, so its
+        remaining units are up to ``LEASE_PACE_STALE_S`` old."""
+        self._lease_remaining = {k: v for k, v in self._lease_remaining.items() if k in self.orders}
+        return self.paces(remaining_of=self._recent_remaining)
+
+    def _recent_remaining(self, task_id: str, source) -> float:
+        now, kept = time.monotonic(), self._lease_remaining.get(task_id)
+        if kept is None or kept[0] is not source or now - kept[1] > LEASE_PACE_STALE_S:
+            kept = self._lease_remaining[task_id] = (source, now, source.progress()["remaining_units"])
+        return kept[2]
+
+    def paces(self, remaining_of: Callable[[str, object], float] | None = None) -> dict[str, OrderPace]:
         now = self.clock()
         queued: dict[str, float] = {}
         for j in self.board._jobs.values():
@@ -488,7 +531,9 @@ class BaseMarket:
             if o.kind == "order":
                 if o.source is None or o.background:      # the base task: no floor, no deadline
                     continue
-                remaining, deadline = o.source.progress()["remaining_units"], float(o.source.deadline_at)
+                remaining = (o.source.progress()["remaining_units"] if remaining_of is None
+                             else remaining_of(task_id, o.source))
+                deadline = float(o.source.deadline_at)
                 out[task_id] = OrderPace(task_id, remaining, deadline, self._rate(self._served, task_id, now))
                 continue
             remaining = (max(0.0, float(t.max_tokens) - self._delivered_units.get(task_id, 0.0))
@@ -508,8 +553,10 @@ class BaseMarket:
     def tick(self) -> None:
         now = self.clock()
         paces = self.paces()
-        queued = sum(j.units for j in self.board._jobs.values()
-                     if j.leased_by is None and j.job_class != "background")     # background asks for no miner
+        # Work still queued past OPEN_AFTER_S: the offers that cover the demand on paper do not do it, so every offer
+        # is admitted. Background asks for no miner.
+        queued = sum(math.inf if now - j.created > OPEN_AFTER_S else j.units for j in self.board._jobs.values()
+                     if j.leased_by is None and j.job_class != "background")
         demand = sum(floors(paces, now).values()) + queued / DRAIN_S
         measured = {hk: r for hk in list(self._rates) if (r := self._rate(self._rates, hk, now)) > 0}
         self.admission.tick(demand, measured, self.board.inflight(), silent=self._miner_silent)
@@ -539,16 +586,21 @@ class BaseMarket:
         return (committed + float(units)) / max(self._fleet(), 1.0)
 
     def _audit_demand(self) -> dict:
-        """The audit pool's load and the cards it wants rented (``audit_pool``: floor 1 while the base serves an
-        eval, batch or agentic order, quick to add, slow to release); new miners are let in only while the audit
+        """The audit pool's load and the cards it wants rented (``audit_pool``: floor ``AUDIT_FLOOR_WITH_ORDERS`` while the base serves an
+        eval, batch or agentic order); new miners are let in only while the audit
         keeps up."""
         from reliquary.base_market.audit import HOLD_S
 
-        floor = 1 if any(o.kind == "order" for o in self.orders.values()) else 0
+        # A stopped order stays in ``orders``, and the base task never ends: what they leave to audit asks for cards,
+        # they do not.
+        running = any(o.kind == "order" and not o.background and o.stopped_at is None for o in self.orders.values())
+        floor = AUDIT_FLOOR_WITH_ORDERS if running else 0
         backlog = getattr(self.audit, "backlog", None)
         b = backlog() if backlog is not None else {"units": 0.0, "oldest_s": 0.0}
         leased = self.audit.leased_by() if hasattr(self.audit, "leased_by") else ()
-        pool = self.audit_pool.update(floor=floor, backlog_units=b["units"], oldest_s=b["oldest_s"], leased_by=leased)
+        # The cards follow what they can take: a reveal still due from a miner waits for that miner, not a card.
+        pool = self.audit_pool.update(floor=floor, backlog_units=b.get("card_units", b["units"]),
+                                      oldest_s=b.get("card_oldest_s", b["oldest_s"]), leased_by=leased)
         return {"audit_backlog_units": b["units"], "audit_oldest_s": b["oldest_s"],
                 "audit_cards_wanted": pool["audit_cards_target"], **pool,
                 "probation_open": not b["oldest_s"] > HOLD_S / 2}
@@ -779,6 +831,16 @@ class BaseMarket:
                 return
             if applied:
                 logger.info("base market: order %s: %d journaled changes replayed", task_id, applied)
+        holds, load = getattr(self.audit, "holds", None), getattr(source, "load_written", None)
+        if holds is not None and load is not None:
+            # Delivered after the audit's last save, its record flushed before we stopped: only the store has it.
+            try:
+                found = await load(holds)
+            except Exception:  # noqa: BLE001 - only this order waits; retried at the next refresh
+                logger.exception("base market: order %s records not read back; retried", task_id)
+                return
+            if found:
+                logger.info("base market: order %s: %d submissions handed to the audit again", task_id, found)
         runtime.source = source
         if journaled:
             self.save_source(task_id, force=True)      # snapshot plus journal folded; the journal starts over
@@ -1058,15 +1120,7 @@ class BaseMarket:
         self.note_alive()
         self.board.sweep()
         lap("strikes")
-        if self.audit is not None:
-            try:
-                await self.audit.sweep(finish=False)
-            except Exception:  # noqa: BLE001 - the next pass retries
-                logger.exception("base market: audit sweep failed")
-            finally:
-                self.audit.save()                   # before the sources flush their records
-            if self._finish_task is None or self._finish_task.done():
-                self._finish_task = asyncio.create_task(self._finish_verdicts())
+        await self.audit_once()                     # saved before the sources flush their records
         lap("audit")
         await self._source_upkeep()
         lap("sources")
@@ -1077,33 +1131,78 @@ class BaseMarket:
         lap("reveals")
         for task_id, order in [*self.orders.items(), *self.detached.items()]:
             if order.pay is not None:
-                await self.ledger.flush(order.pay.records, order.pay.job_id, order.pay.settler.observe,
+                await self.ledger.flush(order.pay.records, order.pay.job_id, self._observer(task_id, order),
                                         only_order=task_id)
         lap("ledger")
         if sum(steps.values()) > SLOW_UPKEEP_STEP_S:
             logger.warning("base market: slow upkeep %.1fs (%s)", sum(steps.values()),
                            ", ".join(f"{k} {v:.1f}s" for k, v in steps.items()))
 
+    def _observer(self, task_id: str, order: OrderRuntime) -> Callable[[str, dict], None]:
+        def observe(sid: str, doc: dict) -> None:        # before the document leaves the outbox
+            self._written[task_id] = self._written.get(task_id, 0) + 1
+            order.pay.settler.observe(sid, doc)
+        return observe
+
+    def _all_seen(self, task_id: str) -> bool:
+        """The last settle pass read every pay document of the order: none waits in the outbox, none was flushed since
+        that pass started (settling runs beside the flushes)."""
+        return (self.ledger.oldest_unwritten(order_id=task_id) is None
+                and self._written.get(task_id, 0) == self._settle_seen.get(task_id, 0))
+
     async def settle_once(self) -> None:
+        """Each order's closed periods settled. A pass reads the order's settlement and lists its verdicts, so a closed
+        order with nothing left is read again every ``SETTLED_RECHECK_S`` only: the passes of 2026-12-24 took 5 min,
+        nearly all on orders finished for days. One order that fails is retried next pass, the others still settle."""
         for task_id, order in [*self.orders.items(), *self.detached.items()]:
-            window = None
-            if order.pay is not None:
-                window = await order.pay.settler.settle_once()
-                if window is not None:
-                    logger.info("base market: order %s settled period %d", task_id, window)
-                if order.spend is not None:
-                    await order.spend.write(settled=window is not None)
-            if self._settled_for_good(task_id, order, window):
-                self._let_go(task_id)
-            elif window is None and task_id not in self._closed and (
-                    task_id in self.detached or not order.task.active):          # retired, or left the registry
+            if self._idle(task_id, order):
+                continue
+            try:
+                self._settling = task_id
+                await self._settle_order(task_id, order)
+            except Exception:  # noqa: BLE001 - retried next pass
+                logger.exception("base market: order %s not settled; retried", task_id)
+            finally:
+                self._settling = None
+
+    def _idle(self, task_id: str, order: OrderRuntime) -> bool:
+        since = self._idle_since.get(task_id)
+        if since is None:
+            return False
+        if ((order.task.active and task_id not in self.detached) or not self._all_seen(task_id)
+                or not 0 <= self.clock() - since < SETTLED_RECHECK_S):
+            del self._idle_since[task_id]
+            return False
+        return True
+
+    async def _settle_order(self, task_id: str, order: OrderRuntime) -> None:
+        window, seen = None, self._written.get(task_id, 0)
+        if order.pay is not None:
+            settler = order.pay.settler
+            self._open_seen.pop(task_id, None)
+            counted_at = getattr(settler, "open_periods_at", None)
+            window = await settler.settle_once()
+            self._settle_seen[task_id] = seen
+            if getattr(settler, "open_periods_at", None) != counted_at:
+                self._open_seen[task_id] = seen
+            if window is not None:
+                logger.info("base market: order %s settled period %d", task_id, window)
+            if order.spend is not None:
+                await order.spend.write(settled=window is not None)
+        if self._settled_for_good(task_id, order, window):
+            self._let_go(task_id)
+        elif window is None and (task_id in self.detached or not order.task.active):   # retired, or left the registry
+            if task_id not in self._closed:
                 await self._close(task_id, order)
+            if (task_id in self._closed and order.spend is None and self._all_seen(task_id)
+                    and order.pay.settler.open_periods == {} and (order.source is None or order.source.quiet())):
+                self._idle_since[task_id] = self.clock()
 
     async def _close(self, task_id: str, order: OrderRuntime) -> None:
         """A retired client order with nothing left to settle writes its closing (``settler.write_closing``): the
         payer holds a retired contract order's pay until it is there. A market order pays as bid, with no contract
         debts, so its residual is a measured zero. Retried next pass while it fails."""
-        if order.background or order.pay is None or self.ledger.oldest_unwritten(order_id=task_id) is not None:
+        if order.background or order.pay is None or not self._all_seen(task_id):
             return
         settler = order.pay.settler
         write = getattr(settler, "write_closing", None)
@@ -1129,8 +1228,9 @@ class BaseMarket:
             totals = settler.totals if settler is not None else None
             retired = task_id in self.detached or not order.task.active
             settled = (retired and source.quiet() and settler is not None and settler.open_periods == {}
-                       and self.ledger.oldest_unwritten(order_id=task_id) is None)
+                       and self._all_seen(task_id))
             final = settled and totals is not None and bool(totals.get("complete", True))
+            unpaid = None if settled or not retired else self._unpaid_counts(task_id, source, settler, counts)
             if final and not getattr(source, "episodic", False):
                 # An episode order's settled totals also count each turn's pay; its verdicts are per episode
                 # (the source's), as the admin counts them.
@@ -1138,18 +1238,41 @@ class BaseMarket:
             state = ("drained" if retired and final else "retired" if retired
                      else "full" if counts["complete"] else "open")
             return {"job_id": job_id, "state": state, "prompts_total": len(source.job.prompts), **counts,
-                    "verified_tokens": int((totals or {}).get("verified_tokens", 0)),
+                    "verified_tokens": (unpaid if unpaid is not None
+                                        else int((totals or {}).get("verified_tokens", 0))),
                     "settled": int(settler.settled_count or 0) if settler is not None else 0,
                     "accepted_last_hour": self.ledger.delivered_since(task_id, self.clock() - 3600.0),
-                    "counts_complete": final}
+                    "counts_complete": final or unpaid is not None}
         return None
+
+    def _unpaid_counts(self, task_id: str, source, settler, counts: Mapping) -> int | None:
+        """A retired order's final verified tokens before its last periods are paid (delivery does not wait for pay;
+        ``drained`` still does), or None. Final only when the settled totals plus the open periods hold exactly the
+        source's verdicts: a stale settler pass, or one between a payment and its open period's removal, does not.
+        An episode order's settler also counts turn pay, so the verdicts cannot be compared: its counts are read
+        between two settle passes, the last one whole and after every document, with nothing left in the audit."""
+        totals = settler.totals if settler is not None else None
+        if (totals is None or not totals.get("complete", True) or not settler.open_periods
+                or not source.quiet() or not self._all_seen(task_id)):
+            return None
+        rows = [totals, *settler.open_periods.values()]
+        if getattr(source, "episodic", False):
+            holds = getattr(self.audit, "holds_order", None)
+            if (self._open_seen.get(task_id) != self._written.get(task_id, 0)
+                    or (holds is not None and holds(task_id))):
+                return None
+            return sum(int(r.get("verified_tokens", 0)) for r in rows)
+        if any(sum(int(r.get(k, 0)) for r in rows) != int(counts[of])
+               for k, of in (("verdicts", "audited"), ("passed", "passed"))):
+            return None
+        return sum(int(r.get("verified_tokens", 0)) for r in rows)
 
     def _settled_for_good(self, task_id: str, order: OrderRuntime, window) -> bool:
         """A stopped base shard with nothing left: drained, its pay documents written, its settler holding no
         unsettled verdict."""
         if not order.background or order.stopped_at is None or order.source is None or not order.source.drained():
             return False
-        if self.ledger.oldest_unwritten(order_id=task_id) is not None:
+        if not self._all_seen(task_id):
             return False
         return order.pay is None or (window is None and order.pay.settler.open_periods == {})
 
@@ -1163,6 +1286,30 @@ class BaseMarket:
         self._final.add(task_id)
         self.save()
         logger.info("base market: base shard %s settled for good; let go", task_id)
+
+    async def audit_once(self) -> None:
+        """One audit sweep (decisions, reveals in, held items due), saved; its verdicts finished on their own task."""
+        if self.audit is None:
+            return
+        async with self._audit_lock:
+            try:
+                await self.audit.sweep(finish=False)
+            except Exception:  # noqa: BLE001 - the next pass retries
+                logger.exception("base market: audit sweep failed")
+            finally:
+                self.audit.save()
+        if self._finish_task is None or self._finish_task.done():
+            self._finish_task = asyncio.create_task(self._finish_verdicts())
+
+    async def audit_forever(self) -> None:
+        """2026-12-23: upkeeps of 100 s (records and ledger flushes) held every item several passes before a card
+        could take it, with cards idle. The sweep runs every AUDIT_EVERY_S as well."""
+        while True:
+            await asyncio.sleep(AUDIT_EVERY_S)
+            try:
+                await self.audit_once()
+            except Exception:  # noqa: BLE001 - the next beat retries
+                logger.exception("base market audit loop failed")
 
     async def alive_forever(self) -> None:
         while True:
@@ -1180,21 +1327,39 @@ class BaseMarket:
                 logger.exception("base market refill failed")
             await asyncio.sleep(REFILL_EVERY_S)
 
+    async def settle_forever(self) -> None:
+        """On its own loop: a pass reads the bucket for every order, and the upkeep behind it (record and pay flushes,
+        episode starts) waited for it."""
+        while True:
+            started = time.monotonic()
+            try:
+                await self.settle_once()
+            except Exception:  # noqa: BLE001 - the next pass retries
+                logger.exception("base market settle failed")
+            took = time.monotonic() - started
+            if took > SLOW_SETTLE_S:
+                logger.warning("base market: slow settle %.0fs (%d orders, %d idle)", took,
+                               len(self.orders) + len(self.detached), len(self._idle_since))
+            await asyncio.sleep(max(UPKEEP_EVERY_S, SETTLE_EVERY_S - took))
+
     async def run_forever(self) -> None:
         alive = asyncio.create_task(self.alive_forever())
         refill = asyncio.create_task(self.refill_forever())
+        audit = asyncio.create_task(self.audit_forever())
+        settle = asyncio.create_task(self.settle_forever())
         try:
             await self._run_loops()
         finally:
             alive.cancel()
             refill.cancel()
+            audit.cancel()
+            settle.cancel()
 
     async def _run_loops(self) -> None:
-        last = {"refresh": 0.0, "tick": 0.0, "settle": 0.0}
+        last = {"refresh": 0.0, "tick": 0.0}
         while True:
             now = time.monotonic()
-            for name, every, step in (("refresh", REFRESH_EVERY_S, self.refresh),
-                                      ("tick", TICK_EVERY_S, None), ("settle", SETTLE_EVERY_S, self.settle_once)):
+            for name, every, step in (("refresh", REFRESH_EVERY_S, self.refresh), ("tick", TICK_EVERY_S, None)):
                 if now - last[name] < every:
                     continue
                 last[name] = now
@@ -1258,10 +1423,10 @@ def _audit_routes(app, market: BaseMarket) -> None:
         except ValueError as exc:
             return JSONResponse({"error": str(exc)[:500]}, status_code=422)
         try:
-            lease = market.audit.claim(body)
+            lease = await market.audit.claim_json(body)
         except LeaseRefused as exc:
             return JSONResponse({"error": exc.detail}, status_code=exc.status)
-        return Response(status_code=204) if lease is None else lease
+        return Response(status_code=204) if lease is None else Response(lease, media_type="application/json")
 
     @app.post(f"{AUDIT_PREFIX}/heartbeat")
     async def audit_heartbeat(request: Request):

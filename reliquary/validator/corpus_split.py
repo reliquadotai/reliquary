@@ -30,7 +30,6 @@ import signal
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -417,97 +416,4 @@ class Supervisor:
             self.stop()
 
 
-async def preflight(served) -> SimpleNamespace:
-    """What the single process checks before it loads a model, here before
-    any child starts: the manifests, order jobs, one checkpoint and proof
-    for all, the checkpoint's download and fingerprint."""
-    from huggingface_hub import snapshot_download
-
-    from reliquary.corpus.encoding import checkpoint_fingerprint
-    from reliquary.eval.prompt_source import is_order_job_id
-    from reliquary.infrastructure.corpus_job_store import BucketJobStore
-    from reliquary.protocol.profiles import ACTIVE_PROTOCOL_PROFILE, toploc_proof
-    from reliquary.corpus.job import job_dtype
-    from reliquary.validator.corpus_validator import multi_job_refusal, startup_refusal
-
-    for entry, _ in served:
-        if is_order_job_id(entry.job_id):
-            raise RuntimeError(f"task {entry.task_id!r} is an order job (eval or generation): "
-                               "the order control serves it, never the corpus control")
-    store = BucketJobStore()
-    manifests = []
-    for entry, _ in served:
-        job, _ = await store.read_job(str(entry.job_id))
-        if job is None:
-            raise RuntimeError(f"task {entry.task_id!r} declares job {entry.job_id!r} "
-                               "but it has no manifest")
-        manifests.append((entry, job))
-    if len(manifests) > 1:
-        carried = all(getattr(e, "contract", None) is not None for e, _ in manifests)
-        refusal = multi_job_refusal(
-            manifests,
-            process_contract=ACTIVE_PROTOCOL_PROFILE.to_generation_contract() if carried else None)
-        if refusal:
-            raise RuntimeError(refusal)
-    first = manifests[0][1]
-    directory = Path(await asyncio.to_thread(
-        snapshot_download, first.checkpoint_repo, revision=first.checkpoint_revision))
-    fingerprint = await asyncio.to_thread(checkpoint_fingerprint, directory)
-    for entry, job in manifests:
-        refusal = startup_refusal(entry, job, ACTIVE_PROTOCOL_PROFILE, fingerprint)
-        if refusal:
-            raise RuntimeError(refusal if len(manifests) == 1
-                               else f"task {entry.task_id!r}: {refusal}")
-    return SimpleNamespace(directory=str(directory), fingerprint=fingerprint,
-                           proof=toploc_proof(ACTIVE_PROTOCOL_PROFILE),
-                           model_id=first.checkpoint_repo,
-                           model_revision=first.checkpoint_revision,
-                           dtype=job_dtype(first),
-                           jobs=[(str(e.task_id), str(j.job_id)) for e, j in manifests],
-                           episode_jobs=[str(j.job_id) for _, j in manifests
-                                         if getattr(j, "episode", None) is not None])
-
-
-async def run_corpus_split(*, served, netuid: int, http_host: str, http_port: int,
-                           set_weights: bool, registration_gate: bool = True,
-                           hot: bool = False, remote_audit: bool = False,
-                           settle_every_seconds: float = 60.0) -> None:
-    """The CLI's entry: preflight, plan, supervise until SIGTERM."""
-    if set_weights:
-        raise RuntimeError("the split validator does not set weights; run it with "
-                           "--no-set-weights (the RL validator's setter pays every task)")
-    if remote_audit:
-        raise RuntimeError("remote audit executors are not served by the split validator; "
-                           "unset RELIQUARY_CORPUS_REMOTE_AUDIT or RELIQUARY_CORPUS_SPLIT")
-    from reliquary.validator.corpus_validator import period_served
-
-    served, dropped = period_served(served)
-    checked = await preflight(served)
-    # Before any child starts: an episode job is judged and graded in the front.
-    groups = plan_groups(os.environ.get(JUDGES_ENV), checked.jobs,
-                         front_only=checked.episode_jobs,
-                         ignored={str(n) for e in dropped for n in (e.task_id, e.job_id)})
-    run_dir = os.environ.get(DIR_ENV) or DEFAULT_RUN_DIR
-    spec = SplitSpec(served=list(served), directory=checked.directory,
-                     fingerprint=checked.fingerprint, proof=checked.proof, run_dir=run_dir,
-                     groups=groups, http_host=http_host, http_port=http_port, netuid=netuid,
-                     registration_gate=registration_gate, hot=hot,
-                     settle_every_seconds=settle_every_seconds,
-                     model_id=checked.model_id, model_revision=checked.model_revision,
-                     dtype=getattr(checked, "dtype", "bfloat16"))
-    in_front = [j for _, j in checked.jobs if spec.group_of(j) is None]
-    logger.info("corpus split: judge processes %s; judged in the front %s; run dir %s",
-                groups, in_front, run_dir)
-    await Supervisor(spec).run()
-
-
-__all__ = [
-    "FrontSplit",
-    "SplitSpec",
-    "Supervisor",
-    "child_main",
-    "judge_socket",
-    "plan_groups",
-    "preflight",
-    "run_corpus_split",
-]
+__all__ = ["FrontSplit", "SplitSpec", "Supervisor", "child_main", "judge_socket", "plan_groups"]

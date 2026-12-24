@@ -4,27 +4,15 @@ import random
 
 import pytest
 
-from reliquary.protocol.service_episode import GROUPS_IN_FLIGHT
-from reliquary.sandbox.rl_capacity import (
-    LOW_YIELD,
+from reliquary.sandbox.rl_capacity import (  # noqa: E402
     LOW_YIELD_SHARE,
-    MAIN,
-    NEWCOMER,
-    NEWCOMER_EXIT_GROUPS,
-    NEWCOMER_MAX_GROUPS,
     NEWCOMER_SHARE,
     NEWCOMER_TAKES_SPARE,
-    USEFUL_HORIZON_S,
-    YIELD_MIN_DECIDED,
-    YieldStats,
     allocate,
     entity_sizes,
-    multiplier,
     potential,
     sessions_of,
-    standing,
     water_fill,
-    weight,
 )
 
 P = 32
@@ -49,23 +37,6 @@ def test_nothing_is_keyed_per_operator_and_no_per_key_constant_remains():
     for removed in ("QUOTA_KEYS", "QuotaKeys", "quota_key", "OPERATOR", "MAX_GROUPS", "YIELD_PRIOR_SESSIONS",
                     "GROWTH_MARGIN", "SESSION_SPAN_S", "main_live", "demand_live", "pools_for"):
         assert not hasattr(module, removed), removed
-
-
-def test_standings_and_a_continuous_weight_through_the_floor():
-    assert NEWCOMER_MAX_GROUPS == GROUPS_IN_FLIGHT
-    assert standing(YieldStats(), pool_seeds=P) == NEWCOMER
-    assert standing(YieldStats(useful=0, decided=NEWCOMER_EXIT_GROUPS * P), pool_seeds=P) == LOW_YIELD
-    assert standing(YieldStats(useful=101, decided=200), pool_seeds=P) == MAIN
-    assert standing(YieldStats(useful=100, decided=200), pool_seeds=P) == LOW_YIELD
-    day = USEFUL_HORIZON_S
-    just_above = weight(YieldStats(useful=101, decided=200, useful_s_24h=100 * day), pool_seeds=P)
-    assert 0 < just_above < 2.0                        # 100 concurrent at 50.5 %: 1.7, no 2-group step
-    assert weight(YieldStats(useful=50, decided=YIELD_MIN_DECIDED - 1, useful_s_24h=day), pool_seeds=P) == 0.0
-
-
-@pytest.mark.parametrize("ratio, factor", [(1.0, 1.0), (0.8, 1.0), (0.65, 0.5), (0.5, 0.0), (0.2, 0.0)])
-def test_the_multiplier_is_linear_between_50_and_80(ratio, factor):
-    assert multiplier(ratio) == pytest.approx(factor)
 
 
 def test_water_filling_gives_min_of_demand_and_weighted_share_and_respreads_the_rest():

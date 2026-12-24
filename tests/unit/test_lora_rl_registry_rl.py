@@ -316,3 +316,27 @@ def test_a_group_s_rewards_feed_the_prompt_book_and_the_next_pass_skips_solved_p
         asyncio.run(group.compute_group_rewards(trajectories(*rewards), []))
     assert sorted(g.index for g in dataset.get_batch(1)[:2]) == [2, 3]
     assert PromptBook(book_file).solved == {"a": {0, 1}}
+
+
+def test_a_dropped_grading_call_is_asked_again(monkeypatch):
+    import asyncio
+
+    from reliquary.environment.grader_client import GraderInfrastructureError
+    from reliquary.lora_rl import registry_rl
+
+    class Flaky:
+        calls = 0
+
+        def compute_reward(self, problem, completion):
+            self.calls += 1
+            if self.calls < 3:
+                raise GraderInfrastructureError("customer_env: reward_host_unreachable")
+            return 0.5
+
+    monkeypatch.setattr(registry_rl, "GRADE_BACKOFF_S", (0.0,))
+    env = Flaky()
+    assert asyncio.run(registry_rl.graded(env, {}, "x")) == 0.5 and env.calls == 3
+
+    monkeypatch.setattr(registry_rl, "GRADE_RETRY_S", 0.0)
+    with pytest.raises(GraderInfrastructureError):
+        asyncio.run(registry_rl.graded(Flaky(), {}, "x"))

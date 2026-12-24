@@ -107,15 +107,27 @@ def _validate_entry(entry: object, job_id: str, hotkey: str) -> Mapping:
 # check still refuses some honest samples at T < 1 (2026-11-07), and a ban carried
 # to every order would cost an honest miner a week.
 TRUST_FIELDS = ("audited_passed",)
+# A base market also shares the forfeit (its orders draw on one hotkey's whole flow, `base_market.audit`): a
+# confirmed failure on one order forfeits that hotkey's unpaid work on all of them. Not a ban: at most a hold's work.
+BASE_TRUST_FIELDS = ("audited_passed", "forfeit_before")
 
 
-def _standing(state: MinerState, cap: int | None) -> dict:
+def _standing(state: MinerState, cap: int | None, fields=TRUST_FIELDS) -> dict:
     """The trust document's entry: the standing alone, its pass count capped at
     the probation it decides (past it, a pass changes nothing there)."""
-    entry = {field: getattr(state, field) for field in TRUST_FIELDS}
+    entry = {field: getattr(state, field) for field in fields}
     if cap is not None:
         entry["audited_passed"] = min(entry["audited_passed"], cap)
     return entry
+
+
+def _shared(state: MinerState, standing: MinerState, fields) -> MinerState:
+    """``state`` with the trust document's fields; a forfeit keeps the later of the two."""
+    values = {field: getattr(standing, field) for field in fields}
+    if "forfeit_before" in values:
+        values["forfeit_before"] = max((t for t in (state.forfeit_before, standing.forfeit_before) if t is not None),
+                                       default=None)
+    return replace(state, **values)
 
 
 class MinerStates:
@@ -123,16 +135,19 @@ class MinerStates:
     ``trust_id``, each hotkey's probation progress (``TRUST_FIELDS``) comes from
     and goes to that shared document instead."""
 
-    __slots__ = ("_records", "_job_id", "_sleep", "_clock", "_mirror", "_mirror_lock", "_trust", "_trust_cap")
+    __slots__ = ("_records", "_job_id", "_sleep", "_clock", "_mirror", "_mirror_lock", "_trust", "_trust_cap",
+                 "_trust_fields")
 
     def __init__(self, records, job_id: str, *, sleep=asyncio.sleep, clock=time.time,
-                 trust_id: str | None = None, trust_cap: int | None = None) -> None:
+                 trust_id: str | None = None, trust_cap: int | None = None,
+                 trust_fields: tuple[str, ...] = TRUST_FIELDS) -> None:
         self._records = records
         self._job_id = job_id
         self._sleep = sleep
         self._clock = clock
         self._trust = MinerStates(records, trust_id, sleep=sleep, clock=clock) if trust_id else None
         self._trust_cap = trust_cap
+        self._trust_fields = tuple(trust_fields)
         # The last document read or written, and when: the miner status route
         # answers from it instead of reading the store per request.
         self._mirror: tuple[Mapping, float] | None = None
@@ -154,7 +169,7 @@ class MinerStates:
         if trust is None:
             trust = (self._trust.mirror() or ({}, 0.0))[0]
         standing = self._trust._own(trust, hotkey)
-        return replace(state, **{field: getattr(standing, field) for field in TRUST_FIELDS})
+        return _shared(state, standing, self._trust_fields)
 
     def mirror(self) -> tuple[Mapping, float] | None:
         """The last document seen and when, or None before any read."""
@@ -220,9 +235,11 @@ class MinerStates:
                 if self._trust is not None:
                     # The standing first: a crash before the order's own write then re-applies
                     # the change, which counts a pass again (up to the cap) or resets again.
-                    standings = {hotkey: _standing(state, self._trust_cap) for hotkey, state in updated.items()}
+                    fields = self._trust_fields
+                    standings = {hotkey: _standing(state, self._trust_cap, fields)
+                                 for hotkey, state in updated.items()}
                     moved = {hotkey: entry for hotkey, entry in standings.items()
-                             if entry != _standing(self._trust._own(trust, hotkey), self._trust_cap)}
+                             if entry != _standing(self._trust._own(trust, hotkey), self._trust_cap, fields)}
                     if moved:
                         shared = {**trust, **moved}
                         await self._records.write_miners(self._trust._job_id, shared, trust_etag)

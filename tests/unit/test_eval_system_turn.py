@@ -10,8 +10,6 @@ import pytest
 
 from reliquary.environment.agentic.types import EpisodeTask
 from reliquary.eval import prompt_source as ps
-from reliquary.eval.qualify_executor import qualify_lease
-from reliquary.eval.qualify_protocol import QualifyLease
 from reliquary.validator.corpus_service import ChatTemplatePromptRenderer, SingleTurnPromptJob
 
 
@@ -108,30 +106,6 @@ def test_the_renderer_adds_the_system_turn_only_when_there_is_one():
     assert tokenizer.seen[0] == ([{"role": "user", "content": "q"}],
                                  {"tokenize": False, "add_generation_prompt": True,
                                   "enable_thinking": True})
-
-
-def test_the_qualification_lease_carries_the_system_turn():
-    lease = {"protocol": "reliquary.corpus-audit/v1", "type": "qualify", "lease_id": "a" * 32,
-             "qualification_id": "order-q1", "model_id": "m", "model_revision": "r" * 40,
-             "chunk_tokens": 32, "topk": 128, "expires_at": 1e12,
-             "prompts": [{"problem_id": "p0", "text": "q0", "system": "be brief"},
-                         {"problem_id": "p1", "text": "q1"}],
-             "completions": 2, "sampling": {"temperature": 1.0}, "max_new_tokens": 16,
-             "thinking": False}
-    QualifyLease.model_validate(lease)
-    tokenizer = Tokenizer()
-
-    class Generator:
-        def generate_many(self, prompts, ns):
-            return [[SimpleNamespace(tokens=[1], proofs=["p"]) for _ in range(n)] for n in ns]
-
-    qualify_lease(lease, tokenizer=tokenizer, generator=Generator(),
-                  score=lambda items: [("proof_undecodable", ()) for _ in items],
-                  model_info={"gpu_count": 1, "gpu": "H100", "vllm_version": "0.1",
-                              "checkpoint_sha256": "d" * 64}, clock=lambda: 0.0)
-    assert [m for m, _ in tokenizer.seen] == [
-        [{"role": "system", "content": "be brief"}, {"role": "user", "content": "q0"}],
-        [{"role": "user", "content": "q1"}]]
 
 
 def test_qualification_prompts_from_set_rows():

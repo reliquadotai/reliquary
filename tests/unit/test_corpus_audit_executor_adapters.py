@@ -266,6 +266,54 @@ def test_a_failed_batch_is_replayed_one_by_one(events, monkeypatch):
     assert events == [("set", 3), ("score", 1), ("set", 2), ("score", 1)]
 
 
+def test_an_item_with_images_is_replayed_alone_with_its_images(monkeypatch):
+    """Never in a batch, which reads text only: the two text items go together, it goes through the whole model."""
+    from reliquary.shared import vision_inputs
+
+    shape, log = RoutingShape(layers=2, top_k=2, experts=8), []
+    routing = lambda rows: encode_routing(bytes([0, 1] * (rows * 2)))  # noqa: E731
+    monkeypatch.setattr(vision_inputs, "commit_vision",
+                        lambda commit, model, device=None: {"pixel_values": commit["images"]})
+
+    def fake_score(model, rows, **kw):
+        log.append(("score", [len(r[0]) for r in rows], corpus_audit._VISION.get()))
+        return [("ok", ()) for _ in rows], 0.0, 0.0
+
+    monkeypatch.setattr(corpus_audit, "score_sequences", fake_score)
+
+    class Replay:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def set_many(self, entries):
+            log.append(("set_many", [len(t) for t, *_ in entries]))
+
+        def stats_of(self, j):
+            return j, 1
+
+        def set(self, canonical, rows, prompt_len):
+            log.append(("set", rows))
+
+        def stats(self):
+            return 5, 9
+
+        def clear(self):
+            pass
+
+    image = "data:image/png;base64,AA"
+    ex = _executor(_Model(), routing_shape=shape, replay_for=lambda model: Replay())
+    out = ex._score(_lease([_item([1, 2, 3, 4], routing=routing(3)),
+                            {**_item([5, 6, 7, 8, 9], routing=routing(4)), "images": [image]},
+                            _item([5, 6, 7], routing=routing(2))]))
+    assert [o["routing"] for o in out] == [{"cells_over": 0, "cells": 1}, {"cells_over": 5, "cells": 9},
+                                           {"cells_over": 1, "cells": 1}]
+    assert log == [("set_many", [4, 3]), ("score", [4, 3], None),
+                   ("set", 4), ("score", [5], {"pixel_values": [image]})]
+
+
 def test_load_test_item_without_adapter_is_an_error_result():
     ex = _executor(_Model())
     sha, ok, detail = ex._load_test(_lease([_item([1] * 20, load_test=True)]))

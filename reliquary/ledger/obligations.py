@@ -458,12 +458,6 @@ def valued_under(document: Mapping, ceilings: Sequence[Ceiling],
     return None, "unvalued", None
 
 
-def resolve_rate(document: Mapping, ceilings: Sequence[Ceiling], policy: RatePolicy) -> tuple[float | None, str]:
-    """The miner alpha per period an archive's shares convert at, and where it came from."""
-    rate, source, _ = valued_under(document, ceilings, policy)
-    return rate, source
-
-
 # -- the pay calendar -------------------------------------------------------------------------------------------
 
 
@@ -827,15 +821,34 @@ def _rewards(document: Mapping) -> dict[str, Fraction]:
     return rewards
 
 
+# The first entry period whose per-base market archives are paid their leases' prices. Earlier ones keep the bound
+# their batches were announced at: the watch recomputes a paid batch to the rao.
+BID_PAID_FROM_ENTRY = 24_329
+
+
+def _pays_its_bids(document: Mapping) -> bool:
+    """Whether the settler paid each lease its own price (``CorpusPeriodSettler.pays_as_bid``): a contract, or a
+    per-base market order. The latter carries no mark: its budget is past its cap, which min(cap, price x units)
+    never is."""
+    if document.get("payout_rail") != "collector":
+        return False
+    if document.get("pricing") == "contract":
+        return True
+    budget, cap = document.get("budget"), document.get("cap")
+    return (document.get("pricing") is None and budget is not None and cap is not None
+            and int(document.get("entry_period") or 0) >= BID_PAID_FROM_ENTRY
+            and _fraction(budget, "the archive's budget") > _fraction(cap, "the archive's cap") > 0)
+
+
 def _archive_bound(document: Mapping, pay_ceiling: float | None) -> Fraction | None:
     """The most an archive's work period may pay, in pool share: its budget (the
     settler's min(cap, price x units)) and the weight setter's bound
-    (``cp.archive_bound``: its cap, never past the task's pay ceiling). A contract archive on the collector rail:
-    its budget alone (price x units)."""
+    (``cp.archive_bound``: its cap, never past the task's pay ceiling). An archive that pays its leases'
+    prices (``_pays_its_bids``): its budget alone (price x units)."""
     bounds = []
     if document.get("budget") is not None:
         bounds.append(_fraction(document["budget"], "the archive's budget"))
-    if document.get("pricing") == "contract" and document.get("payout_rail") == "collector":
+    if _pays_its_bids(document):
         # Paid by the collector at its leases' prices: its budget (ceiling x tokens) alone bounds it, not the cap.
         return min(bounds) if bounds else None
     recorded = document.get("cap")
@@ -883,58 +896,11 @@ def _units(document: Mapping, rewards: Mapping[str, Fraction], ceilings: Sequenc
     return {hotkey: round(tokens * share / total) for hotkey, share in rewards.items()}
 
 
-__all__ = [
-    "ArchiveRef",
-    "CAPPED_ORDER_BUDGET",
-    "CAPPED_PERIOD_BUDGET",
-    "Ceiling",
-    "Closing",
-    "DUE",
-    "EARNED",
-    "HELD",
-    "Ledger",
-    "Obligation",
-    "PRICING_AUCTION",
-    "PRICING_FIXED",
-    "PayTerms",
-    "PendingWork",
-    "RAO_PER_ALPHA",
-    "RATE_CHAIN",
-    "RATE_FIXED",
-    "RATE_FROZEN",
-    "RATE_FROZEN_LATEST",
-    "FALLBACKS",
-    "FALLBACK_CHAIN",
-    "FALLBACK_LATEST",
-    "RatePolicy",
-    "LEDGER_STATES",
-    "MAX_TASK_SHARE",
-    "CLOSING_MISSING",
-    "CLOSING_UNREADABLE",
-    "contract_holds",
-    "STATES",
-    "UNIT_OUTPUT_AND_PROMPT_TOKENS",
-    "UNIT_OUTPUT_TOKENS",
-    "UNIT_PERIOD_SHARE",
-    "UNIT_RL_ROLLOUTS",
-    "UNIT_TYPES",
-    "amount_rao",
-    "archive_parts",
-    "build_ledger",
-    "by_hotkey",
-    "day_start",
-    "due_at",
-    "next_pass",
-    "obligation_id",
-    "origin_entry",
-    "pass_day",
-    "pay_instant",
-    "pending_from_archives",
-    "resolve_rate",
-    "settled_under",
-    "state_at",
-    "unit_type_of",
-    "utc_day",
-    "valued_under",
-    "work_day",
-]
+__all__ = ["ArchiveRef", "CAPPED_ORDER_BUDGET", "CAPPED_PERIOD_BUDGET", "Ceiling", "Closing", "DUE", "EARNED", "HELD",
+    "Ledger", "Obligation", "PRICING_AUCTION", "PRICING_FIXED", "PayTerms", "PendingWork", "RAO_PER_ALPHA",
+    "RATE_CHAIN", "RATE_FIXED", "RATE_FROZEN", "RATE_FROZEN_LATEST", "FALLBACKS", "FALLBACK_CHAIN", "FALLBACK_LATEST",
+    "RatePolicy", "LEDGER_STATES", "MAX_TASK_SHARE", "CLOSING_MISSING", "CLOSING_UNREADABLE", "contract_holds",
+    "STATES", "UNIT_OUTPUT_AND_PROMPT_TOKENS", "UNIT_OUTPUT_TOKENS", "UNIT_PERIOD_SHARE", "UNIT_RL_ROLLOUTS",
+    "UNIT_TYPES", "amount_rao", "archive_parts", "build_ledger", "by_hotkey", "day_start", "due_at", "next_pass",
+    "obligation_id", "origin_entry", "pass_day", "pay_instant", "pending_from_archives", "settled_under", "state_at",
+    "unit_type_of", "utc_day", "valued_under", "work_day"]

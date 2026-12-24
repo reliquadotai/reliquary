@@ -30,14 +30,18 @@ def sequences_digest(sequences) -> bytes:
 
 
 def build_lease_binding(*, hotkey: str, at: int, max_jobs: int, adapters_held, validator_hotkey: str,
-                        path: str, free_tokens: int | None = None, max_context: int | None = None) -> bytes:
-    """``free_tokens`` / ``max_context`` (per-base market) are covered only when given: an old binding is unchanged."""
+                        path: str, free_tokens: int | None = None, max_context: int | None = None,
+                        max_images: int | None = None) -> bytes:
+    """``free_tokens`` / ``max_context`` (per-base market) and ``max_images`` (a miner whose engine reads images) are
+    covered only when given: an old binding is unchanged."""
     held = ",".join(sorted(str(a) for a in adapters_held)).encode()
     extra = []
     if free_tokens is not None:
         extra.append(b"free_tokens:" + int(free_tokens).to_bytes(8, "big"))
     if max_context is not None:
         extra.append(b"max_context:" + int(max_context).to_bytes(8, "big"))
+    if max_images is not None:
+        extra.append(b"max_images:" + int(max_images).to_bytes(4, "big"))
     return _bound(TINKER_LEASE_DOMAIN, [str(hotkey).encode(), int(at).to_bytes(8, "big"),
                                         int(max_jobs).to_bytes(4, "big"), hashlib.sha256(held).digest(),
                                         *extra, *_audience(validator_hotkey, path)])
@@ -90,7 +94,8 @@ def verify_lease(body: dict, *, validator_hotkey: str, path: str) -> bool:
         binding = build_lease_binding(hotkey=body["miner_hotkey"], at=body["at"], max_jobs=body["max_jobs"],
                                       adapters_held=body.get("adapters_held") or [],
                                       validator_hotkey=validator_hotkey, path=path,
-                                      free_tokens=body.get("free_tokens"), max_context=body.get("max_context"))
+                                      free_tokens=body.get("free_tokens"), max_context=body.get("max_context"),
+                                      max_images=body.get("max_images"))
     except (KeyError, TypeError, ValueError, OverflowError):
         return False
     return verify_hotkey_signature(str(body["miner_hotkey"]), binding, str(body.get("signature") or ""))
@@ -137,8 +142,3 @@ def verify_reveal(body: dict, *, validator_hotkey: str, path: str) -> bool:
     except (KeyError, TypeError, ValueError, OverflowError):
         return False
     return verify_hotkey_signature(str(body["miner_hotkey"]), binding, str(body.get("signature") or ""))
-
-
-def sign(wallet_hotkey, binding: bytes) -> str:
-    """The miner side: ``wallet.hotkey`` signs the binding (hex)."""
-    return wallet_hotkey.sign(binding).hex()

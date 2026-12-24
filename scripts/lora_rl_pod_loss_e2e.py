@@ -110,7 +110,13 @@ def parse_jsonl(text: str) -> list[dict]:
 
 def metric_rows(rows: Iterable[Mapping]) -> list[dict]:
     """The training rows of ``metrics.jsonl`` (as the supervisor counts them)."""
-    return [dict(r) for r in rows if BATCH_KEY in r]
+    # This script also runs standalone on the operator's machine.
+    result = []
+    for row in rows:
+        batch = row.get(BATCH_KEY, row.get("training_client/step"))
+        if isinstance(batch, (int, float)) and not isinstance(batch, bool) and 0 <= batch <= 2**53 - 1 and int(batch) == batch:
+            result.append({**row, BATCH_KEY: int(batch)})
+    return result
 
 
 def resumable_records(records: Iterable[Mapping]) -> list[dict]:

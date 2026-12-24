@@ -54,7 +54,8 @@ def _job_body(job: "SampleJob") -> str:
         "episode_id": job.episode_id, "turn": job.turn, "prev_miner": job.prev_miner,
         "prev_context_len": job.prev_context_len, "units": job.units,
         "draw": job.draw, "draw_offset": job.draw_offset,
-        "rollout_start": job.rollout_start}, separators=(",", ":"))
+        "rollout_start": job.rollout_start, **({"images": list(job.images)} if job.images else {})},
+        separators=(",", ":"))
 
 
 def _job_of(job_id: str, body: str, created: float) -> "SampleJob":
@@ -75,7 +76,7 @@ def _job_of(job_id: str, body: str, created: float) -> "SampleJob":
                      turn=int(d.get("turn") or 0), prev_miner=d.get("prev_miner"),
                      prev_context_len=int(d.get("prev_context_len") or 0), units=float(d.get("units") or 0.0),
                      draw=d.get("draw"), draw_offset=int(d.get("draw_offset") or 0),
-                     rollout_start=int(d.get("rollout_start") or 0))
+                     rollout_start=int(d.get("rollout_start") or 0), images=tuple(d.get("images") or ()))
 
 
 class JobStore:

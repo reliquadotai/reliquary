@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from reliquary.lora_rl.cooldown import BOOK_FILE
-from reliquary.lora_rl.metrics import row_step
+from reliquary.lora_rl.metrics import group_measurements, metric_step, step_configuration
 from reliquary.lora_rl.registry_rl import build_classes, coalesce_cookbook_sampling
 
 logger = logging.getLogger(__name__)
@@ -73,6 +73,16 @@ class LoopStopped(Exception):
         self.reason, self.batch = reason, batch
 
 
+LONG_REPLY_TOKENS = 8192
+
+
+def _save_every(lora: Mapping[str, Any]) -> int:
+    """Every step when replies are long or episodes: a save takes about a minute, such a step ten or more."""
+    slow = (int(lora["training"]["max_completion_tokens"]) >= LONG_REPLY_TOKENS
+            or any(e.get("episode") for e in lora["environments"]))
+    return 1 if slow else 5
+
+
 @dataclass(frozen=True)
 class LoopSpec:
     task_id: str
@@ -91,7 +101,7 @@ class LoopSpec:
     account: str | None
     log_path: str
     seed: int = 0
-    save_every: int = 5          # a restart resumes from the last save: at most 4 steps redone
+    save_every: int = 5          # a restart resumes from the last save: at most 4 steps redone (``_save_every``)
     model_revision: str | None = None
     # An agentic env's episode block (``customer_env.rl_episodes.episode_block``), by env name.
     episodes: dict[str, dict] = dataclasses.field(default_factory=dict)
@@ -115,6 +125,7 @@ class LoopSpec:
                    temperature=float(training["temperature"]),
                    max_tokens=None if row.get("max_tokens") is None else int(row["max_tokens"]),
                    deadline_at=float(row["deadline_at"]), account=row.get("account"),
+                   save_every=_save_every(lora),
                    log_path=str(Path(log_root) / row["task_id"]))
 
     def to_dict(self) -> dict[str, Any]:
@@ -216,23 +227,63 @@ class _StepGate:
 
     NAME = "do_train_step_and_get_sampling_client"
 
-    def __init__(self, train_module, gate: Callable[[int], None]) -> None:
+    def __init__(self, train_module, gate: Callable[[int], None], *, max_tokens: int | None = None) -> None:
         self.train, self.gate = train_module, gate
+        self.max_tokens = max_tokens
         self._original = None
 
     def __enter__(self) -> _StepGate:
         original = self._original = getattr(self.train, self.NAME)
-        gate = self.gate
+        drop = self._drop = getattr(self.train, "drop_constant_reward_group", None)
+        rejected = 0
+        finished = None
+
+        def counted_drop(trajectory_group, *args, **kwargs):
+            nonlocal rejected
+            kept = drop(trajectory_group, *args, **kwargs)
+            if trajectory_group is not None and kept is None:
+                rejected += 1
+            return kept
 
         async def gated(config, i_batch, *args, **kwargs):
-            gate(i_batch)
-            return await original(config, i_batch, *args, **kwargs)
+            nonlocal finished, rejected
+            self.gate(i_batch)
+            started = time.monotonic()
+            dropped, rejected = rejected, 0
+            result = await original(config, i_batch, *args, **kwargs)
+            previous, finished = finished, time.monotonic()
+            if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], dict):
+                # The cookbook merges these scalars into this step's metrics.jsonl.
+                # No network IO and no trajectories or customer config leave the process.
+                metrics = result[1]
+                metrics["reliquary/observed_at"] = time.time()
+                if previous is None:
+                    metrics["reliquary/attempt_start"] = 1
+                elif finished > previous:
+                    metrics["reliquary/step_s"] = finished - previous
+                    metrics["reliquary/wait_s"] = started - previous
+                try:
+                    metrics.update(step_configuration(config, self.max_tokens))
+                    loops = kwargs.get("rollout_loops_P", args[4] if len(args) > 4 else [])
+                    groups = kwargs.get("trajectory_groups_P", args[5] if len(args) > 5 else None)
+                    if groups is not None:
+                        metrics["reliquary/groups_accepted"] = len(groups)
+                        if drop is not None:
+                            metrics["reliquary/groups_rejected"] = dropped
+                        metrics.update(group_measurements(loops, groups))
+                except Exception:  # noqa: BLE001 - optional telemetry cannot invalidate a completed update
+                    logger.warning("Incomplete LoRA step telemetry at batch %s", i_batch)
+            return result
 
+        if drop is not None:
+            self.train.drop_constant_reward_group = counted_drop
         setattr(self.train, self.NAME, gated)
         return self
 
     def __exit__(self, *exc) -> None:
         setattr(self.train, self.NAME, self._original)
+        if self._drop is not None:
+            self.train.drop_constant_reward_group = self._drop
 
 
 _MISSING = object()
@@ -469,8 +520,7 @@ def _resume_batch(log_path: str) -> int:
                 row = json.loads(line)
             except ValueError:
                 continue
-            step = row_step(row)
-            if step is not None:
+            if (step := metric_step(row)) is not None:
                 last = step
     return 0 if last is None else last + 1
 
@@ -519,7 +569,10 @@ async def _run_loop(spec: LoopSpec, *, api_key: str, poll: Callable[[], Awaitabl
                       spent=lambda: coalescer.sampled_tokens + coalescer.input_tokens)
     config = cookbook_config(spec)
     pruner = _Pruner(spec.log_path, delete_checkpoint or gateway_delete(spec.base_url, api_key), MANAGED_PERIODIC_KEPT)
-    with _ClientCapture(tinker.ServiceClient, train_unembed=lora_train_unembed(spec.model)) as capture, _StepGate(train, stop.gate):
+    with (
+        _ClientCapture(tinker.ServiceClient, train_unembed=lora_train_unembed(spec.model)) as capture,
+        _StepGate(train, stop.gate, max_tokens=spec.max_tokens),
+    ):
         stop.on_stop = lambda: setattr(capture, "stopping", True)
         task = asyncio.create_task(train.main(config))
         due_at = None

@@ -12,13 +12,6 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_cli_and_service_share_the_fatal_proof_error_type():
-    from reliquary.cli.main import FatalProofPlaneError as CliFatalError
-    from reliquary.validator.service import (
-        FatalProofPlaneError as ServiceFatalError,
-    )
-
-    assert CliFatalError is ServiceFatalError
 
 
 def test_validator_event_loop_propagates_nonfatal_errors():

@@ -10,11 +10,7 @@ from types import SimpleNamespace
 import pytest
 from typer.testing import CliRunner
 
-from reliquary.validator.task_config import (
-    TaskConfigError,
-    merge_corpus_contracts,
-    resolve_corpus_task_configs,
-)
+from reliquary.validator.task_config import merge_corpus_contracts  # noqa: E402
 from tests.unit.test_corpus_service import CHECKPOINT, _manifest, _r2_client, fake_r2  # noqa: F401
 from tests.unit.test_jobs_cli import _rl_entry, registry  # noqa: F401
 
@@ -133,33 +129,6 @@ def test_a_protocol_version_that_changes_a_sources_rows_refuses():
 # --------------------------------------------------------------------------
 
 
-def _resolve(entries, process):
-    return resolve_corpus_task_configs(
-        entries, ("corpus-math", "corpus-code"),
-        profile_id=process["profile_id"], generation_contract=process,
-    )
-
-
-def test_compatible_jobs_from_two_templates_resolve_against_the_merge():
-    entries = _entries()
-    configs = _resolve(entries, merge_corpus_contracts(_contracts(entries)))
-    assert [(c.task_id, c.entry.job_id) for c in configs] == [
-        ("corpus-math", "math-v1"), ("corpus-code", "code-v1")]
-
-
-def test_a_process_on_one_tasks_contract_refuses_with_the_remedy():
-    entries = _entries()
-    with pytest.raises(TaskConfigError) as caught:
-        _resolve(entries, entries["corpus-math"].contract)
-    assert "environments" in str(caught.value) and "tasks contract" in str(caught.value)
-
-
-def test_a_different_model_refuses_at_startup():
-    entries = _entries(model_revision="e" * 40)
-    with pytest.raises(TaskConfigError, match="model_revision"):
-        _resolve(entries, entries["corpus-math"].contract)
-
-
 def _boot(monkeypatch, entries, process):
     import bittensor
 
@@ -184,23 +153,6 @@ def _boot(monkeypatch, entries, process):
 
     monkeypatch.setattr(corpus_validator, "run_corpus_validator", fake_run)
     return CliRunner().invoke(cli_module.app, ["validate"]), calls
-
-
-def test_validate_starts_two_jobs_from_two_templates(monkeypatch, registry):  # noqa: F811
-    entries = _entries()
-    registry["entries"] = entries
-    result, calls = _boot(monkeypatch, entries, merge_corpus_contracts(_contracts(entries)))
-    assert result.exit_code == 0, (result.output, result.exception)
-    assert [(e.task_id, e.job_id) for e, _ in calls[0]["jobs"]] == [
-        ("corpus-math", "math-v1"), ("corpus-code", "code-v1")]
-
-
-def test_validate_refuses_two_jobs_on_different_models(monkeypatch, registry):  # noqa: F811
-    entries = _entries(model_id="Qwen/Other")
-    registry["entries"] = entries
-    result, calls = _boot(monkeypatch, entries, entries["corpus-math"].contract)
-    assert result.exit_code == 4, (result.output, result.exception)
-    assert calls == []
 
 
 def test_tasks_contract_prints_the_merge_of_two_templates(registry):  # noqa: F811

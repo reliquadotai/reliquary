@@ -1,40 +1,58 @@
 # Roadmap
 
-What we are building, in three lines: the product that trains open specialists,
-the research that pushes how far decentralized RL can go, and private training
-for teams that can't train in public. The first release is close; after that,
-no dates until we are sure to hold them.
-Shipped items move to the bottom.
+From a task to a specialist that keeps improving. What is live, what comes
+next, and what comes later, with no dates until we are sure to hold them.
+Shipped milestones move to the bottom.
 
-Last updated: 2026-12-17.
+Last updated: 2026-12-24.
 
-## Product
+## At a glance
 
-| Now | First release | Next | Later |
-| --- | --- | --- | --- |
-| Batch generation and evaluations on pinned open models, with pilot users | Batch, Eval and RL open to everyone | More base models for RL, including larger ones | |
-| | Hosted LoRA RL: train a specialist on your tasks and graders | A real-time API for every specialist, priced per token | |
-| | Qwen4 as the base model | Builders earn when others call their specialist | |
-| | Specialists usable per token in batch and evaluations | | |
-| | Every run public, with a live dashboard | | |
-
-## Research
-
-| Now | Next | Later |
+| Live | Next | Later |
 | --- | --- | --- |
-| Teutonic-I-Reliquary: 9B, 43.6 % on SWE-bench Verified, every RL rollout from the network | New open models trained by the network | The largest decentralized RL run ever |
-| Gumbel Substitution paper ([arXiv:2611.27375](https://arxiv.org/abs/2611.27375)) | | |
+| Train a specialist with RL on Qwen4 | An environment engine on the network | Close the loop: self-improving agents that learn from their own production runs |
+| Bring your own environments and graders | A real-time API per token, public or private | Confidential training and serving on network GPUs |
+| Batch and evaluations, with your specialist | Builders earn on every call to their specialist | The largest decentralized RL run ever |
+| A public page for every run by default; private training on request | An open specialist that beats the frontier on its task | |
+| | Code and agentic tasks from the catalog, in training | |
 
-## Private
+## In more detail
 
-| Now | Next | Later |
-| --- | --- | --- |
-| On request | Private runs managed by our team, on dedicated infrastructure | Reliquary Private: confidential training on network GPUs with hardware isolation (TEE) |
+**Live.** Managed LoRA RL on Qwen4-35B-A3B: math, science and instruction
+following from the catalog, or your own environments and graders. Use your
+specialist in batch generation and evaluations. The page of a run shows its
+progress, its rewards and its settings; files, environments and weights are not
+published. Full fine-tuning and your own RL loop (Tinker-compatible) are not
+open yet. Private training is available on request.
+
+**Next.**
+- An environment engine on the network: we build our own RL environments,
+  with realistic tasks, real tools and graders a model cannot game. They train
+  strong open models on Bittensor, and labs can use them too.
+- A real-time API for every specialist, priced per token, on public or private
+  endpoints.
+- Build once, earn on every call: builders earn a share of every call to
+  their specialist, and the network serves it.
+- An open specialist that beats a frontier model on a public benchmark, on its
+  task.
+- Code and agentic tasks from the catalog in training: software engineering,
+  terminal tasks.
+- More base models for RL, smaller and larger.
+
+**Later.**
+- Close the loop: agents that learn from their own production runs, so a
+  specialist keeps improving after it ships. Production data stays with its
+  owner.
+- Reliquary Private: confidential training and serving on network GPUs, with
+  hardware isolation (TEE).
+- The largest decentralized RL run ever.
 
 ## Shipped
 
+- Teutonic-I-Reliquary: 9B, 43.6 % on SWE-bench Verified, every RL rollout from
+  the network, 11 days of training on more than 11 GPU models.
+- Gumbel Substitution paper ([arXiv:2611.27375](https://arxiv.org/abs/2611.27375)).
 - Reliquary-4B: RL only from Qwen3-4B-Base, MATH-500 37.2 → 72.6.
-- Teutonic-I-Reliquary: 11 days of training on rollouts from more than 11 GPU models.
 - Verified batch and evaluation orders served by the network.
 
 See [VISION.md](VISION.md) for why.

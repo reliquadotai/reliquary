@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS deliveries (job_id TEXT, idx INTEGER, miner TEXT NOT 
 CREATE TABLE IF NOT EXISTS verdicts (job_id TEXT, idx INTEGER, miner TEXT NOT NULL, admitted INTEGER NOT NULL,
     at REAL NOT NULL, PRIMARY KEY (job_id, idx));
 CREATE INDEX IF NOT EXISTS verdicts_by_miner ON verdicts (miner, at);
+CREATE INDEX IF NOT EXISTS verdicts_by_miner_row ON verdicts (miner);
 CREATE TABLE IF NOT EXISTS strikes (miner TEXT PRIMARY KEY, after_row INTEGER NOT NULL, at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS outbox (submission_id TEXT PRIMARY KEY, doc TEXT NOT NULL, received_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS stop (id INTEGER PRIMARY KEY CHECK (id = 0), at REAL NOT NULL, reason TEXT NOT NULL);
@@ -280,9 +281,12 @@ class TinkerLedger:
             self.db.execute("INSERT OR IGNORE INTO stop(id, at, reason) VALUES(0, ?, ?)", (now, reason))
         return self.stopped_at()
 
-    def unwritten(self) -> int:
+    def unwritten(self, order_id: str | None = None) -> int:
+        """Verdict documents not yet in the store (``order_id``: that order's only, on a per-base market)."""
         with self.lock:
-            return int(self.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0])
+            row = (self.db.execute("SELECT COUNT(*) FROM outbox").fetchone() if order_id is None else
+                   self.db.execute("SELECT COUNT(*) FROM outbox WHERE order_id=?", (order_id,)).fetchone())
+        return int(row[0])
 
     def oldest_unwritten(self, order_id: str | None = None) -> float | None:
         """When the oldest verdict document not yet in the store was received: what holds a period's close

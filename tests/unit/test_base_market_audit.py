@@ -24,8 +24,10 @@ from reliquary.models.spec import MarketFactors
 from reliquary.tinker_market.jobs import Adapter, JobResult
 from reliquary.tinker_market.ledger import TinkerLedger
 from reliquary.validator.corpus_audit_protocol import (
+    AUDIT_IMAGES,
     AUDIT_PROTOCOL_V3,
     AUDIT_SPAN_DRAWS,
+    AuditLease,
     AuditResult,
     ClaimRequest,
 )
@@ -66,6 +68,9 @@ class Records:
             return False
         self.subs[sid] = json.loads(json.dumps(record))
         return True
+
+    async def read_submission(self, job_id, sid):
+        return self.subs.get(sid)
 
     async def write_verdict(self, job_id, sid, verdict):
         assert job_id == JOB and len(sid) == 64
@@ -295,7 +300,8 @@ def test_fail_writes_verdict_strikes_and_reissues(tmp_path):
     assert "lease_price" not in v, "a refusal is never paid"
     state = env.records.miner("5Miner")
     assert state["suspect_until"] is not None and state["failure_ids"] == [sids[1]]
-    assert env.trust._level["5Miner"] == env.trust.start_units, "trust ramp reset"
+    assert "5Miner" not in env.trust._level, "trust ramp reset"
+    assert env.trust.allowance("5Miner", 1e12) == env.trust.start_units and not env.trust.proven("5Miner")
     assert env.ledger.has_verdict(job.job_id, 1)
     [again] = env.source.pending_jobs(5)
     assert (again.rollout_start, again.num_samples, again.refused_by) == (1, 1, {"5Miner"})
@@ -620,6 +626,20 @@ def test_trust_doc_id_is_a_record_store_job_id():
     assert trust_doc_id(BASE) != other and trust_doc_id(BASE) == trust_doc_id(BASE)
 
 
+def test_reconcile_takes_a_record_already_written(tmp_path):
+    env = Env(tmp_path, kind="eval", prompts=1, samples=1)
+    [(job, [late])] = env.deliver()
+    asyncio.run(env.source.flush())
+    env.coord = env.make()                             # restarted before its save, after the source's flush
+    assert env.coord.reconcile(ORDER, JOB, env.source) == 0
+    assert asyncio.run(env.source.load_written(env.coord.holds)) == 1
+    assert env.coord.reconcile(ORDER, JOB, env.source) == 1
+    env.sweep()
+    [item] = env.claim().items
+    assert item.tokens == [1, 2, 3, 10, 11, 2] and item.draw == audit_spec(job.nonce, 0, DRAW, 0.7).to_wire()
+    assert asyncio.run(env.source.load_written(env.coord.holds)) == 0 and late in env.coord._items
+
+
 def test_reconcile_keeps_the_items_draw_offset(tmp_path):
     env = Env(tmp_path, kind="eval", prompts=1, samples=1)
     [job] = env.source.pending_jobs(1)
@@ -724,7 +744,7 @@ def test_failed_span_strikes_its_miner_pays_the_others_and_reruns(tmp_path):
     failed = env.records.miner("5B")
     assert failed["suspect_until"] is not None and len(failed["failure_ids"]) == 1
     assert env.records.miner("5A").get("failure_ids", []) == [] and env.records.miner("5C")["audited_passed"] == 1
-    assert env.trust._level["5B"] == env.trust.start_units
+    assert "5B" not in env.trust._level and env.trust.allowance("5B", 1e12) == env.trust.start_units
     assert ep.calls == [(sid, False, True, ("5B",))], "the slot re-runs with the failing miner refused"
 
 
@@ -908,6 +928,33 @@ def test_replay_episode_takes_each_turns_routing_and_skips_a_missed_one(tmp_path
                                                                 (True, None)]
     assert sorted(d["hotkey"] for d in ep.outbox()) == ["5B", "5C"] and env.records.miner("5A") == {}
     assert ep.calls == [(sid, False, False, ())], "re-run, nobody refused"
+
+
+def test_the_route_builds_a_lease_off_the_event_loop(tmp_path):
+    import threading
+
+    from reliquary.moe.routing import encode_routing
+
+    reveals = Reveals()
+    env = Env(tmp_path, kind="eval", reveals=reveals)
+    ep = Episodes(env)
+    sid, item = ep.deliver([("5A", 4), ("5B", 3)])
+    jobs = [s["board_job"] for s in item["spans"]]
+    env.sweep()
+    reveals.states.update({(j, 0): "revealed" for j in jobs})
+    reveals.routings[(jobs[0], 0)] = bytes([1]) * 12
+    reveals.routings[(jobs[1], 0)] = bytes([2]) * 22
+    env.sweep()
+    threads = []
+    read = reveals.routing
+    reveals.routing = lambda *a: threads.append(threading.current_thread()) or read(*a)
+    req = ClaimRequest(executor_id="ex1", model_id=MODEL, model_revision=REV,
+                       protocols=[AUDIT_PROTOCOL_V3, AUDIT_SPAN_DRAWS])
+    body = asyncio.run(env.coord.claim_json(req))
+    lease = AuditLease.model_validate_json(body)
+    assert threads and threading.main_thread() not in threads, "reveals read and encoded in a thread"
+    assert [w.routing for w in lease.items][-1] == encode_routing(bytes([2]) * 22)
+    assert env.coord.leased_by() == {"ex1"} and asyncio.run(env.coord.claim_json(req)) is None
 
 
 def test_episode_items_go_only_to_executors_that_score_span_draws(tmp_path):
@@ -1152,3 +1199,240 @@ def test_base_task_load_drains_at_bucket_latency(tmp_path):
     rate = held / drain_s
     print(f"drained {held} held sequences in {drain_s:.2f} s ({rate:.0f} sequences/s); longest turn {max(turns):.2f} s")
     assert rate > 200 / 60 * 3, "three times the load"
+
+
+def _hex(n):
+    import hashlib
+    return hashlib.sha256(f"sid-{n}".encode()).hexdigest()
+
+
+def test_a_hotkeys_receipts_on_every_order_count_for_the_slow_hotkey_rule(tmp_path):
+    """q 0.2: a hotkey needs 5 receipts in the hold to be sampled. Three on each of two orders of the base are six:
+    drawn at q, not audited whole because each order alone saw three."""
+    env = Env(tmp_path, kind="gen", prompts=1, samples=1)
+    env.sampled()
+    sids = [_hex(n) for n in range(6)]
+    for n, sid in enumerate(sids):
+        order, job = (ORDER, JOB) if n < 3 else ("order-gen-other", "order-gen-2")
+        env.coord.deliver(order, sid, {"job_id": job, "board_job": "b", "seq": 0, "slot": 0, "tokens": [1, 2, 3, 4],
+                                       "prompt_len": 3, "draw": audit_spec("0" * 32, 0, DRAW, 0.7).to_wire(),
+                                       "adapter": None, "hotkey": "5Miner", "received_at": env.clock.t,
+                                       "kind": "gen", "routing": None, "delivered": None})
+    env.sweep()
+    queued = {sid for sid, i in env.coord._items.items() if i["state"] == "queued"}
+    assert queued == {sid for sid in sids if drawn(RAND, sid, 0.2)} and len(queued) < len(sids)
+
+
+def test_receipts_saved_per_order_are_counted_per_hotkey_after_a_restart(tmp_path):
+    env = Env(tmp_path, kind="gen")
+    doc = env.coord.snapshot() | {"seen": {f"{ORDER}|5Miner": [1.0, 2.0], "order-gen-other|5Miner": [3.0]}}
+    env.coord.state_path.write_text(json.dumps(doc))
+    env.coord.restore()
+    assert env.coord._seen == {"5Miner": [1.0, 2.0, 3.0]}
+
+
+def test_the_state_file_keeps_no_sequence_and_a_restart_reads_it_back(tmp_path):
+    env = Env(tmp_path, kind="gen", prompts=3, samples=2)
+    env.deliver()
+    env.sweep()
+    saved = json.loads((tmp_path / "audit.json").read_text())
+    assert saved["items"] and all("tokens" not in i and "routing" not in i for i in saved["items"])
+    before = {sid: (i["tokens"], i.get("routing")) for sid, i in env.coord._items.items()}
+    again = env.make()
+    again.restore()
+    assert {sid: (i["tokens"], i.get("routing")) for sid, i in again._items.items()} == before
+
+
+def test_a_state_saved_with_its_sequences_moves_them_to_the_payload_store(tmp_path):
+    env = Env(tmp_path, kind="gen", prompts=2, samples=1)
+    env.deliver()
+    env.sweep()
+    old = env.coord.snapshot()
+    old["items"] = [{**i, "tokens": env.coord._items[i["sid"]]["tokens"], "routing": None} for i in old["items"]]
+    (tmp_path / "audit.json").write_text(json.dumps(old))
+    (tmp_path / "audit.payloads.sqlite3").unlink()
+    again = env.make()
+    again.restore()
+    assert {sid: i["tokens"] for sid, i in again._items.items()} == {
+        sid: i["tokens"] for sid, i in env.coord._items.items()}
+    third = env.make()
+    third.restore()
+    assert set(third._items) == set(env.coord._items), "migrated once, read back from the store after"
+
+
+def test_a_decided_items_payload_leaves_the_store(tmp_path):
+    import sqlite3
+
+    env = Env(tmp_path, kind="gen", prompts=12, samples=1)
+    env.sampled()
+    delivered = [sid for _, sids in env.deliver() for sid in sids]
+    env.sweep()
+    held = [sid for sid in delivered if not drawn(RAND, sid, 0.2)]
+    env.clock.t += HOLD_S + 1
+    env.sweep()
+    env.coord.save()
+    rows = {r[0] for r in sqlite3.connect(tmp_path / "audit.payloads.sqlite3").execute("SELECT sid FROM payloads")}
+    assert held and not set(held) & set(env.coord._items) and not set(held) & rows
+    assert rows == set(env.coord._items), "the store holds exactly the items still pending"
+
+
+def test_a_batch_of_audited_passes_writes_the_miners_document_once(tmp_path):
+    """A thousand verdicts audited together counted their passes one read and write each (2026-12-23: ~0.7 s a
+    verdict, decided verdicts waited two hours): the batch writes each order's miners document once."""
+    records = SlowRecords()
+    env = Env(tmp_path, kind="eval", samples=8, audit_params={"audit_q": 1.0}, records=records)
+    [(_, sids)] = env.deliver()
+    env.sweep()
+    lease = env.claim()
+    for item in env.coord._items.values():
+        if item["state"] == "leased":
+            item["state"], item["outcome"] = "verdict", {"passed": True, "audited": True, "reason": None,
+                                                         "charge": False}
+    env.coord._leases.clear()
+    writes = []
+    write = records.write_miners
+
+    async def counted(job_id, doc, etag):
+        writes.append(job_id)
+        return await write(job_id, doc, etag)
+
+    records.write_miners = counted
+    asyncio.run(env.coord.finish_pending())
+    assert lease is not None
+    assert sorted(sid for sid, ok in env.verdicts if ok) == sorted(sids)
+    assert env.records.miner("5Miner")["audited_passed"] == 8
+    assert writes.count(JOB) == 1, writes
+
+
+def test_a_banned_miner_gets_no_pass_counted_in_a_batch(tmp_path):
+    env = Env(tmp_path, kind="eval", samples=4, audit_params={"audit_q": 1.0})
+    env.deliver()
+    env.sweep()
+    env.claim()
+    for item in env.coord._items.values():
+        if item["state"] == "leased":
+            item["state"], item["outcome"] = "verdict", {"passed": True, "audited": True, "reason": None,
+                                                         "charge": False}
+    env.coord._leases.clear()
+    doc, _ = env.records.miners.get(JOB, ({}, None))
+    env.records.miners[JOB] = ({**doc, "5Miner": {"banned_until": env.clock.t + 3600}}, None)
+    asyncio.run(env.coord.finish_pending())
+    assert not [sid for sid, ok in env.verdicts if ok]
+    assert env.records.miner("5Miner").get("audited_passed", 0) == 0
+
+
+def test_an_item_waiting_for_its_reveal_is_no_cards_backlog(tmp_path):
+    """2026-12-23: items waiting for their miners' routing reveals counted as late audit work, and the pool kept
+    adding cards that had nothing to take."""
+    env = Env(tmp_path, kind="eval", samples=2, audit_params={"audit_q": 1.0})
+    env.deliver()
+    env.sweep()
+    items = list(env.coord._items.values())
+    items[0]["state"] = "reveal"
+    env.clock.t += 900
+    b = env.coord.backlog()
+    assert b["oldest_s"] >= 900 and b["items"] == len(items)
+    assert b["card_units"] < b["units"]
+    if len(items) == 1:
+        assert b["card_oldest_s"] == 0.0
+
+
+def test_the_audit_sweeps_on_its_own_loop_whatever_the_upkeep(monkeypatch):
+    """2026-12-23: 100 s upkeeps held every item several passes before a card could take it."""
+    from reliquary.base_market import runtime
+
+    sweeps = []
+
+    class Audit:
+        async def sweep(self, finish=True):
+            sweeps.append(finish)
+
+        def save(self):
+            pass
+
+        async def finish_pending(self):
+            pass
+
+    market = SimpleNamespace(audit=Audit(), _audit_lock=asyncio.Lock(), _finish_task=None)
+    market._finish_verdicts = lambda: runtime.BaseMarket._finish_verdicts(market)
+    market.audit_once = lambda: runtime.BaseMarket.audit_once(market)
+    monkeypatch.setattr(runtime, "AUDIT_EVERY_S", 0.01)
+
+    async def run():
+        loop = asyncio.create_task(runtime.BaseMarket.audit_forever(market))
+        await asyncio.sleep(0.1)
+        loop.cancel()
+
+    asyncio.run(run())
+    assert len(sweeps) >= 3 and not any(sweeps)
+
+
+def test_an_items_lateness_starts_when_a_card_can_take_it(tmp_path):
+    env = Env(tmp_path, kind="eval", samples=1, audit_params={"audit_q": 1.0})
+    env.deliver()
+    env.clock.t += 400                              # its miner's reveal took this long
+    env.sweep()
+    b = env.coord.backlog()
+    assert b["oldest_s"] >= 400 and b["card_units"] > 0 and b["card_oldest_s"] == 0.0
+    env.clock.t += 50
+    assert env.coord.backlog()["card_oldest_s"] == 50.0
+
+
+# ---- episodes whose prompts show images: leased only to an executor with the vision tower --------------------------
+PAD = 999
+IMG1, IMG2 = "data:image/png;base64,AAAA", "data:image/png;base64,BBBB"
+
+
+def _image_item(ep):
+    """Two turns; the prompt shows one image, the observation before turn 1 another (one pad run each)."""
+    item = ep.item([("5A", 4), ("5B", 3)])
+    tokens = item["tokens"]
+    tokens[0:2] = [PAD, PAD]                         # the prompt's image
+    first_obs = item["spans"][0]["end"]
+    tokens[first_obs] = PAD                          # the observation's image
+    return {**item, "tokens": tokens, "images": [IMG1, IMG2], "image_pad": PAD}
+
+
+def test_an_episode_with_images_goes_only_to_an_executor_that_reads_them_with_its_prefixes_images(tmp_path):
+    from reliquary.base_market.audit import image_runs
+
+    env = Env(tmp_path, kind="eval")
+    ep = Episodes(env)
+    item = _image_item(ep)
+    env.coord.deliver_episode(ORDER, "e" * 64, item)
+    env.sweep()
+    assert ep.claim() is None, "no vision tower: never leased"
+    lease = env.claim(protocols=(AUDIT_PROTOCOL_V3, AUDIT_SPAN_DRAWS, AUDIT_IMAGES))
+    assert lease is not None
+    for wire in lease.items:
+        shown = image_runs(wire.tokens, PAD)
+        assert wire.images == [IMG1, IMG2][:shown] and shown >= 1
+    env.coord.save()
+    again = env.make()
+    assert again._items["e" * 64]["images"] == [IMG1, IMG2] and again._items["e" * 64]["image_pad"] == PAD
+    assert "BBBB" not in (tmp_path / "audit.json").read_text(), "images live in the payload store"
+
+
+def test_image_runs_counts_one_per_placeholder_run():
+    from reliquary.base_market.audit import image_runs
+
+    assert image_runs([1, PAD, PAD, 2, PAD, 3], PAD) == 2 and image_runs([PAD], PAD) == 1
+    assert image_runs([1, 2], PAD) == 0
+
+
+def test_a_payload_store_from_before_images_gains_the_column(tmp_path):
+    import sqlite3
+
+    from reliquary.base_market.audit import _Payloads
+
+    path = tmp_path / "p.sqlite3"
+    db = sqlite3.connect(str(path))
+    db.execute("CREATE TABLE payloads (sid TEXT PRIMARY KEY, tokens BLOB NOT NULL, routing TEXT)")
+    db.execute("INSERT INTO payloads VALUES ('old', x'01000000', NULL)")
+    db.commit()
+    db.close()
+    store = _Payloads(path)
+    assert store.load("old") == ([1], None, None)
+    store.put({"sid": "new", "tokens": [1, 2], "images": [IMG1]})
+    store.flush()
+    assert store.load("new") == ([1, 2], None, [IMG1])

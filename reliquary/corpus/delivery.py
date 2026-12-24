@@ -671,17 +671,38 @@ async def delivery_rows_v3(*, job, records, counts: dict, grade=None, drop_rejec
             yield row
 
 
-def _openai_choice(row: Mapping, *, chat: bool, index: int) -> dict:
+def _reasons_first(job, set_rows, prompt_index: int) -> bool:
+    """Whether the prompt ends on an open ``<think>``: its answers start with the model's reasoning."""
+    from reliquary.models.registry import family_for_repo
+
+    family = family_for_repo(job.checkpoint_repo)
+    if family is None or family.think_ids is None or not set_rows or not 0 <= prompt_index < len(set_rows):
+        return False
+    opened, closed = family.think_ids
+    # The template may add a newline after the tag.
+    tail = list(set_rows[prompt_index].get("prompt_token_ids") or ())[-2:]
+    return opened in tail and closed not in tail
+
+
+def _chat_message(text: str, *, reasons: bool) -> dict:
+    if not reasons:
+        return {"role": "assistant", "content": text}
+    # Cut before the closing tag: all of it is reasoning and there is no answer.
+    reasoning, _, answer = text.partition("</think>")
+    return {"role": "assistant", "content": answer.lstrip("\n"), "reasoning_content": reasoning.strip("\n")}
+
+
+def _openai_choice(row: Mapping, *, chat: bool, index: int, reasons: bool = False) -> dict:
     choice = {"index": index, "finish_reason": row["finish_reason"]}
     if chat:
-        choice["message"] = {"role": "assistant", "content": row["completion"]}
+        choice["message"] = _chat_message(row["completion"], reasons=reasons)
     else:
         choice["text"] = row["completion"]
     choice["logprobs"] = None
     return choice
 
 
-def openai_line(rows: list[Mapping], *, job, chat: bool, created_at: float) -> dict:
+def openai_line(rows: list[Mapping], *, job, chat: bool, created_at: float, reasons: bool = False) -> dict:
     """One OpenAI Batch output line for one prompt: its delivered samples as choices, in sample order."""
     first = rows[0]
     custom = first["custom_id"] if first["custom_id"] is not None else f"prompt-{first['prompt_index']}"
@@ -691,7 +712,7 @@ def openai_line(rows: list[Mapping], *, job, chat: bool, created_at: float) -> d
     body = {"id": f"{'chatcmpl' if chat else 'cmpl'}-{hashlib.sha256(request_id.encode()).hexdigest()[:24]}",
             "object": "chat.completion" if chat else "text_completion",
             "model": job.checkpoint_repo, "created": int(created_at),
-            "choices": [_openai_choice(r, chat=chat, index=i) for i, r in enumerate(rows)],
+            "choices": [_openai_choice(r, chat=chat, index=i, reasons=reasons) for i, r in enumerate(rows)],
             "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
                       "total_tokens": None if prompt_tokens is None else prompt_tokens + completion_tokens}}
     return {"id": f"batch_req_{hashlib.sha256(request_id.encode()).hexdigest()[:24]}", "custom_id": custom,
@@ -1444,7 +1465,8 @@ async def _export_v3(*, job, records, sink, delivery_id: str, grade, filter_note
                 output = _JsonlShards(directory, "output", max_bytes=shard_max_bytes, on_close=uploaded)
                 chat = _chat_output(job, set_rows)
                 for group in parked.groups():
-                    await output.add(openai_line(group, job=job, chat=chat, created_at=stamp))
+                    reasons = chat and _reasons_first(job, set_rows, group[0]["prompt_index"])
+                    await output.add(openai_line(group, job=job, chat=chat, created_at=stamp, reasons=reasons))
                 await output.close()
             finally:
                 parked.close()

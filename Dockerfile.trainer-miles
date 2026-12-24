@@ -1,9 +1,9 @@
 # The async RL trainer on a Miles Tinker gateway (RELIQUARY_TRAINER_BACKEND=miles).
 #
 # Two Pythons, one reliquary source (/opt/reliquary):
-# * the image's Python runs the gateway: Miles (the reliquadotai/miles fork, branch ``reliquary``), Megatron, Ray,
+# * the image's Python runs the gateway: Miles (the reliquadotai/miles fork, branch ``main``), Megatron, Ray,
 #   and reliquary installed without dependencies (the reliquary_gate loss imports its constants and Gumbel noise);
-# * /opt/trainer-venv runs ``reliquary train-async``: reliquary's full runtime (bittensor for the signed checkpoint
+# * /opt/trainer-venv holds reliquary's full runtime (bittensor for the signed checkpoint
 #   index, boto3 for R2, wandb) on CPU torch. The trainer holds no GPU; the gateway holds them all.
 # At start the trainer refuses a gateway whose reliquary would judge differently (``check_gateway_constants``).
 # No RELIQUARY_MILES_* is needed beyond the ones below: card count, TP, model type, flags and chunk have defaults
@@ -15,7 +15,7 @@ ARG MILES_IMAGE=radixark/miles:v0.2.0
 FROM ${MILES_IMAGE}
 
 ARG MILES_REPO=https://github.com/reliquadotai/miles.git
-ARG MILES_COMMIT=10984b1f2c863c36cda5a36bfd191e5fdd26a2bf
+ARG MILES_COMMIT=286554cff181b81f969ed6f13352c24fd2ded2dc
 
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 
@@ -53,4 +53,4 @@ ENV RELIQUARY_TRAINER_BACKEND=miles \
     RELIQUARY_MILES_OUTPUT_DIR=/root/trainer/miles
 
 ENTRYPOINT ["/opt/trainer-venv/bin/reliquary"]
-CMD ["train-async"]
+CMD ["--help"]

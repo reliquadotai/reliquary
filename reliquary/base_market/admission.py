@@ -55,7 +55,9 @@ class Admission:
         if usd_per_munits > self.ceiling_usd:
             return "over_ceiling"
         old = self._offers.get(hotkey)
-        if hotkey not in self._seasoned and (old is None or not self._live(old, now)):
+        # A hotkey served at the ceiling before its first offer is known by its verified work.
+        known = hotkey in self._seasoned or self.trust.proven(hotkey)
+        if not known and (old is None or not self._live(old, now)):
             if not self.probation_open() or self._probation_count(self._coldkey(hotkey), now) >= PROBATION_PER_COLDKEY:
                 return "probation_full"
         if old is not None and self._live(old, now) and old.usd_per_munits != usd_per_munits:

@@ -697,3 +697,29 @@ def test_routes_refuse_without_a_readable_registry(on, served_registry, monkeypa
     answer = on("POST", route, body)
     assert answer.status_code == 422 and answer.json()["code"] == "environment_not_in_registry", answer.text
     assert on("GET", "/admin/v1/training/lora").json()["orders"] == []
+
+
+def test_a_managed_image_env_trains_only_on_a_vision_family_with_image_orders_on():
+    from reliquary.admin.training import LORA_IMAGE_ORDERS_ENV, managed_image_refusal
+
+    on = {LORA_IMAGE_ORDERS_ENV: "1"}
+    assert managed_image_refusal("Qwen/Qwen4-35B-A3B", on) is None
+    assert managed_image_refusal("Qwen/Qwen4-35B-A3B", {}).startswith("image_env_unsupported")
+    assert managed_image_refusal(Q9, on).startswith("image_env_unsupported"), "Qwen3.5 reads images, untrained"
+    assert managed_image_refusal("Qwen/Qwen3.8-27B", on).startswith("image_env_needs_vision_model")
+
+
+def test_a_managed_order_on_an_image_env_asks_its_gateway_for_images(rates):  # noqa: F811
+    from reliquary.admin.training import lora_entry
+
+    body = CreateLora(**_order(model="Qwen/Qwen4-35B-A3B", account="acme"))
+    rows = [{"name": "x", "share_bps": 10000, "max_new_tokens": 64, "thinking": True, "images": True}]
+    from reliquary.validator.corpus_periods import MAX_PRICE_ALPHA_USD_PARAM
+
+    entry = lora_entry(body, task_prefix="order-tinker-", price_params={MAX_PRICE_ALPHA_USD_PARAM: 2.0},
+                       created_at=1.0, eos_token_id=2, mix={"environments": rows, "renderer": "reliquary_qwen4"})
+    assert entry.params["training_order"]["lora"]["vision"] is True
+    text = lora_entry(body, task_prefix="order-tinker-", price_params={MAX_PRICE_ALPHA_USD_PARAM: 2.0},
+                      created_at=1.0, eos_token_id=2,
+                      mix={"environments": [{**rows[0], "images": False}], "renderer": "reliquary_qwen4"})
+    assert "vision" not in text.params["training_order"]["lora"]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 
+import pytest
 from fastapi.testclient import TestClient
 
 from reliquary.base_market.runtime import CURRENT_ORDER, BaseMarket, OrderRuntime, build_base_app
@@ -280,6 +281,55 @@ def test_offer_over_a_lowered_ceiling_is_not_admitted(tmp_path):
     assert m.admission.allowance("5Miner") == 0 and m.admission.offer_of("5Miner") is None
 
 
+def _waiting(job_class, **kw):
+    from reliquary.tinker_market.jobs import SampleJob
+
+    return SampleJob("j0", (1, 2), 1, 4, 1.0, (), None, "cd" * 16, **kw), {"order": "o1", "job_class": job_class}
+
+
+@pytest.mark.parametrize("job_class, kw", [("pressed", {}), ("elastic", {}),
+                                           ("pressed", {"episode_id": "e1", "turn": 1})])
+def test_customers_work_left_waiting_is_open_to_every_offer(tmp_path, job_class, kw):
+    from reliquary.base_market.runtime import OPEN_AFTER_S, TICK_EVERY_S
+
+    clock = Clock()
+    m = _market(tmp_path, {"o1": _task("o1")}, clock=clock, mode="on")
+    c = _client(m)
+    m.admission.post("5Idle", 0.10)                   # these two cover the demand on paper: one never calls,
+    m.admission.post("5Short", 0.20)                  # the other's context is too short
+    m.admission.post("5Other", 0.40)
+    job, where = _waiting(job_class, **kw)
+    m.board.submit(job, **where)
+
+    def ask(hk, **kw):
+        return c.post("/rl/tinker/lease", json=_miner(hk, max_jobs=1, free_tokens=100, **kw)).json()
+
+    waited = 0.0
+    while not (got := ask("5Other"))["jobs"]:         # both call at every tick, as miners do
+        assert got["reason"] == "not_admitted" and waited <= OPEN_AFTER_S
+        assert ask("5Short", max_context=5)["jobs"] == []
+        clock.t += TICK_EVERY_S
+        waited += TICK_EVERY_S
+        m.tick()
+    assert waited >= OPEN_AFTER_S, "the cheapest offers come first until then"
+    m.tick()
+    assert m.admission.view()["admitted"] == 1, "nothing waits any more: the cheapest alone covers the demand"
+
+
+def test_waiting_base_task_work_admits_nobody(tmp_path):
+    from reliquary.base_market.runtime import OPEN_AFTER_S
+
+    clock = Clock()
+    m = _market(tmp_path, {"o1": _task("o1")}, clock=clock, mode="on")
+    for hk, usd in (("5Cheap", 0.20), ("5Other", 0.40)):
+        m.admission.post(hk, usd)
+    job, where = _waiting("background")
+    m.board.submit(job, **where)
+    clock.t += OPEN_AFTER_S + 60
+    m.tick()
+    assert m.admission.allowance("5Other") == 0
+
+
 def test_detached_order_still_takes_verdicts_for_its_leased_jobs(tmp_path):
     tasks = {"o1": _task("o1"), "o2": _task("o2")}
     m = _market(tmp_path, tasks)
@@ -374,6 +424,12 @@ def test_a_new_offer_is_leasable_at_once(tmp_path):
     c.post("/rl/trainer/tinker/jobs", json=_job("a"), headers=_gw("o1"))
     assert c.post("/rl/tinker/ask", json=_miner(micro_usd_per_munits=200_000)).json()["accepted"]
     assert len(c.post("/rl/tinker/lease", json=_miner(max_jobs=1, free_tokens=10_000)).json()["jobs"]) == 1
+
+
+def test_an_offer_in_alpha_is_refused_with_the_option_to_use(tmp_path):
+    m = _market(tmp_path, {"o1": _task("o1")}, mode="on")
+    r = _client(m).post("/rl/tinker/ask", json=_miner(micro_alpha_per_mtoken=400_000, capacity=16))
+    assert r.status_code == 409 and "--usd-per-munits" in r.json()["error"]
 
 
 def test_the_tick_leaves_a_silent_miner_out_of_the_admission(tmp_path):
@@ -626,6 +682,121 @@ def test_a_client_job_status_runs_open_full_retired_then_drained(tmp_path):
     assert (doc["state"], doc["counts_complete"], doc["audited"], doc["verified_tokens"]) == ("drained", True, 2, 40)
 
 
+def test_a_retired_orders_counts_are_final_before_its_last_period_is_paid(tmp_path):
+    from types import SimpleNamespace
+
+    counts = {"prompts_full": 2, "prompts_complete": 1, "prompts_exhausted": 1, "submissions_accepted": 5,
+              "audited": 5, "passed": 4, "complete": True}
+    source = SimpleNamespace(job=SimpleNamespace(prompts={0: [1], 1: [2]}), status_counts=lambda: dict(counts),
+                             quiet=lambda: True)
+    row = {"verdicts": 3, "passed": 2, "verified_tokens": 30}
+    settler = SimpleNamespace(set_max_price=lambda v: None, open_periods={"24300": row}, settled_count=2,
+                              totals={"verdicts": 2, "passed": 2, "verified_tokens": 40, "complete": True})
+    pay = SimpleNamespace(settler=settler, update=lambda task: None, stop_reason=lambda now: None)
+    tasks = {"o1": _task("o1")}
+
+    async def read_tasks():
+        return dict(tasks)
+
+    m = BaseMarket(MODEL, REV, state_dir=tmp_path, read_tasks=read_tasks,
+                   make_order=lambda task: OrderRuntime(task=task, auth=_auth("x"), pay=pay, kind="order",
+                                                        source=source),
+                   factors=F, vocab_size=100, ceiling_usd=0.50, usd_per_alpha=2.0, miner_alpha_per_period=100.0,
+                   pay_mode="on", family=None)
+    asyncio.run(m.refresh())
+    assert m.job_status("o1")["counts_complete"] is False, "still running"
+    tasks["o1"] = _task("o1", active=False)
+    asyncio.run(m.refresh())
+    doc = m.job_status("o1")
+    assert (doc["state"], doc["counts_complete"], doc["audited"], doc["passed"], doc["verified_tokens"]) == (
+        "retired", True, 5, 4, 70), "delivered before pay, never drained before it"
+    settler.open_periods = {"24300": {**row, "verdicts": 2}}
+    assert m.job_status("o1")["counts_complete"] is False, "a pass older than the last verdict"
+    settler.open_periods = {"24300": row}
+    settler.totals = {"verdicts": 5, "passed": 4, "verified_tokens": 70, "complete": True}
+    assert m.job_status("o1")["counts_complete"] is False, "paid, its open period not removed yet: never twice"
+    settler.open_periods = {}
+    doc = m.job_status("o1")
+    assert (doc["state"], doc["verified_tokens"]) == ("drained", 70)
+
+
+def _episode_market(tmp_path, settle):
+    """A market with one retired agentic order ``o1``: 3 episodes judged, their turns' pay in an open period."""
+    from types import SimpleNamespace
+
+    counts = {"prompts_full": 2, "prompts_complete": 2, "prompts_exhausted": 0, "submissions_accepted": 3,
+              "audited": 3, "passed": 2, "complete": True}
+    source = SimpleNamespace(job=SimpleNamespace(prompts={0: [1], 1: [2]}), status_counts=lambda: dict(counts),
+                             quiet=lambda: True, episodic=True, on_job_failed=lambda job, reason: None)
+    settler = SimpleNamespace(set_max_price=lambda v: None, settle_once=settle, observe=lambda sid, doc: None,
+                              open_periods=None, open_periods_at=None, settled_count=10,
+                              totals={"verdicts": 10, "passed": 10, "verified_tokens": 400, "complete": True})
+    pay = SimpleNamespace(settler=settler, update=lambda task: None, stop_reason=lambda now: None, records=None,
+                          job_id="o1")
+
+    async def read_tasks():
+        return {"o1": _task("o1", active=False)}
+
+    m = BaseMarket(MODEL, REV, state_dir=tmp_path, read_tasks=read_tasks,
+                   make_order=lambda task: OrderRuntime(task=task, auth=_auth("x"), pay=pay, kind="order",
+                                                        source=source),
+                   factors=F, vocab_size=100, ceiling_usd=0.50, usd_per_alpha=2.0, miner_alpha_per_period=100.0,
+                   pay_mode="on", family=None)
+    asyncio.run(m.refresh())
+    return m, settler
+
+
+def _counting(settler_of, passes):
+    async def settle():
+        passes.append(1)
+        settler_of().open_periods = {"24300": {"verdicts": 30, "passed": 28, "verified_tokens": 500}}
+        settler_of().open_periods_at = float(len(passes))
+    return settle
+
+
+def test_an_agentic_orders_counts_are_final_before_its_last_period_is_paid(tmp_path):
+    m, settler = _episode_market(tmp_path, _counting(lambda: settler, []))
+    assert m.job_status("o1")["counts_complete"] is False, "no settle pass counted its open periods yet"
+    asyncio.run(m.settle_once())
+    doc = m.job_status("o1")
+    assert (doc["state"], doc["counts_complete"], doc["audited"], doc["passed"], doc["verified_tokens"]) == (
+        "retired", True, 3, 2, 900), "per episode, its tokens the turns'"
+    m._observer("o1", m.orders["o1"])("s1", {})             # a turn's pay document written since
+    assert m.job_status("o1")["counts_complete"] is False
+    asyncio.run(m.settle_once())
+    assert m.job_status("o1")["counts_complete"] is True
+
+
+def test_an_agentic_orders_counts_are_not_read_during_or_after_a_broken_settle_pass(tmp_path):
+    passes, seen = [], []
+
+    async def settle():
+        seen.append(m.job_status("o1")["counts_complete"])
+        await _counting(lambda: settler, passes)()
+        if len(passes) == 2:
+            raise RuntimeError("store down after a payment")
+
+    m, settler = _episode_market(tmp_path, settle)
+    asyncio.run(m.settle_once())
+    assert m.job_status("o1")["counts_complete"] is True
+    asyncio.run(m.settle_once())
+    assert m.job_status("o1")["counts_complete"] is False, "a period may be both paid and still open"
+    asyncio.run(m.settle_once())
+    assert seen == [False, False, False] and m.job_status("o1")["counts_complete"] is True
+
+
+def test_an_agentic_order_waits_for_the_turns_the_audit_still_holds(tmp_path):
+    from types import SimpleNamespace
+
+    m, settler = _episode_market(tmp_path, _counting(lambda: settler, []))
+    asyncio.run(m.settle_once())
+    held = {"o1"}
+    m.audit = SimpleNamespace(holds_order=lambda order: order in held)
+    assert m.job_status("o1")["counts_complete"] is False, "an abandoned episode's turns are still to be paid"
+    held.clear()
+    assert m.job_status("o1")["counts_complete"] is True
+
+
 def test_an_orders_board_slots_refill_apart_from_the_upkeep(tmp_path):
     # A delivered job's slot is refilled by its own loop (refill_once), not after a whole upkeep pass.
     from types import SimpleNamespace
@@ -699,3 +870,91 @@ def test_admit_survives_an_order_added_while_it_awaits(tmp_path):
 
     m.orders["a"].pay = Pay()
     assert asyncio.run(m.admit("5Miner")) is True
+
+
+def _settled_market(tmp_path, clock, settle):
+    """A market with one retired order ``o1`` whose settler's pass is ``settle``; its closings."""
+    from types import SimpleNamespace
+
+    closings = []
+
+    async def write_closing():
+        closings.append("o1")
+        return True
+
+    settler = SimpleNamespace(set_max_price=lambda v: None, settle_once=settle, write_closing=write_closing,
+                              observe=lambda sid, doc: None, open_periods={})
+    pay = SimpleNamespace(settler=settler, update=lambda task: None, stop_reason=lambda now: None, records=None,
+                          job_id="o1")
+
+    async def read_tasks():
+        return {"o1": _task("o1", active=False)}
+
+    m = BaseMarket(MODEL, REV, state_dir=tmp_path, read_tasks=read_tasks,
+                   make_order=lambda task: OrderRuntime(task=task, auth=_auth("x"), pay=pay, kind="order"),
+                   factors=F, vocab_size=100, ceiling_usd=0.50, usd_per_alpha=2.0, miner_alpha_per_period=100.0,
+                   pay_mode="on", family=None, clock=clock)
+    asyncio.run(m.refresh())
+    return m, closings
+
+
+def test_a_closed_order_is_read_again_only_after_a_new_document_or_an_hour(tmp_path):
+    from reliquary.base_market.runtime import SETTLED_RECHECK_S
+
+    now, passes = [1_000_000.0], []
+
+    async def settle():
+        passes.append(now[0])
+
+    m, closings = _settled_market(tmp_path, lambda: now[0], settle)
+    for _ in range(3):
+        asyncio.run(m.settle_once())
+        now[0] += 60
+    assert len(passes) == 1 and closings == ["o1"]
+    m._observer("o1", m.orders["o1"])("s1", {})             # a late pay document flushed
+    asyncio.run(m.settle_once())
+    assert len(passes) == 2
+    now[0] += SETTLED_RECHECK_S
+    asyncio.run(m.settle_once())
+    assert len(passes) == 3
+
+
+def test_a_document_flushed_during_the_settle_pass_holds_the_closing(tmp_path):
+    late = [True]
+
+    async def settle():
+        if late:                                           # after this pass listed the verdicts
+            late.clear()
+            m._observer("o1", m.orders["o1"])("s1", {})
+
+    m, closings = _settled_market(tmp_path, lambda: 1_000_000.0, settle)
+    asyncio.run(m.settle_once())
+    assert closings == [], "the pass did not read that document"
+    asyncio.run(m.settle_once())
+    assert closings == ["o1"]
+
+
+def test_the_upkeep_does_not_wait_for_a_settle_pass(tmp_path, monkeypatch):
+    from reliquary.base_market import runtime as rt
+
+    monkeypatch.setattr(rt, "UPKEEP_EVERY_S", 0.01)
+
+    async def settle():
+        await asyncio.sleep(3600)
+
+    m, _ = _settled_market(tmp_path, lambda: 1_000_000.0, settle)
+    beats = []
+
+    async def upkeep():
+        beats.append(m._settling)
+
+    m.upkeep_once = upkeep
+
+    async def run():
+        loops = asyncio.create_task(m.run_forever())
+        await asyncio.sleep(0.3)
+        loops.cancel()
+        await asyncio.gather(loops, return_exceptions=True)
+
+    asyncio.run(run())
+    assert beats.count("o1") >= 3

@@ -1,16 +1,10 @@
 """The corpus submission's signature binds everything the validator pays on."""
 
-from types import SimpleNamespace
 
 import pytest
 
 from reliquary.protocol.corpus_submission import CorpusSubmissionRequest
-from reliquary.protocol.signatures import (
-    build_corpus_binding,
-    corpus_submission_id,
-    sign_corpus_submission,
-    verify_corpus_signature,
-)
+from reliquary.protocol.signatures import build_corpus_binding, corpus_submission_id, verify_corpus_signature  # noqa: E402
 
 
 def _body(**overrides):
@@ -100,27 +94,3 @@ def test_the_mapping_paths_signature_is_also_ignored():
     assert build_corpus_binding(_body(signature="")) == build_corpus_binding(
         _body(signature="ff" * 32)
     )
-
-
-def test_sign_corpus_submission_round_trips_through_the_dict_the_miner_signs():
-    """The miner's actual shape: sign a dict with `"signature": ""`, drop the
-    hex signature into that same dict, and verify it -- never touching
-    `CorpusSubmissionRequest` at all."""
-    bt = pytest.importorskip("bittensor")
-    keypair = bt.Keypair.create_from_mnemonic(bt.Keypair.generate_mnemonic())
-    wallet = SimpleNamespace(hotkey=keypair)
-    body = _body(miner_hotkey=keypair.ss58_address, signature="")
-
-    signature = sign_corpus_submission(wallet, body)
-
-    assert isinstance(signature, str)
-    bytes.fromhex(signature)  # raises if not hex
-    assert verify_corpus_signature(dict(body, signature=signature)) is True
-
-
-def test_sign_corpus_submission_requires_bittensor(monkeypatch):
-    from reliquary.protocol import signatures
-
-    monkeypatch.setattr(signatures, "bt", None)
-    with pytest.raises(ImportError):
-        signatures.sign_corpus_submission(object(), _body())

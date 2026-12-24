@@ -7,17 +7,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from reliquary.environment import bridged_episode, registry
+from reliquary.environment import registry
 from reliquary.environment.bridged_episode import (
     BridgedEnvConfig,
     BridgedEpisodeSource,
     bridged_manifest_sha256,
-    build_environment,
-    catalogue_spec,
     describe,
     image_lock_sha256,
 )
-from reliquary.environment.signed_episode import SignedEpisodeEnvironment
 from reliquary.protocol.service_contract import ServiceContract, ServiceContractError
 from reliquary.sandbox.tasks import ResolvedTask
 from tests.unit.episode_v2_fixtures import (
@@ -142,31 +139,6 @@ def test_a_prompt_that_is_not_text_is_refused():
         source(env).prompt(0)
 
 
-def test_the_environment_and_its_spec(monkeypatch):
-    monkeypatch.setattr(registry, "_CATALOGUE_SPECS", {})
-    pytest.importorskip("reliquary_sandbox_verifiers")
-    environment = build_environment(CONFIG, env=FakeEnv(), identity=IDENTITY)
-    assert isinstance(environment, SignedEpisodeEnvironment) and environment.name == "tmax_v2"
-    assert len(environment) == 5 and environment.get_problem(1)["prompt"] == "task 1"
-    spec = catalogue_spec("tmax_v2", environment.source.manifest_sha256())
-    registry.register_catalogue_spec(spec)
-    assert registry.get_environment_spec("tmax_v2") is spec is registry.find_environment_spec("tmax_v2")
-    assert spec.interaction_mode == "signed_episode"
-    assert spec.environment_manifest_sha256 == environment.source.manifest_sha256()
-    assert "tmax_v2" in registry.catalogue_environment_names()
-    registry.register_catalogue_spec(spec)                                    # the same spec again: fine
-    with pytest.raises(ValueError, match="another"):
-        registry.register_catalogue_spec(catalogue_spec("tmax_v2", "0" * 64))
-    with pytest.raises(ValueError, match="installed"):
-        registry.register_catalogue_spec(catalogue_spec(next(iter(registry.ENVIRONMENT_SPECS)), "0" * 64))
-    with pytest.raises(TypeError):
-        spec.create()                                       # built by build_environment, never by its spec
-    from reliquary.services.schedule import default_installed_version
-    assert default_installed_version("tmax_v2") == environment.source.manifest_sha256()
-    with pytest.raises(ValueError, match="Unknown environment"):
-        registry.get_environment_spec("not_an_env")
-
-
 def test_an_order_entry_carries_its_public_catalogue():
     contract = episode_contract(catalogue=CATALOGUE)
     assert contract.catalogue_of(EPISODE) == CATALOGUE
@@ -244,51 +216,6 @@ def test_a_catalogue_needs_an_episode_block():
         ServiceContract.from_dict(value)
 
 
-def test_the_validator_builds_its_launch_episode_envs_from_the_orders_catalogue():
-    from reliquary.validator.service import ValidationService
-
-    me = SimpleNamespace(_service_runtime=SimpleNamespace(contract=episode_contract(catalogue=CATALOGUE)))
-    assert ValidationService._launch_bridged_configs(me) == {EPISODE: BridgedEnvConfig.from_catalogue(EPISODE, CATALOGUE)}
-    me = SimpleNamespace(_service_runtime=SimpleNamespace(contract=episode_contract()))
-    assert ValidationService._launch_bridged_configs(me) == {}
-    assert ValidationService._launch_bridged_configs(SimpleNamespace(_service_runtime=None)) == {}
-
-
-def test_the_validator_checks_the_installed_identity_and_registers_the_spec(monkeypatch):
-    pytest.importorskip("reliquary_sandbox_verifiers")
-    from reliquary.validator.service import ValidationService
-
-    monkeypatch.setattr(registry, "_CATALOGUE_SPECS", {})
-    contract = episode_contract(catalogue=CATALOGUE)
-    me = SimpleNamespace(_service_runtime=SimpleNamespace(contract=contract))
-    config = BridgedEnvConfig.from_catalogue(EPISODE, CATALOGUE)
-    installed = {"identity": ENV_PACKAGE}
-    real_build = bridged_episode.build_environment
-    monkeypatch.setattr(bridged_episode, "build_environment", lambda config: real_build(
-        config, env=FakeEnv(images=CATALOGUE_IMAGES, split=CATALOGUE["rl_split"]), identity=installed["identity"]))
-    environment = ValidationService._build_bridged(me, config)
-    assert environment.name == EPISODE
-    assert registry.find_environment_spec(EPISODE).environment_manifest_sha256 == environment.source.manifest_sha256()
-    monkeypatch.setattr(registry, "_CATALOGUE_SPECS", {})
-    installed["identity"] = ENV_PACKAGE.replace(".vfb2", ".vfb3")
-    with pytest.raises(ValueError, match="the order pins"):
-        ValidationService._build_bridged(me, config)
-    assert registry.find_environment_spec(EPISODE) is None
-
-
-def test_a_launch_catalogue_env_is_checked_when_built_not_at_task_config():
-    """The task config cannot know a bridged env's manifest (it is built from the catalogue at start): its cap
-    follows its share, and the validator compares the built manifest with the order's version."""
-    from reliquary.validator.task_config import TaskConfigError, _service_env_caps
-    from tests.unit.service_v2_fixtures import MATH
-
-    entry, shares = SimpleNamespace(task_id="rl"), {MATH: 0, EPISODE: 10000}
-    caps = _service_env_caps(entry, cap=0.5, contract=episode_contract(catalogue=CATALOGUE, shares=shares))
-    assert caps == {MATH: 0.0, EPISODE: 0.5}
-    with pytest.raises(TaskConfigError, match="version mismatch"):              # no catalogue: the registry's check
-        _service_env_caps(entry, cap=0.5, contract=episode_contract(shares=shares))
-
-
 def test_describe_gives_an_entry_and_a_catalogue_the_order_accepts():
     pytest.importorskip("reliquary_sandbox_verifiers")
     episode = {"sandbox_env": "reliquary-swe", "tools": ["bash", "edit"], "max_turns": 8,
@@ -314,88 +241,7 @@ def _cli():
     return cli
 
 
-def test_the_cli_mix_accepts_the_orders_catalogue_envs():
-    cli = _cli()
-    contract = episode_contract(catalogue=CATALOGUE)
-    assert cli._resolve_cli_environment_mix(f"openmathinstruct,{EPISODE}", service_contract=contract) == [
-        ("openmathinstruct", cli.B_BATCH), (EPISODE, cli.B_BATCH)]
-    assert cli._resolve_cli_environment_mix(f"{EPISODE},openmathinstruct", service_contract=contract) == [
-        (EPISODE, cli.B_BATCH), ("openmathinstruct", cli.B_BATCH)]                       # the operator's order
-    assert cli._resolve_cli_environment_mix(EPISODE, service_contract=contract) == [(EPISODE, cli.B_BATCH)]
-
-
-def test_the_cli_mix_without_a_catalogue_goes_through_the_registry():
-    cli = _cli()
-    with pytest.raises(ValueError, match="Unknown environment"):
-        cli._resolve_cli_environment_mix(f"openmathinstruct,{EPISODE}")
-    with pytest.raises(ValueError, match="Unknown environment"):              # an episode env with no catalogue
-        cli._resolve_cli_environment_mix(f"openmathinstruct,{EPISODE}", service_contract=episode_contract())
-    with pytest.raises(ValueError, match="duplicate"):
-        cli._resolve_cli_environment_mix(f"{EPISODE},openmathinstruct,{EPISODE}",
-                                         service_contract=episode_contract(catalogue=CATALOGUE))
-    with pytest.raises(ValueError, match="at least one"):
-        cli._resolve_cli_environment_mix(f"{EPISODE},", service_contract=episode_contract(catalogue=CATALOGUE))
-
-
-def test_a_catalogue_on_an_installed_env_name_is_refused_early(monkeypatch):
-    from types import MappingProxyType
-
-    from reliquary.validator.task_config import TaskConfigError, _service_env_caps
-    from tests.unit.episode_v2_fixtures import episode_spec
-
-    cli = _cli()
-    monkeypatch.setattr(registry, "ENVIRONMENT_SPECS",
-                        MappingProxyType({**registry.ENVIRONMENT_SPECS, EPISODE: episode_spec()}))
-    contract = episode_contract(catalogue=CATALOGUE)
-    with pytest.raises(ValueError, match="installed in this image"):
-        cli._resolve_cli_environment_mix(EPISODE, service_contract=contract)
-    from tests.unit.service_v2_fixtures import MATH
-
-    with pytest.raises(TaskConfigError, match="installed in this build"):
-        _service_env_caps(SimpleNamespace(task_id="rl"), cap=0.5,
-                          contract=episode_contract(catalogue=CATALOGUE, shares={MATH: 0, EPISODE: 10000}))
-
-
 # --- the validator's start: the catalogue env is built into its envs, its manifest compared with the order ---
-
-def _validator(contract):
-    from reliquary.validator.service import ValidationService
-
-    me = object.__new__(ValidationService)
-    me._service_runtime = SimpleNamespace(contract=contract)
-    return me
-
-
-def _fake_build(monkeypatch, rows=5):
-    real_build = bridged_episode.build_environment
-    monkeypatch.setattr(bridged_episode, "build_environment", lambda config: real_build(
-        config, env=FakeEnv(rows=rows, images=CATALOGUE_IMAGES, split=CATALOGUE["rl_split"]), identity=ENV_PACKAGE))
-
-
-def test_the_validator_loads_its_catalogue_env_as_a_signed_episode_env(monkeypatch):
-    pytest.importorskip("reliquary_sandbox_verifiers")
-    monkeypatch.setattr(registry, "_CATALOGUE_SPECS", {})
-    _fake_build(monkeypatch)
-    me = _validator(episode_contract(catalogue=CATALOGUE))
-    envs = me._load_launch_environments([EPISODE])
-    assert isinstance(envs[EPISODE], SignedEpisodeEnvironment) and envs[EPISODE].name == EPISODE
-    assert registry.find_environment_spec(EPISODE).environment_manifest_sha256 == envs[EPISODE].source.manifest_sha256()
-
-
-def test_a_catalogue_env_whose_order_version_is_not_its_manifest_is_refused(monkeypatch):
-    pytest.importorskip("reliquary_sandbox_verifiers")
-    from reliquary.services.runtime import protocol_slot_geometry
-
-    monkeypatch.setattr(registry, "_CATALOGUE_SPECS", {})
-    _fake_build(monkeypatch)
-    me = _validator(episode_contract(catalogue=CATALOGUE, rows=5))
-    me.envs = me._load_launch_environments([EPISODE])
-    me.env_targets = {EPISODE: protocol_slot_geometry()[1]}
-    assert me._service_environment_problem(EPISODE) == "is installed at another version than the one the order pins"
-    value = episode_contract_dict(catalogue=CATALOGUE, rows=5)
-    value["environments"][EPISODE]["version"] = me.envs[EPISODE].source.manifest_sha256()
-    me._service_runtime = SimpleNamespace(contract=ServiceContract.from_dict(value))
-    assert me._service_environment_problem(EPISODE) is None
 
 
 def test_a_catalogue_split_must_be_the_episode_split():

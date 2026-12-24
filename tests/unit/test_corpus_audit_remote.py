@@ -1907,18 +1907,6 @@ def test_the_audit_executor_command_needs_its_token(monkeypatch):
                       "model_id": None, "model_revision": None}]
 
 
-def test_remote_audit_is_an_operator_opt_in(monkeypatch):
-    from reliquary.cli.main import _corpus_remote_audit_options
-
-    monkeypatch.delenv("RELIQUARY_CORPUS_REMOTE_AUDIT", raising=False)
-    assert _corpus_remote_audit_options() == {}
-    monkeypatch.setenv("RELIQUARY_CORPUS_REMOTE_AUDIT", "1")
-    assert _corpus_remote_audit_options() == {"remote_audit": True, "recheck_fraction": 0.05}
-    monkeypatch.setenv("RELIQUARY_CORPUS_RECHECK_FRACTION", "0")
-    with pytest.raises(ValueError):
-        _corpus_remote_audit_options()
-
-
 from tests.unit.test_corpus_service import _r2_client, fake_r2, seeded_job  # noqa: E402,F401
 from tests.unit.test_corpus_validator import fixed_drand_chain, wired_records  # noqa: E402,F401
 

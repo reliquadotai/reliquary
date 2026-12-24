@@ -1,6 +1,5 @@
 """A training on a customer env: its task carries a contract with the env's settings; controller, leases and
 miners follow it; the miner reads the rows from the task's controller."""
-import hashlib
 import importlib.util
 import json
 
@@ -91,37 +90,6 @@ def test_orders_without_the_new_fields_keep_their_digest():
     assert order_digest(body()) != order_digest(body(account="acct2"))
 
 
-def test_the_controller_starts_on_a_contract_naming_a_customer_env():
-    from reliquary.validator.task_config import resolve_task_config
-
-    entry = training_entry(body(), task_prefix="order-", created_at=1000, price_params=prices(), customer_env=ok,
-                           model_architecture="Qwen3_5ForConditionalGeneration")
-    config = resolve_task_config({entry.task_id: entry}, entry.task_id, profile_id=PROFILE,
-                                 generation_contract=entry.contract)
-    assert set(config.env_caps) >= {ENV}
-
-
-def test_a_lease_on_a_customer_env_carries_its_settings_and_the_miner_reads_them(monkeypatch):
-    from reliquary.miner.rl_async import HeldLease
-    from reliquary.validator.rl_leases import Lease
-
-    monkeypatch.setattr("reliquary.constants.max_new_tokens_for_environment", lambda env: 2048)
-    monkeypatch.setattr("reliquary.constants.thinking_for_environment", lambda env: False)
-    fields = {f: None for f in Lease.__dataclass_fields__}
-    fields.update(lease_id="L1", environment=ENV, prompt_idx=3, checkpoint=2, nonce="ab" * 32, issued_at=1.0,
-                  expires_at=2.0, state="open")
-    public = Lease(**{k: v for k, v in fields.items()}).to_public()
-    assert public["env_settings"] == {"max_new_tokens": 2048, "thinking": False}
-    held = HeldLease.from_wire(public)
-    monkeypatch.setattr("reliquary.constants.max_new_tokens_for_environment", lambda env: 99)
-    assert (held.max_new_tokens(), held.thinking()) == (2048, False)       # the lease's, not the miner's profile
-    assert HeldLease.from_wire(held.to_wire()) == held
-    plain = {k: v for k, v in public.items() if k != "env_settings"}
-    assert HeldLease.from_wire(plain).env_settings is None
-    with pytest.raises(ValueError):
-        HeldLease.from_wire({**public, "env_settings": {"max_new_tokens": "x", "thinking": False}})
-
-
 def test_a_lease_on_a_profile_env_carries_nothing_new():
     from reliquary.validator.rl_leases import Lease
 
@@ -140,38 +108,6 @@ def test_an_opted_in_miner_serves_a_tasks_customer_envs():
     assert served_in(task, ["math"], customer_envs=True) == ["math", ENV]
     assert expected_pay(task, served_envs=["math"], asks={}) is None
     assert expected_pay(task, served_envs=["math"], asks={}, customer_envs=True) == 2.0
-
-
-def test_the_controller_serves_the_rows_and_the_miner_checks_them(monkeypatch):
-    from fastapi import APIRouter, FastAPI
-    from fastapi.testclient import TestClient
-
-    from reliquary.customer_env import rl
-
-    rows = [{"key": "t0", "system": None, "prompt": "1+1=", "prompt_sha256": "0" * 64}]
-    body = b"".join(json.dumps(r, sort_keys=True, separators=(",", ":")).encode() + b"\n" for r in rows)
-    monkeypatch.setattr(rl, "task_environments", lambda: [ENV])
-    monkeypatch.setattr(rl, "_ROWS_CACHE", {ENV: (body, hashlib.sha256(body).hexdigest())})
-    router = APIRouter()
-    rl.mount_rows_routes(router)
-    app = FastAPI()
-    app.include_router(router)
-    client = TestClient(app)
-    assert client.get("/rl/customer-envs").json() == {"environments": [ENV]}
-    assert client.get("/rl/customer-envs/rows", params={"env": "customer:x/y@" + "b" * 64}).status_code == 404
-
-    def get(url, params):
-        return client.get(url.replace("http://controller", ""), params=params)
-
-    assert rl.load_rows(ENV, rows_url="http://controller/rl", get=get) == rows
-
-    def tampered(url, params):
-        response = get(url, params)
-        response.headers[rl.PROMPT_SET_HEADER] = "f" * 64
-        return response
-
-    with pytest.raises(RuntimeError, match="do not hash"):
-        rl.load_rows(ENV, rows_url="http://controller/rl", get=tampered)
 
 
 def test_a_validator_finds_the_image_in_the_versions_bucket_record():

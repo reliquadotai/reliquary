@@ -93,7 +93,7 @@ jobs:
             --security-opt no-new-privileges --pids-limit 512 --memory 4g --cpus 2 \
             --tmpfs /tmp:rw,nosuid,nodev,size=1g \
             --tmpfs /home/miner/.cache:rw,nosuid,nodev,uid=10001,gid=10001,size=1g \
-            "$IMAGE:miner-sha-$SOURCE_SHA" reliquary corpus mine --help
+            "$IMAGE:miner-sha-$SOURCE_SHA" reliquary mine-tinker --help
       - name: Record the resolved dependencies
         run: |
           docker run --rm --network none --read-only --cap-drop ALL \
@@ -113,7 +113,12 @@ jobs:
       - name: Publish the checked candidate
         id: publish
         run: |
-          docker push "$IMAGE:miner-sha-$SOURCE_SHA"
+          # The registry sometimes drops a large layer ("unknown blob"); a second push resumes from the layers it kept.
+          for attempt in 1 2 3 4; do
+            docker push "$IMAGE:miner-sha-$SOURCE_SHA" && break
+            test "$attempt" -lt 4
+            sleep 20
+          done
           reference="$(docker image inspect "$IMAGE:miner-sha-$SOURCE_SHA" --format '{{index .RepoDigests 0}}')"
           test "${reference%@*}" = "$IMAGE"
           digest="${reference#*@}"

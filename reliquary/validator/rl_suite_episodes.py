@@ -38,7 +38,7 @@ import functools
 import hashlib
 import logging
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from concurrent.futures import TimeoutError as FutureTimeout
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
@@ -58,14 +58,6 @@ LEASE_REPLAY_WAIT_S = float(os.environ.get("RELIQUARY_RL_SUITE_REPLAY_WAIT_S", "
 LEASE_REPLAY_WORKERS = int(os.environ.get("RELIQUARY_RL_SUITE_REPLAY_WORKERS", "4"))
 
 
-def is_replayed_env(name: str) -> bool:
-    """A registry env whose episodes the validator replays (``interaction_mode="episode"``)."""
-    from reliquary.environment.registry import find_environment_spec
-
-    spec = find_environment_spec(name)
-    return spec is not None and spec.interaction_mode == "episode"
-
-
 @dataclass(frozen=True)
 class SuiteLeasePolicy:
     """A replayed env's episode policy on the lease path. ``tools`` and ``harness`` are empty: the world's tools
@@ -79,38 +71,6 @@ class SuiteLeasePolicy:
     max_observation_bytes: int
     tools: tuple = ()
     harness: tuple = ()
-
-
-def suite_lease_policy(name: str, *, profile=None, environment=None) -> SuiteLeasePolicy:
-    """The policy of replayed env ``name`` from the protocol profile's ``EpisodeProfile`` (ValueError when the env
-    is not a replayed env of the profile). ``max_turns`` is at most the environment's own (``environment``: an
-    instance, when one is built already)."""
-    from reliquary.environment.registry import get_environment_spec
-
-    if profile is None:
-        from reliquary.protocol.profiles import ACTIVE_PROTOCOL_PROFILE as profile
-    spec = get_environment_spec(name)
-    if spec.interaction_mode != "episode":
-        raise ValueError(f"{name}: not a replayed episode environment ({spec.interaction_mode})")
-    entry = profile.environments.get(name)
-    episode = getattr(entry, "episode", None)
-    if episode is None:
-        raise ValueError(f"{name}: the profile {profile.profile_id} declares no episode policy for it")
-    if episode.renderer_id != spec.renderer_id:
-        raise ValueError(f"{name}: the profile renders with {episode.renderer_id!r}, the env with "
-                         f"{spec.renderer_id!r}")
-    from reliquary.corpus.job import MAX_SUITE_TOKENS_PER_TURN
-
-    if int(episode.max_action_tokens) > MAX_SUITE_TOKENS_PER_TURN:
-        raise ValueError(f"{name}: {episode.max_action_tokens} tokens a turn, a suite turn takes at most "
-                         f"{MAX_SUITE_TOKENS_PER_TURN} (its text is one action, at most 16 KiB)")
-    turns = int(episode.max_turns)
-    if environment is not None:
-        turns = min(turns, int(environment.max_turns))
-    return SuiteLeasePolicy(environment=name, renderer_id=episode.renderer_id, max_turns=turns,
-                            max_tokens_per_turn=int(episode.max_action_tokens),
-                            max_episode_tokens=int(episode.max_episode_tokens),
-                            max_observation_bytes=int(episode.max_observation_bytes))
 
 
 def lease_episode_seed(lease) -> int:
@@ -342,29 +302,6 @@ class LeaseSuiteChecker:
         return Graded(prompt, tuple(rewards), tuple(truncated), spans=tuple(tuple(r.spans) for r in rollouts))
 
 
-def build_suite_checkers(names: Sequence[str], tokenizer, *, profile=None, replayer=None,
-                         environments: Mapping[str, Any] | None = None) -> dict[str, LeaseSuiteChecker]:
-    """The checkers of the run's replayed envs, over one replay pool (``replayer``: tests). Blocking: each env is
-    built (an EnvScaler corpus is read from its data directory)."""
-    from reliquary.corpus.suite_episode import TokenizerCodec
-    from reliquary.environment import load_episode_environment
-
-    if not names:
-        return {}
-    codec = TokenizerCodec(tokenizer)
-    replayer = replayer or LeaseSuiteReplayer.for_tokenizer(tokenizer)
-    out = {}
-    for name in names:
-        environment = (environments or {}).get(name) or load_episode_environment(name)
-        policy = suite_lease_policy(name, profile=profile, environment=environment)
-        out[name] = LeaseSuiteChecker(policy=policy, environment=environment, codec=codec, replayer=replayer)
-        logger.info("replayed episode env %s: %d turns, %d tokens a turn, %d an episode", name, policy.max_turns,
-                    policy.max_tokens_per_turn, policy.max_episode_tokens)
-    return out
-
-
-__all__ = [
-    "CONTEXT_LENGTH", "GRADED_STOPS", "InlineLeaseReplayer", "LEASE_STOPS", "LeaseSuiteChecker",
-    "LeaseSuiteReplayer", "SuiteLeasePolicy", "build_suite_checkers", "is_replayed_env", "lease_episode_seed",
-    "lease_replay_in_worker", "lease_replay_outcome", "suite_lease_policy", "turn_refusal",
-]
+__all__ = ["CONTEXT_LENGTH", "GRADED_STOPS", "InlineLeaseReplayer", "LEASE_STOPS", "LeaseSuiteChecker",
+    "LeaseSuiteReplayer", "SuiteLeasePolicy", "lease_episode_seed", "lease_replay_in_worker", "lease_replay_outcome",
+    "turn_refusal"]

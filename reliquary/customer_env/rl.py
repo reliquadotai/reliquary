@@ -11,6 +11,7 @@ qualified record.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -25,10 +26,21 @@ _SCORER: dict[str, object] = {}
 _SCORER_LOCK = threading.Lock()
 
 
+def _run_sync(make_coro):
+    """Run a coroutine to its end from sync code, also under a running event loop (an async dataset builder
+    reads a version's rows through the sync ``len``): there it runs on its own loop in a worker thread."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(make_coro())
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(lambda: asyncio.run(make_coro())).result()
+
+
 def _bucket_get(key: str) -> bytes | None:
     from reliquary.eval.storage import SubnetEvalStore
 
-    return asyncio.run(SubnetEvalStore().get_bytes(key))
+    return _run_sync(lambda: SubnetEvalStore().get_bytes(key))
 
 
 ROWS_URL_ENV = "RELIQUARY_CUSTOMER_ENV_ROWS_URL"
@@ -52,58 +64,7 @@ def _rows_from_controller(base_url: str, env_id: str, *, get=None) -> list[dict]
     return [json.loads(line) for line in body.splitlines() if line.strip()]
 
 
-def task_environments() -> list[str]:
-    """The customer envs this controller's contract names (its process profile)."""
-    from reliquary.protocol.profiles import ACTIVE_PROTOCOL_PROFILE
-
-    return sorted(name for name in ACTIVE_PROTOCOL_PROFILE.environments if is_customer_env(name))
-
-
 _ROWS_CACHE: dict[str, tuple[bytes, str]] = {}
-
-
-def rows_body(env_id: str, *, read=_bucket_get) -> tuple[bytes, str]:
-    """The qualified rows' bytes and sha256, checked against the version's record (cached)."""
-    if env_id not in _ROWS_CACHE:
-        rows = load_rows(env_id, read=read, rows_dir="")
-        body = b"".join(json.dumps(r, sort_keys=True, separators=(",", ":")).encode() + b"\n" for r in rows)
-        _ROWS_CACHE[env_id] = (body, hashlib.sha256(body).hexdigest())
-    return _ROWS_CACHE[env_id]
-
-
-def mount_rows_routes(router) -> None:
-    """``GET /rl/customer-envs``: the task's customer envs; ``GET /rl/customer-envs/rows?env=``: one's rows;
-    ``GET /rl/customer-envs/tasks?env=``: an agentic one's frozen tasks."""
-    from fastapi.responses import JSONResponse, Response
-
-    @router.get("/rl/customer-envs")
-    async def customer_envs():
-        return {"environments": task_environments()}
-
-    @router.get("/rl/customer-envs/tasks")
-    async def customer_env_tasks(env: str = ""):
-        """An agentic version's frozen tasks (``customer_env.frozen``), for the miners of a run that names it."""
-        from reliquary.customer_env.frozen import TASKS_HEADER, FrozenTasksUnavailable, tasks_body_and_sha
-
-        if env not in task_environments():
-            return JSONResponse(status_code=404, content={"reason": "unknown_environment"})
-        try:
-            body, sha = await asyncio.to_thread(tasks_body_and_sha, env, _bucket_get)
-        except FrozenTasksUnavailable as exc:
-            return JSONResponse(status_code=503, content={"reason": str(exc)[:300]})
-        return Response(content=body, media_type="application/x-ndjson",
-                        headers={TASKS_HEADER: sha, "Cache-Control": "max-age=300"})
-
-    @router.get("/rl/customer-envs/rows")
-    async def customer_env_rows(env: str = ""):
-        if env not in task_environments():
-            return JSONResponse(status_code=404, content={"reason": "unknown_environment"})
-        try:
-            body, sha = await asyncio.to_thread(rows_body, env)
-        except RuntimeError as exc:
-            return JSONResponse(status_code=503, content={"reason": str(exc)[:300]})
-        return Response(content=body, media_type="application/x-ndjson",
-                        headers={PROMPT_SET_HEADER: sha, "Cache-Control": "max-age=300"})
 
 
 def load_rows(env_id: str, *, read=_bucket_get, rows_dir: str | None = None, rows_url: str | None = None,
@@ -245,4 +206,4 @@ def register_customer_envs(names) -> list[str]:
 
 
 __all__ = ["CONTRACT_VERSION", "PROMPT_SET_HEADER", "ROWS_URL_ENV", "CustomerEnvironment", "customer_spec",
-           "load_rows", "register_customer_envs", "mount_rows_routes", "rows_body", "score_customer_answers", "task_environments"]
+    "load_rows", "register_customer_envs", "score_customer_answers"]

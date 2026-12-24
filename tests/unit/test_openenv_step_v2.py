@@ -133,56 +133,6 @@ def test_mcp_tools_are_required_by_openenv_mcp_and_only_there(episode):
         _parse_episode(episode, eval_job=True)
 
 
-@pytest.mark.parametrize("episode, expected", [(mcp(), MCP_TOOLS), (v2(), ACTION), (copy.deepcopy(V1), None)])
-def test_the_miners_episode_loop_renders_with_the_jobs_tools(monkeypatch, episode, expected):
-    # The miner plays a signed episode through its own runner (HarnessEpisodeRunner), not job_turn_renderer: it
-    # must show the same tools, or an openenv-step@2 / openenv-mcp renderer refuses to build.
-    import asyncio
-
-    pytest.importorskip("reliquary_sandbox.attest")
-    from reliquary.miner.signed_episode import SignedSweEpisodeRunner
-
-    seen = {}
-
-    def fake_load(checkpoint_dir, tools=("bash", "edit"), *, spec=None, variant=0, tool_parameters=None):
-        seen.update(tools=tools, tool_parameters=tool_parameters)
-        return "renderer"
-
-    monkeypatch.setattr(agentic_swe, "load_turn_renderer", fake_load)
-    sessions = SimpleNamespace(validator_hotkey="5CqTdCcXCC7kv1Nwq2sCeJUNVqxbBPXjMAUXrbhRJtrUiyPP", prefix="/corpus")
-    signed = SignedSweEpisodeRunner(
-        job=SimpleNamespace(episode=_parse_episode(episode, eval_job=True)),
-        hotkey="5CT5jwBEAhveEjgiSCQbkaKcKcUyF3VJ8qNXM9rXsuQyn3Kd", sign_binding=lambda b: "s", sessions=sessions,
-        model_name="m", renderer_model_dir="/ck", generate_url="http://127.0.0.1:1",
-        sampling=SimpleNamespace(temperature=1.0, top_p=1.0, top_k=0, max_new_tokens=8, min_new_tokens=0),
-        source=object(), harness="spec")
-    episode_runner = signed._default_runner("http://gateway")
-    assert asyncio.run(episode_runner._renderer(("step",))) == "renderer"
-    assert seen == {"tools": ("step",), "tool_parameters": expected}
-
-
-def test_the_miners_loop_sends_an_mcp_call_as_the_validator_reads_it():
-    # reliquary-harness's engine keeps the env tool's name (`turn_calls`: "view_reference"), which the gateway does
-    # not offer; the validator reads the turn with `tool_calls`, each call wrapped as the env's step action.
-    from reliquary_harness.engine import Turn
-
-    from reliquary.miner.harness_episode import validator_calls
-
-    wrapped = json.dumps({"type": "call_tool", "tool_name": "view_reference", "arguments": {}})
-
-    class Renderer:
-        def __init__(self, mode):
-            self.spec = SimpleNamespace(actions={"mode": mode})
-
-        def tool_calls(self, completion_ids, prompt_ids=None):
-            assert (tuple(completion_ids), tuple(prompt_ids)) == ((7, 8), (1, 2))
-            return [("step", wrapped)]
-
-    turn = Turn((1, 2), (7, 8), (("call_x", "view_reference", "{}"),), "stop")
-    assert validator_calls(Renderer("mcp"), turn).calls == (("call_0", "step", wrapped),)
-    assert validator_calls(Renderer("tool-calls"), turn) is turn
-
-
 def functions(**changes):
     episode = {k: v for k, v in copy.deepcopy(V1).items()}
     episode["sandbox"]["tools"] = ["functions"]

@@ -2,16 +2,21 @@
 
 The gateway mirrors each named save under ``reliquary/tinker-checkpoints/<task>/`` (``tinker_market.checkpoints``).
 Once the order's bill is final and its final saves are committed (or timed out), each indexed file is copied into
-``reliquary/rl-delivery/<task>/objects/`` by ``PodCheckpointStore._copy``, which re-hashes it against the index;
+``reliquary/rl-delivery/<task>/objects/`` by ``PodCheckpointStore._copy``, which re-hashes it against the index
+(the PEFT adapter's tensors are renamed on the way, ``peft_named``);
 the v2 manifest is written last, then the mirror is dropped. ``sweep_expired`` deletes both folders at the
 manifest's ``expires_at`` (``retired_at`` + 30 days: the one clock the routes and the platform read).
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import struct
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
+from reliquary.adapters.validate import peft_key
 from reliquary.admin.training import is_managed_order
 from reliquary.protocol.release_contract import canonical_json_bytes, canonical_sha256
 from reliquary.rl_orders.checkpoint_delivery import FREEZE_SECONDS, MANIFEST_BYTES, CheckpointConflict, CheckpointUnavailable
@@ -31,6 +36,8 @@ logger = logging.getLogger(__name__)
 
 RETENTION_S = 30 * 86_400
 FINAL_SAVES_SETTLED = frozenset({"done", "none"})
+ADAPTER_WEIGHTS = "adapter_model.safetensors"
+PEFT_FILES = ("adapter_config.json", ADAPTER_WEIGHTS)
 
 
 def is_lora_order(entry: Any) -> bool:
@@ -57,6 +64,35 @@ def _private_source(checkpoints: OrderCheckpoints, key: str) -> Iterable[bytes]:
         yield from iter(lambda: body.read(1024 * 1024), b"")
     finally:
         body.close()
+
+
+def peft_named(data: bytes) -> bytes:
+    """A safetensors file with the tensor names HF PEFT loads (``base_model.model.``), which the trainer's sampler
+    export leaves out. Only the header changes; anything else comes back as it is."""
+    try:
+        end = 8 + struct.unpack("<Q", data[:8])[0]
+        header = json.loads(data[8:end])
+        named = {k if k == "__metadata__" else peft_key(k): v for k, v in header.items()}
+    except (struct.error, ValueError, AttributeError):
+        return data
+    if list(named) == list(header) or len(named) != len(header):
+        return data
+    raw = json.dumps(named, separators=(",", ":")).encode()
+    raw += b" " * (-len(raw) % 8)
+    return struct.pack("<Q", len(raw)) + raw + data[end:]
+
+
+def _deliverable(checkpoints: OrderCheckpoints, item: Mapping, f: Mapping) -> tuple[int, str, Iterable[bytes]]:
+    """One saved file as delivered: its size, sha256 and bytes."""
+    source = _private_source(checkpoints, checkpoints.object_key(
+        item["model_id"], item["kind"], item["name"], item["commit_id"], f["name"]))
+    if (item["kind"], f["name"]) != ("sampler_weights", ADAPTER_WEIGHTS):
+        return int(f["size"]), f["sha256"], source
+    data = b"".join(source)
+    if hashlib.sha256(data).hexdigest() != f["sha256"]:
+        raise CheckpointUnavailable("checkpoint bytes differ from publication")
+    data = peft_named(data)
+    return len(data), hashlib.sha256(data).hexdigest(), [data]
 
 
 def _saved(task_id: str, index: Mapping, *, now: float) -> list[dict]:
@@ -141,9 +177,9 @@ def deliver_lora(entry: Any, store: PodCheckpointStore, checkpoints: OrderCheckp
     for item in saved:
         ids = []
         for f in item["files"]:
-            key = checkpoints.object_key(item["model_id"], item["kind"], item["name"], item["commit_id"], f["name"])
-            artifact = store._copy(task_id, kind="adapter", name=f["name"], size=int(f["size"]), sha256=f["sha256"],
-                                   source=_private_source(checkpoints, key), deadline=deadline)
+            size, sha256, source = _deliverable(checkpoints, item, f)
+            artifact = store._copy(task_id, kind="adapter", name=f["name"], size=size, sha256=sha256,
+                                   source=source, deadline=deadline)
             files.setdefault(artifact["artifact_id"], artifact)
             if artifact["artifact_id"] not in ids:
                 ids.append(artifact["artifact_id"])
@@ -172,8 +208,8 @@ def deliver_lora(entry: Any, store: PodCheckpointStore, checkpoints: OrderCheckp
         if kept is None or kept["manifest_sha256"] != manifest["manifest_sha256"]:
             raise CheckpointConflict("another manifest was published for this order") from exc
     if managed and register is not None:
-        register_final(entry, checkpoints, [e for e in saved if (e["kind"], e["name"]) == ("weights", FINAL_NAME)],
-                       register)
+        finals = [e for e in saved if (e["kind"], e["name"]) == ("sampler_weights", FINAL_NAME)]
+        register_final(entry, checkpoints, finals, register)
     removed = delete_prefix(store.client, store.bucket, f"{TINKER_PREFIX}{task_id}/")
     logger.info("lora delivery of %s: %d checkpoints, %d files; %s mirror objects dropped",
                 task_id, len(listed), len(files), removed)
@@ -181,7 +217,8 @@ def deliver_lora(entry: Any, store: PodCheckpointStore, checkpoints: OrderCheckp
 
 
 def register_final(entry: Any, checkpoints: OrderCheckpoints, finals: list[dict], register: Callable[..., Any]) -> None:
-    """Hand the order's final adapter (its files by name) to the adapter registry; logged, never raised."""
+    """Hand the order's final adapter (its ``sampler_weights`` files by name: ``weights`` is the training state)
+    to the adapter registry; logged, never raised."""
     task_id = entry.task_id
     try:
         order, contract = entry.params["training_order"], entry.contract or {}
@@ -191,7 +228,8 @@ def register_final(entry: Any, checkpoints: OrderCheckpoints, finals: list[dict]
             return
         final = min(finals, key=lambda e: e["model_id"])
         files = {f["name"]: b"".join(_private_source(checkpoints, checkpoints.object_key(
-            final["model_id"], final["kind"], final["name"], final["commit_id"], f["name"]))) for f in final["files"]}
+            final["model_id"], final["kind"], final["name"], final["commit_id"], f["name"]))) for f in final["files"]
+            if f["name"] in PEFT_FILES}
         register(files, account=account, model=contract["model_id"], revision=contract["model_revision"])
     except Exception:
         logger.exception("lora delivery of %s: the final adapter was not registered", task_id)

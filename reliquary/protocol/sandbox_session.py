@@ -47,10 +47,6 @@ WANT_ACCEPTED = "declares_want"
 JOB_SCOPED_PREFIX = "/corpus/jobs/{job_id}"
 
 
-def job_scoped_prefix(job_id: str) -> str:
-    return JOB_SCOPED_PREFIX.format(job_id=job_id)
-
-
 def sandbox_open_path(prefix: str = "/corpus") -> str:
     return f"{prefix}/sandbox/sessions"
 
@@ -129,6 +125,6 @@ class SandboxSessionCloseRequest(BaseModel):
         return self
 
 
-__all__ = ["JOB_SCOPED_PREFIX", "MAX_SESSION_WANT", "WANT_ACCEPTED", "SandboxEngagement", "SandboxSessionCloseRequest",
-           "SandboxSessionOpenRequest", "SessionRefused", "job_scoped_prefix", "sandbox_close_path",
-           "sandbox_open_path"]
+__all__ = ["JOB_SCOPED_PREFIX", "MAX_SESSION_WANT", "WANT_ACCEPTED", "SandboxEngagement",
+    "SandboxSessionCloseRequest", "SandboxSessionOpenRequest", "SessionRefused", "sandbox_close_path",
+    "sandbox_open_path"]

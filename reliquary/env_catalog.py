@@ -338,11 +338,6 @@ def package_name(env_package: str) -> str:
     return str(env_package).split("==", 1)[0]
 
 
-def uses_split(name: str, split: str, use: str) -> bool:
-    env = CATALOG.get(name)
-    return env is not None and bool(env.rows_of(use, split))
-
-
 def inside(name: str, use: str | tuple[str, ...], split: str, start: int, end: int, *, join: bool = True) -> bool:
     """Whether every row of ``[start, end)`` of ``split`` lies in ``name``'s ranges of ``use`` (one or several
     uses): adjacent ranges join, or, with ``join`` False, inside ONE of them."""
@@ -441,6 +436,6 @@ def catalog_document(catalog: Mapping[str, CatalogEnv] | None = None) -> dict:
 check_catalog(CODE_CATALOG)
 CATALOG: Mapping[str, CatalogEnv] = _load()
 
-__all__ = ["ANY_SPLIT", "CATALOG", "CATALOG_FILE_ENV", "CATALOG_SCHEMA", "CODE_CATALOG", "from_document", "LEGACY_ENVIRONMENTS", "USES", "CatalogEnv", "Rows",
-           "catalog_document", "check_catalog", "entry", "inside", "package_name", "refuse_batch_rows",
-           "refuse_order_rows", "refuse_rl_rows", "uses_split"]
+__all__ = ["ANY_SPLIT", "CATALOG", "CATALOG_FILE_ENV", "CATALOG_SCHEMA", "CODE_CATALOG", "from_document",
+    "LEGACY_ENVIRONMENTS", "USES", "CatalogEnv", "Rows", "catalog_document", "check_catalog", "entry", "inside",
+    "package_name", "refuse_batch_rows", "refuse_order_rows", "refuse_rl_rows"]

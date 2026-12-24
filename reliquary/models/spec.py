@@ -54,6 +54,9 @@ class LoraSpec:
     # Expert parallelism of the gateway (``--ep``): an MoE base's experts split over ``tp * ep`` GPUs. TP above 1
     # turns on sequence parallel, which the routing stats refuse; EP keeps TP 1.
     ep: int = 1
+    # Miles multimodal model provider a gateway boots with when the order's envs show images (``--tinker-vision``);
+    # None: image envs do not train on this family.
+    vision_provider: str | None = None
 
     @property
     def gpus(self) -> int:
@@ -131,3 +134,6 @@ class Family:
     market_factors: MarketFactors | None = None
     # Its adapters reach miners in vLLM form (each projection its own LoRA): no rewrite, no stacked rank.
     lora_published_vllm_form: bool = False
+    # The token ids of ``<think>`` and ``</think>``: a prompt left open on the first makes the model reason before
+    # its answer.
+    think_ids: tuple[int, int] | None = None

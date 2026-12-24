@@ -7,14 +7,11 @@ import asyncio
 import json
 from types import SimpleNamespace
 
-import httpx
 import pytest
 
 from reliquary.eval import qualification as qual
-from reliquary.eval.qualify_executor import QualifyExecutor, qualify_lease, spread
 from reliquary.eval.qualify_protocol import QualifyResult
 from reliquary.infrastructure import corpus_job_store as job_store
-from reliquary.protocol.toploc import ChunkResult
 from reliquary.validator.corpus_audit_remote import LeaseRefused
 from tests.unit.test_corpus_job_store import _FakeMultiObjectR2
 
@@ -74,12 +71,6 @@ def test_a_request_bounds_its_decode():
     assert qual.qualify_lease_seconds(16384) == pytest.approx(1800 + 4096)
 
 
-def test_spread():
-    assert spread(32, 32) == [1] * 32
-    assert spread(10, 4) == [3, 3, 2, 2]
-    assert spread(2, 4) == [1, 1, 0, 0]
-
-
 class _Tokenizer:
     chat_template = "x"
 
@@ -109,55 +100,6 @@ def _lease(**kw):
 
 
 INFO = {"gpu_count": 1, "gpu": "H100", "vllm_version": "0.1", "checkpoint_sha256": "d" * 64}
-
-
-def test_the_executor_renders_like_the_job_decodes_in_one_batch_and_reports_every_chunk():
-    seen = []
-
-    def score(items):
-        seen.extend(items)
-        return [("ok", (ChunkResult(3, 1.5, 1.0),)) if k else ("proof_undecodable", ())
-                for k in range(len(items))]
-
-    generator = _Generator()
-    ticks = iter(range(100))
-    body = qualify_lease(_lease(), tokenizer=_Tokenizer(), generator=generator, score=score,
-                         model_info=INFO, clock=lambda: float(next(ticks)))
-    assert generator.calls == [(2, [2, 1])]  # one batch
-    prompt = [ord(c) for c in "<u>one</u>"]
-    assert seen[0] == (prompt + [7, 8, 9], len(prompt), ["p"])
-    assert body["completions"] == 3 and body["failed_completions"] == 1
-    assert body["chunks"] == [[3, 1.5, 1.0], [3, 1.5, 1.0]]
-    assert body["completion_tokens"] == 9 and body["decode_seconds"] == 1.0
-    QualifyResult.model_validate(body)
-
-
-def test_the_miners_generator_decodes_many_prompts_in_one_call(monkeypatch):
-    from reliquary.miner.corpus_miner import Generation, VllmGenerator
-    from tests.unit.test_corpus_miner import EOS, _install_fake_vllm
-
-    import sys
-    from types import ModuleType
-
-    _install_fake_vllm(monkeypatch)
-    inputs = ModuleType("vllm.inputs")
-    inputs.TokensPrompt = lambda prompt_token_ids: {"prompt_token_ids": prompt_token_ids}
-    monkeypatch.setitem(sys.modules, "vllm.inputs", inputs)
-    sampling = SimpleNamespace(temperature=1.0, top_p=1.0, top_k=0, min_new_tokens=2,
-                               max_new_tokens=8)
-    generator = VllmGenerator("/fake", sampling, SimpleNamespace(chunk_tokens=32, topk=8), EOS)
-    batches = []
-
-    def generate(prompts, params):
-        batches.append([p["prompt_token_ids"] for p in prompts])
-        return list(range(len(prompts)))
-
-    generator._llm.generate = generate
-    generator._generations = lambda outputs, lengths: [Generation([o], [str(n)])
-                                                        for o, n in zip(outputs, lengths)]
-    grouped = generator.generate_many([[1, 2], [3]], [2, 1])
-    assert batches == [[[1, 2], [1, 2], [3]]]
-    assert [[g.proofs for g in group] for group in grouped] == [[["2"], ["2"]], [["1"]]]
 
 
 @pytest.fixture
@@ -298,36 +240,3 @@ def test_expired_qualify_leases_free_the_seat_then_fail_the_qualification(store,
     # Terminal: never read again.
     asyncio.run(queue.refresh())
     assert "order-q1" in queue._done and "order-q1" not in queue._open
-
-
-def test_the_qualify_executor_claims_runs_and_posts():
-    posted = []
-
-    def handle(request):
-        body = json.loads(request.content)
-        if request.url.path.endswith("/claim"):
-            assert body["kind"] == "qualify"
-            return httpx.Response(200, json=_lease())
-        posted.append((request.url.path, body))
-        return httpx.Response(200, json={"status": "qualified"})
-
-    http = httpx.Client(base_url="http://c", transport=httpx.MockTransport(handle))
-    executor = QualifyExecutor(http=http, executor_id="e1", token="t", model_id="m",
-                               model_revision="r" * 40, run=lambda lease: {"type": "qualify"})
-    assert executor.run(sleep=lambda s: None) == {"status": "qualified"}
-    assert posted[0][0] == f"/corpus/internal/eval-audit/{'a' * 32}/result"
-
-
-def test_the_qualify_command_needs_its_token_and_a_pinned_model(monkeypatch):
-    from typer.testing import CliRunner
-
-    from reliquary.cli.main import app
-
-    monkeypatch.delenv("RELIQUARY_EXECUTOR_TOKEN", raising=False)
-    result = CliRunner().invoke(app, ["corpus", "qualify", "--model", "o/m@abc",
-                                      "--control", "http://c", "--executor-id", "e"])
-    assert result.exit_code == 1 and "RELIQUARY_EXECUTOR_TOKEN" in result.output
-    monkeypatch.setenv("RELIQUARY_EXECUTOR_TOKEN", "t")
-    result = CliRunner().invoke(app, ["corpus", "qualify", "--model", "o/m",
-                                      "--control", "http://c", "--executor-id", "e"])
-    assert result.exit_code == 1 and "repo@revision" in result.output

@@ -6,7 +6,6 @@ number from jittering: a dead band, and a bounded move per step.
 from __future__ import annotations
 
 import math
-import sqlite3
 from typing import Callable, Protocol
 
 QUEUE_MAX_CARD_SECONDS = 1800
@@ -121,18 +120,3 @@ class RlDemand:
 
     def waiting_seconds(self, now: float) -> float:
         return self._trainer_waiting()
-
-
-def rl_trainer_waiting(db_path, clock: Callable[[], float]) -> Callable[[], float]:
-    """Seconds since the open ``rl_trainer_waits`` row began, 0 when none (read-only; never drains)."""
-    def waiting() -> float:
-        try:
-            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-            try:
-                row = con.execute("SELECT MIN(start) FROM rl_trainer_waits WHERE end IS NULL").fetchone()
-            finally:
-                con.close()
-        except sqlite3.Error:
-            return 0.0
-        return 0.0 if row is None or row[0] is None else max(0.0, clock() - row[0])
-    return waiting

@@ -4,12 +4,10 @@ episode job the split validator cannot serve is refused for good."""
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from reliquary.corpus.job import parse_job
-from reliquary.shared.task_registry import MECHANISM_CORPUS_GENERATION
 from tests.unit.test_corpus_job_episode import _manifest
 
 MIB = 1024 * 1024
@@ -40,21 +38,6 @@ def test_the_eval_control_router_carries_its_jobs_cap():
                         proof=SimpleNamespace(chunk_tokens=32), vocab_size=None,
                         is_banned=None, seen_index=None)
     _accepts_twelve_megabytes(job_set._router_for(w))
-
-
-@pytest.mark.parametrize("durable_mode", ["0", "1"])
-def test_the_single_job_server_mount_carries_its_jobs_cap(monkeypatch, durable_mode):
-    from reliquary.validator.server import ValidatorServer
-
-    monkeypatch.setenv("RELIQUARY_CORPUS_DURABLE_RECORDS", durable_mode)
-    job = _big_job()
-    holder = SimpleNamespace(app=FastAPI())
-    entry = SimpleNamespace(job_id=job.job_id, mechanism=MECHANISM_CORPUS_GENERATION)
-    assert ValidatorServer.mount_corpus_router(
-        holder, entry, store=MagicMock(), tokenizer=MagicMock(), renderer=None,
-        verify_signature=lambda request: True, job=job)
-    junk = b"x" * 12_000_000
-    assert TestClient(holder.app).post("/corpus/submit", content=junk).status_code == 422
 
 
 def test_a_hot_episode_job_in_a_split_judge_group_is_refused_for_good():

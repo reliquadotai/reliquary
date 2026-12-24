@@ -59,12 +59,6 @@ def test_an_env_named_by_two_versions_or_a_version_twice_is_refused():
         _body(entries=[_entry("customer:cat/a@" + "a" * 64)] * 2)
 
 
-def test_every_validator_switches_at_the_same_block():
-    one, two = _body(1, block=100), _body(2, block=200)
-    assert snap.active([one, two], 99) is None
-    assert snap.active([one, two], 150) is one and snap.active([two, one], 200) is two
-
-
 class Bucket:
     def __init__(self):
         self.objects = {}

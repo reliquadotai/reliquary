@@ -13,7 +13,7 @@ Run it once per kernel on the SAME work files, then ``compare``:
         --cross-proofs sdpa-proofs.json --out fa2.json
     python scripts/agentic_attention_bands.py compare sdpa.json fa2.json --out bands.json
 
-Smoke rows (``agentic_miner_smoke.py``: real SWE episodes, proofs from the
+Smoke rows (real SWE episodes, proofs from the
 miner's span builder) go through the production path: ``span_hidden_states``,
 ``trajectory_chunk_scores``, ``trajectory_outcome``. M1 rows
 (``agentic_proof_gate.py``: proofs from ``build_chunk_proofs``, no short-tail

@@ -29,23 +29,3 @@ def validate_private_wandb_binding(order_id: str, task_id: str, binding: Mapping
            for k in ("entity", "project")) or binding["run_id"] != run_id:
         raise ValueError("invalid private training W&B binding")
     return {key: binding[key] for key in ("entity", "project", "run_id")}
-
-
-def private_wandb_from_environment(config: Mapping, role: str | None,
-                                  environ: Mapping[str, str]) -> dict[str, str]:
-    """Require the authenticated task config and pod environment to identify the same run."""
-    if environ.get("RELIQUARY_TRAINING_WANDB") != "on" or role != "trainer":
-        raise ValueError("private training W&B is not configured for this role")
-    if (environ.get("WANDB_MODE", "online") != "online"
-            or environ.get("WANDB_BASE_URL", "https://api.wandb.ai").rstrip("/") != "https://api.wandb.ai"):
-        raise ValueError("private training W&B requires the qualified online source")
-    order_id, task_id = environ.get("RELIQUARY_ORDER_ID"), environ.get("RELIQUARY_TASK_ID")
-    run_id = private_wandb_run_id(order_id, task_id)
-    if not isinstance(config, Mapping) or config.get("order_id") != order_id or config.get("task_id") != task_id:
-        raise ValueError("private training identity does not match task config")
-    binding = validate_private_wandb_binding(order_id, task_id, config.get("wandb"))
-    if (environ.get("WANDB_ENTITY") != binding["entity"]
-            or environ.get("WANDB_PROJECT") != binding["project"]
-            or environ.get("WANDB_RUN_ID", run_id) != run_id):
-        raise ValueError("private training W&B binding does not match task config")
-    return {"order_id": order_id, "task_id": task_id, **binding}

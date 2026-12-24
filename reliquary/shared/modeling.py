@@ -32,10 +32,6 @@ MODEL_SNAPSHOT_ALLOW_PATTERNS = [
 ]
 
 
-def _is_mock_like(value: Any) -> bool:
-    return value is not None and value.__class__.__module__.startswith("unittest.mock")
-
-
 def _config_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
     allowed = {
         "cache_dir",
@@ -278,6 +274,35 @@ def load_text_only_model(source: str, **kwargs):
     return state(mark_logit_softcap(AutoModelForCausalLM.from_pretrained(source, config=text_config, **kwargs)))
 
 
+VISION_AUDIT_MARK = "_reliquary_vision_audit"
+"""Set on a model ``load_vision_model`` loaded: the audit forwards its text through its language model alone (the
+module a text-only load holds) and an image sequence through the whole multimodal model."""
+
+
+def load_vision_model(source: str, **kwargs):
+    """A multimodal checkpoint with its vision tower, for an audit that reads images (``load_text_only_model``'s
+    attention, experts and recurrent-state settings). Marked ``VISION_AUDIT_MARK``."""
+    from transformers import AutoConfig, AutoModelForImageTextToText
+
+    if "torch_dtype" in kwargs and "dtype" not in kwargs:
+        kwargs["dtype"] = kwargs.pop("torch_dtype")
+    config = AutoConfig.from_pretrained(source, **_config_kwargs(kwargs))
+    text_config = getattr(config, "text_config", None)
+    if text_config is None:
+        raise ValueError(f"{source}: not a multimodal checkpoint (no text_config)")
+    if kwargs.get("attn_implementation") == "flash_attention_2" and (
+            max_head_dim(text_config) > FLASH_ATTN_MAX_HEAD_DIM
+            or not getattr(_causal_lm_class(text_config), "_supports_flash_attn", True)):
+        kwargs["attn_implementation"] = "sdpa"
+    fixed = FIXED_EXPERTS_IMPLEMENTATION.get(getattr(config, "model_type", None))
+    if fixed is not None and "experts_implementation" not in kwargs:
+        kwargs["experts_implementation"] = fixed
+    state = honour_recurrent_state_dtype if fp32_recurrent_state_enabled() else (lambda model: model)
+    model = state(mark_logit_softcap(AutoModelForImageTextToText.from_pretrained(source, **kwargs)))
+    setattr(model, VISION_AUDIT_MARK, True)
+    return model
+
+
 def load_text_generation_model(source: str, **kwargs):
     """Load the model class used for text-only generation/training/proofs.
 
@@ -333,77 +358,10 @@ def load_tokenizer(source: str, **kwargs):
     return tokenizer
 
 
-def save_tokenizer(tokenizer: Any, directory) -> Any:
-    """Reject untrusted template filenames before the pinned runtime writes them.
-
-    Transformers 5.10+ includes the CVE-2026-9856 fix. Keep this boundary as
-    defense in depth for every tokenizer save in Reliquary.
-    """
-    templates = getattr(tokenizer, "chat_template", None)
-    if isinstance(templates, dict):
-        destination = Path(directory).resolve()
-        template_dir = destination / "additional_chat_templates"
-        for name in templates:
-            if (not isinstance(name, str) or not name or name in {".", ".."}
-                    or "/" in name or "\\" in name or ":" in name or "\0" in name
-                    or (template_dir / f"{name}.jinja").resolve().parent != template_dir):
-                raise ValueError("invalid tokenizer chat template filename")
-    return tokenizer.save_pretrained(directory)
-
-
 def ensure_tokenizer_padding(tokenizer: Any) -> Any:
     if getattr(tokenizer, "pad_token_id", None) is None:
         tokenizer.pad_token_id = getattr(tokenizer, "eos_token_id", None)
     return tokenizer
-
-
-def _iter_token_ids(value: Any) -> Iterable[int]:
-    if value is None or _is_mock_like(value):
-        return []
-    if isinstance(value, int):
-        return [int(value)]
-    if isinstance(value, (str, bytes)):
-        return []
-    try:
-        iterator = iter(value)
-    except TypeError:
-        return []
-    ids: list[int] = []
-    for item in iterator:
-        if item is None or _is_mock_like(item):
-            continue
-        try:
-            ids.append(int(item))
-        except (TypeError, ValueError):
-            continue
-    return ids
-
-
-def resolve_eos_token_ids(model: Any = None, tokenizer: Any = None) -> set[int]:
-    """Return the full EOS set from model and tokenizer metadata.
-
-    Qwen3.5 exposes `<|endoftext|>` through model generation config while its
-    chat tokenizer uses `<|im_end|>`. Termination, p_stop, and generation must
-    treat both as valid stops.
-    """
-    eos: set[int] = set()
-
-    if model is not None and not _is_mock_like(model):
-        gen_cfg = getattr(model, "generation_config", None)
-        if gen_cfg is not None and not _is_mock_like(gen_cfg):
-            eos.update(_iter_token_ids(getattr(gen_cfg, "eos_token_id", None)))
-
-        config = getattr(model, "config", None)
-        if config is not None and not _is_mock_like(config):
-            eos.update(_iter_token_ids(getattr(config, "eos_token_id", None)))
-            text_config = getattr(config, "text_config", None)
-            if text_config is not None and not _is_mock_like(text_config):
-                eos.update(_iter_token_ids(getattr(text_config, "eos_token_id", None)))
-
-    if tokenizer is not None:
-        eos.update(_iter_token_ids(getattr(tokenizer, "eos_token_id", None)))
-
-    return eos
 
 
 def first_eos_index(tokens: list[int], eos_ids: set[int]) -> int | None:
@@ -411,32 +369,6 @@ def first_eos_index(tokens: list[int], eos_ids: set[int]) -> int | None:
         if int(token) in eos_ids:
             return idx
     return None
-
-
-def think_close_token_ids(tokenizer) -> list[int]:
-    """Atomic ``</think>`` token id(s) for this tokenizer. Raises if it cannot
-    resolve an atomic id — we never fall back to a split encoding, which the BFT
-    carve-out relies on being atomic."""
-    tid = tokenizer.convert_tokens_to_ids("</think>")
-    if tid is None or (isinstance(tid, int) and tid < 0):
-        raise ValueError("tokenizer has no atomic </think> token")
-    return [int(tid)]
-
-
-def force_close_token_ids(tokenizer) -> list[int]:
-    """Token ids of ``BFT_FORCE_TEMPLATE``: the atomic </think> id followed by
-    the encoded answer preamble (no special tokens added to the tail)."""
-    from reliquary.constants import BFT_FORCE_TEMPLATE
-
-    close_ids = think_close_token_ids(tokenizer)
-    tail = BFT_FORCE_TEMPLATE[len("</think>"):]
-    tail_ids = list(tokenizer.encode(tail, add_special_tokens=False))
-    return close_ids + [int(t) for t in tail_ids]
-
-
-def has_think_close(tokens: list[int], think_close_ids: set[int]) -> bool:
-    """True iff any token is an atomic </think> id."""
-    return any(int(t) in think_close_ids for t in tokens)
 
 
 def load_checkpoint_state(model, state) -> None:

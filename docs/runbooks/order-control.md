@@ -1,5 +1,10 @@
 # Order control: build and run
 
+> Phase 4 (2026-12): the commands this page describes were removed with the per-order and miner-side paths.
+> Work is served by the base markets ([mining-tinker.md](../mining-tinker.md)). Kept as history.
+> `docker/Dockerfile.order-control` is still built: the admin, `reliquary rl supervise`, the base markets and the
+> LoRA loops run from it. Its first build check is now `python -m reliquary.validator.order_control_check`.
+
 The GPU-less control serving every order job, evaluations (`${RELIQUARY_ADMIN_TASK_PREFIX}eval-`) and
 generation orders on any model (`${RELIQUARY_ADMIN_TASK_PREFIX}gen-`). Design:
 `docs/design/2026-10-01-any-model-datasets-design.md`; rulings: the "Any-model datasets" section of
@@ -10,7 +15,8 @@ generation orders on any model (`${RELIQUARY_ADMIN_TASK_PREFIX}gen-`). Design:
 `docker/Dockerfile.order-control` layers on the validator image, as the production corpus image does: the
 reviewed wheels of `reliquary-logic`, `reliquary-dapo-math`, `reliquary-instruction-following` and
 `reliquary-code` (from reliquary-environments, at the pins the catalog digests name) are installed from a
-build context named `envs`. The build then runs `reliquary corpus order-control-check`, which fails unless:
+build context named `envs`. The build then runs `python -m reliquary.validator.order_control_check`, which fails
+unless:
 
 - `bittensor_drand` imports (it comes with `bittensor`; without it every record of a sampled job is audited,
   which multiplies executor load);
@@ -96,7 +102,8 @@ git rev-parse --verify '<commit>^{commit}' &&
 The build needs network to github.com (the `git+` installs); `ENVS`, `TELECOM_ENVS` and `SBX` are build args. Keep
 the build and the push joined by `&&`: run as two commands, a failed build leaves the tag on the image an earlier
 build gave it, and the push publishes that image, prints its digest and ends 0. Joined, the push having run is the
-proof that the guard passed and that the build passed its three checks, `reliquary corpus order-control-check`,
+proof that the guard passed and that the build passed its three checks,
+`python -m reliquary.validator.order_control_check` (which prints `ORDER_CONTROL_RUNTIME_OK`),
 the start imports check (which prints `ORDER_CONTROL_START_IMPORTS_OK`) and the episodes check (which prints
 `ORDER_CONTROL_EPISODES_OK`): each is a `RUN` step, and a step that fails fails the build. With `--load`, the image it pushes is the one this build made. So pipe nothing out of the build before
 that `&&`: in `docker build ... 2>&1 | tee build.log && docker push ...` the `&&` reads the status of `tee`, and a
@@ -169,7 +176,8 @@ as one-shot containers that replace its entrypoint with `python` or `cat`, start
 with `docker exec`. The one exception is in step 3, on a non-production host.
 
 1. **The build's checks.** The push ran: the Image block's `&&` runs it only after its guard (a clean clone at
-   `<commit>`) and a build that passed its three checks: `reliquary corpus order-control-check` (its report,
+   `<commit>`) and a build that passed its three checks:
+   `python -m reliquary.validator.order_control_check` (its report,
    `rl_environments` included, is in the build's output), the start imports check, which prints
    `ORDER_CONTROL_START_IMPORTS_OK`, and the episodes check, which prints `ORDER_CONTROL_EPISODES_OK` (a step taken
    from the build cache prints `CACHED` instead: it passed in the build that cached it). Then, in the pushed image:

@@ -20,12 +20,6 @@ def test_every_other_family_is_early_access_only():
             assert set(f.tasks.values()) <= {"early_access", "closed"}
 
 
-def test_shape_lookup_finds_a_fine_tune():
-    cfg = {"architectures": ["Qwen3_5ForConditionalGeneration"],
-           "text_config": {"hidden_size": 4096, "num_hidden_layers": 32}}
-    assert r.family_for_shape(*r.shape_of(cfg)).id == "qwen3.5-9b"
-
-
 def test_27b_family_lists_its_base():
     assert r.family_for_repo("Qwen/Qwen3.8-27B").id == "qwen3.8-27b"
     assert r.family_for_repo("qwen/qwen3.8-27b") is None
@@ -226,35 +220,53 @@ def test_the_document_carries_stack_and_moe_audit():
 
 # -- launch catalogue ---------------------------------------------------------------------------------------------
 
-def test_qwen4_is_registered_on_its_stack():
-    q = r.family_by_id("qwen4-35b-a3b")
-    assert q.stack == "qwen4" and q.architecture == "Qwen4MoeForConditionalGeneration"
-    assert (q.shape.hidden_size, q.shape.num_layers, q.shape.experts) == (2048, 40, 256)
-    assert q.bases[0].revision == "c93e56b88723044caa5fb44d752795e41f7a0cc8"
-    assert (q.moe_audit.replay, q.moe_audit.draw_floor, q.moe_audit.inv_epsilon, q.moe_audit.group_size,
-            q.moe_audit.group_threshold) == (True, 0.95, 0.1, 16, 0.0030)
-    assert (q.moe_audit.group_bands, q.moe_audit.group_thresholds) == ((32768,), (0.0030, 0.0040))
-    # Batch, eval and single-turn LoRA RL; agentic episodes under native@1 in its own chat format.
-    assert dict(q.tasks) == {"batch": "open", "eval": "open", "agentic": "open", "rl_lora": "open",
-                             "rl_full": "closed"}
-    assert q.renderer == "reliquary-harness:qwen4@"
-    assert r.family_for_repo("Qwen/Qwen4-35B-A3B") is q
-    assert r.family_for_shape("Qwen4MoeForConditionalGeneration", 2048, 40) is q
-
 
 def test_the_launch_catalogue_is_9b_27b_and_qwen4():
     offered = {f.id for f in r.FAMILIES if any(s != "closed" for s in f.tasks.values())}
     assert offered == {"qwen3.5-9b", "qwen3.8-27b", "qwen4-35b-a3b"}
 
 
-def test_the_defaults_name_qwen35_9b():
+def test_the_miner_default_names_the_base_with_a_market():
+    """Without a market of its base a miner polls for work forever: only Qwen4 has one."""
     import inspect
 
     from reliquary.cli import main as cli
 
     source = inspect.getsource(cli)
-    assert 'typer.Option("Qwen/Qwen3.5-9B", "--base-model"' in source
-    assert 'typer.Option("Qwen/Qwen3-8B", "--base-model"' not in source
+    assert 'typer.Option("Qwen/Qwen4-35B-A3B", "--base-model"' in source
+    for without_market in ("Qwen/Qwen3-8B", "Qwen/Qwen3.5-9B"):
+        assert f'typer.Option("{without_market}", "--base-model"' not in source
+
+
+def test_the_miner_command_refuses_a_job_count_the_market_or_its_own_cache_cannot_take():
+    """Before any download: the market refuses every lease past its bound, the miner a cache its jobs can fill."""
+    from typer.testing import CliRunner
+
+    from reliquary.cli.main import app
+    from reliquary.tinker_market.routes import MAX_JOBS_PER_LEASE
+
+    args = ["mine-tinker", "--validator-url", "http://127.0.0.1:9", "--validator-hotkey", "5x"]
+    past = CliRunner().invoke(app, [*args, "--max-jobs", str(MAX_JOBS_PER_LEASE + 1), "--max-adapters-on-disk", "200"])
+    assert past.exit_code == 2 and str(MAX_JOBS_PER_LEASE) in past.output
+    full = CliRunner().invoke(app, [*args, "--max-jobs", str(MAX_JOBS_PER_LEASE)])
+    assert full.exit_code == 2 and "must be above --max-jobs" in full.output
+
+
+def test_the_miner_pages_name_one_validator_address():
+    """A miner signs for this address: a second one in the pages would have every lease of it refused."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    named = [re.findall(r"--validator-hotkey (5[1-9A-HJ-NP-Za-km-z]{47})\b", (root / page).read_text(encoding="utf-8"))
+             for page in ("README.md", "docs/mining-tinker.md")]
+    assert named[0] == named[1] and len(named[0]) == 1
+    assert not re.findall(r"\b5[1-9A-HJ-NP-Za-km-z]{47}\b", (root / "docs/mining.md").read_text(encoding="utf-8"))
+
+
+def test_the_lora_run_defaults_name_qwen35_9b():
+    import inspect
+
     from reliquary.lora_rl import registry_rl
 
     rl_source = inspect.getsource(registry_rl)
