@@ -15,15 +15,15 @@ class TrustRamp:
         cap = max(self.start_units, self.max_over_measured * measured_inflight)
         return min(self._level.get(hk, self.start_units), cap)
 
-    def proven(self, hk: str) -> bool:
-        """Verified work since its last failure."""
-        return self._level.get(hk, self.start_units) > self.start_units
-
     def verified(self, hk: str) -> None:
         self._level[hk] = min(self._level.get(hk, self.start_units) * self.growth, 1e15)
 
     def failed(self, hk: str) -> None:
         self._level.pop(hk, None)            # back to the start, whatever start a later run is given
+
+    def proven(self, hk: str) -> bool:
+        """Verified work since its last failure."""
+        return self._level.get(hk, self.start_units) > self.start_units
 
     def snapshot(self) -> dict:
         return dict(self._level)
