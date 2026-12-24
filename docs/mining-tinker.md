@@ -42,6 +42,14 @@ Useful options: `--max-loras` (adapters in one batch, default 16), `--max-adapte
 `--max-jobs` (jobs per generation batch, default 32), `--max-model-len` (default 16384), `--max-num-seqs`,
 `--gpu-memory-utilization`.
 
+### Image prompts (Qwen4)
+
+Some Qwen4 jobs show images: an agentic env's screenshots or renders, a managed LoRA order's image prompts. Start the
+miner with `--max-images 4` to take them: vLLM then reads images (the checkpoint's vision tower, about 1 GB of GPU
+memory) and the lease asks for jobs of at most 4 images. A job's images come with it as data URIs; its token ids hold
+one `<|image_pad|>` run per image, which the miner hands to vLLM with the decoded images. Text jobs run exactly as
+before. Without the option a miner never receives an image job.
+
 ## Leases
 
 A lease asks for up to `--max-jobs` jobs and names the adapters you already hold: jobs on those come first (no
