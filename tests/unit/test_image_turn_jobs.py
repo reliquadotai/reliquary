@@ -131,3 +131,10 @@ def test_an_image_engine_gets_one_pad_per_image_and_the_images():
     assert text._settings["limit_mm_per_prompt"] == {"image": 0, "video": 0} and text._settings["skip_tokenizer_init"]
     with pytest.raises(ValueError, match="reads 0"):
         text._engine_input(ids, [A, B])
+
+
+def test_the_gateway_market_sampler_finds_its_draw_keys():
+    from reliquary.tinker_market.miner import draw_keys
+
+    keys = draw_keys("ab" * 16, 1, 3)
+    assert len(keys) == 3 and keys == draw_keys("ab" * 16, 1, 3) and keys != draw_keys("ab" * 16, 0, 3)
