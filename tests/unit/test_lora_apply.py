@@ -95,6 +95,20 @@ def test_checkpoint_language_model_prefix_maps_to_the_text_model(tmp_path):
     assert not torch.allclose(model.model.up(h), before)
 
 
+def test_the_text_model_prefix_maps_to_a_checkpoint_loaded_with_its_vision_tower(tmp_path):
+    # the other way round: the adapter says model.X, the whole checkpoint holds model.language_model.X
+    path, _ = _adapter(tmp_path)
+    text, whole = _model(), nn.Module()
+    whole.model = nn.Module()
+    whole.model.language_model = text.model
+    h = torch.randn(3, 4)
+    before = text.model.up(h)
+    detach = attach_lora(whole, path)
+    assert not torch.allclose(text.model.up(h), before)
+    detach()
+    torch.testing.assert_close(text.model.up(h), before)
+
+
 def test_bf16_delta_is_fp32_with_one_rounding(tmp_path):
     # vLLM: B pre-scaled in the model dtype, shrink and expand accumulated in fp32, one rounding on the add
     path, t = _adapter(tmp_path)

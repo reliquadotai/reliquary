@@ -10,7 +10,7 @@ from typing import Mapping
 import torch
 from safetensors import safe_open
 
-from reliquary.lora.apply import UNSUPPORTED, VL_TEXT
+from reliquary.lora.apply import UNSUPPORTED, base_name
 from reliquary.lora.synthetic import PREFIX
 from reliquary.models.spec import Family
 
@@ -64,16 +64,6 @@ def peft_key(key: str) -> str:
     return PREFIX + key if key.startswith("model.") else key
 
 
-def _base_name(module: str, base_shapes: Mapping[str, tuple[int, int]]) -> str | None:
-    if module in base_shapes:
-        return module
-    if module.startswith(VL_TEXT[0]):
-        alt = VL_TEXT[1] + module[len(VL_TEXT[0]):]
-        return alt if alt in base_shapes else None
-    alt = VL_TEXT[0] + module[len(VL_TEXT[1]):] if module.startswith(VL_TEXT[1]) else None
-    return alt if alt in base_shapes else None
-
-
 def validate_adapter(adapter_dir: Path, *, family: Family, base_shapes: Mapping[str, tuple[int, int]]) -> ValidAdapter:
     adapter_dir = Path(adapter_dir)
     allowed = family.lora.allowed_targets if family.lora else ()
@@ -114,7 +104,7 @@ def validate_adapter(adapter_dir: Path, *, family: Family, base_shapes: Mapping[
         suffix = next((t for t in allowed if module.endswith("." + t)), None)
         if suffix is None:
             raise AdapterRefused(f"module not allowed: {module}")
-        base = _base_name(module, base_shapes)
+        base = base_name(module, base_shapes)
         if base is None:
             raise AdapterRefused(f"unknown module: {module}")
         pair = shapes[module]

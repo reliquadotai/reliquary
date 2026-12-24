@@ -389,6 +389,7 @@ class AuditExecutor(LeaseExecutor):
         self._draws = 2
         self._spans = True                      # a base market's executor tags its claims: it scores span draws
         self._images = images_enabled()         # ... and, holding the vision tower, images
+        self._images_refused = False            # by a control that does not know the tag, until it is offered again
         self._draws_retry_at = 0.0
         # Completion tokens per second at full load (``calibrate_capacity``), per dtype measured.
         self._capacities: dict[str, float] = {}
@@ -663,9 +664,12 @@ class AuditExecutor(LeaseExecutor):
             """One item; with images, through the whole multimodal model (``corpus_audit.vision``)."""
             if not i.images:
                 return wire(score([self._row(i)]))
+            from reliquary.shared.modeling import VISION_AUDIT_MARK
             from reliquary.shared.vision_inputs import commit_vision
             from reliquary.validator.corpus_audit import vision
 
+            if not getattr(model, VISION_AUDIT_MARK, False):       # a text model takes pixel values and ignores them
+                raise ValueError("an item with images on a model loaded without its vision tower")
             inputs = commit_vision({"tokens": list(i.tokens), "images": list(i.images)}, model,
                                    device=next(model.parameters()).device)
             with vision(inputs):
@@ -829,12 +833,12 @@ class AuditExecutor(LeaseExecutor):
         if self._models and set(self._models) != {DEFAULT_DTYPE}:
             # The dtypes it holds; left out when only bfloat16, so an older control takes the claim as before.
             body["dtypes"] = sorted(self._models)
-        if (self._draws < 2 or not self._spans) and self._clock() >= self._draws_retry_at:
-            self._draws, self._spans = 2, True
+        if (self._draws < 2 or not self._spans or self._images_refused) and self._clock() >= self._draws_retry_at:
+            self._draws, self._spans, self._images_refused = 2, True, False
         base = [AUDIT_PROTOCOL, AUDIT_PROTOCOL_V2] if self._prefix == AUDIT_PREFIX else [AUDIT_PROTOCOL]
         draws = [AUDIT_PROTOCOL_V3, AUDIT_PROTOCOL_V4][:self._draws]
         spans = [AUDIT_SPAN_DRAWS] if self._base_market and self._spans and draws else []
-        if spans and self._images:
+        if spans and self._images and not self._images_refused:
             spans.append(AUDIT_IMAGES)
         if draws or self._prefix == AUDIT_PREFIX:
             # The eval control scores v1 (pairs), v3 (forced draws) and v4 (greedy forced draws).
@@ -847,7 +851,7 @@ class AuditExecutor(LeaseExecutor):
             dropped = spans[-1] if spans else draws[-1]
             logger.warning("audit control at %s does not take %s; claiming without it", self._prefix, dropped)
             if dropped == AUDIT_IMAGES:
-                self._images = False
+                self._images_refused = True
             elif spans:
                 self._spans = False
             else:
