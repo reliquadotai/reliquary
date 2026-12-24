@@ -264,7 +264,7 @@ async def check_box_disk(box, disk_gb: float) -> None:
 
 
 async def capped_exec(argv: Sequence[str], *, max_bytes: int) -> tuple[int, bytes, bytes, bool]:
-    """Run ``argv`` on the host, reading at most ``max_bytes`` from each of
+    """Run ``argv`` on the host, keeping at most ``max_bytes`` from each of
     stdout and stderr; past that the process is killed. Returns
     ``(exit code, stdout, stderr, truncated)``."""
     process = await asyncio.create_subprocess_exec(
@@ -273,6 +273,8 @@ async def capped_exec(argv: Sequence[str], *, max_bytes: int) -> tuple[int, byte
 
     def stop() -> None:
         nonlocal truncated
+        if truncated:
+            return                  # one kill: a second could reap the process before asyncio, and lose its exit code
         truncated = True
         if process.returncode is None:
             with contextlib.suppress(ProcessLookupError):
@@ -287,16 +289,15 @@ async def capped_exec(argv: Sequence[str], *, max_bytes: int) -> tuple[int, byte
             room = max_bytes - len(data)
             data += chunk[:room]
             if len(chunk) > room:
-                stop()
-                return bytes(data)
+                stop()          # and read on to the end: asyncio reports no exit while a full pipe is left unread
 
     try:
         out, err = await asyncio.gather(read(process.stdout), read(process.stderr))
         code = await process.wait()
     except BaseException:
-        if process.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                process.kill()
+        # The deadline, most often. This kills a live child and closes both pipes: asyncio reports the exit once
+        # they are closed, and neither a full pipe nor another process that holds one can delay that.
+        process._transport.close()
         with contextlib.suppress(Exception):
             await process.wait()
         raise
