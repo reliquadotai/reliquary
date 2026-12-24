@@ -351,8 +351,8 @@ _META_KEYS = {
     # A job priced by contract (``corpus.order_contracts``): its lease's audit share.
     LEASE_Q: re.compile(rb'"lease_q":(-?[0-9][0-9.eE+-]*)'),
     TAIL_TWIN: re.compile(rb'"tail_twin":(true)'),
-    # A market episode (``base_market.episodes``): ``market`` ends with these three keys.
-    EPISODE_SLOT: re.compile(rb'"episode_id":"[^"\\]*","index":([0-9]+),"nonce":"[^"\\]*"},"prompt_index":([0-9]+)'),
+    # A market episode (``base_market.episodes``): ``market`` ends with these two keys. A single turn's has its job between.
+    EPISODE_SLOT: re.compile(rb'"index":([0-9]+),"nonce":"[^"\\]*"},"prompt_index":([0-9]+)'),
 }
 
 

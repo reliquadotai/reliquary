@@ -46,6 +46,8 @@ def test_a_market_episodes_metadata_names_its_slot():
     market = {"episode_id": "e1", "index": 2, "nonce": "n", "draw": {"kind": "d", "t": 1.0}, "adapter_sha256": None}
     said = [{"tokens": [1], "text": '"episode_id":"e9","index":9'}]
     assert record_store.submission_meta(_record(market=market, completions=said)[-4096:])["episode_slot"] == (10, 2)
+    shown = {**market, "image_pad": 7, "images": ["data:image/png;base64,iVBORw0KGgo="]}    # its boxes showed images
+    assert record_store.submission_meta(_record(market=shown)[-4096:])["episode_slot"] == (10, 2)
     one_turn = {"job_id": "j", "index": 2, "sequence": 0, "nonce": "n"}      # a single-turn market record
     assert "episode_slot" not in record_store.submission_meta(_record(market=one_turn)[-4096:])
 
