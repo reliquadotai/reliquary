@@ -154,12 +154,14 @@ train them. [Read the vision →](VISION.md)
 
 ## Bring a GPU
 
-Set your price per million verified tokens. The cheapest offers get work first.
+Set your price in USD per million work units, up to the market's ceiling (0.6
+today). The cheapest offers get work first. From 2026-12-26 00:00 UTC, a miner
+without an offer gets no work.
 
 ```sh
 reliquary mine-tinker --validator-url https://api.reliqua.ai --validator-hotkey <validator ss58> \
   --wallet-name YOUR_WALLET --hotkey YOUR_HOTKEY \
-  --base-model Qwen/Qwen4-35B-A3B --ask-alpha-per-mtoken 0.4 --ask-capacity 16
+  --base-model Qwen/Qwen4-35B-A3B --usd-per-munits 0.6
 ```
 
 Full guide: [Mining a base market](docs/mining-tinker.md).
