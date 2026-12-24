@@ -44,6 +44,7 @@ The base market says how many cards it wants (`reliquary/base_market/audit_pool.
   time goes, the newest first, once rented 30 min. It gets no new lease and is listed once its leases are done.
 - `audit_stalled_s`: how long work has waited with no result. Past 10 min the market logs an `ALERT` every 10 min.
 - The target, the cards and their speed are saved in `base-market.json`: a restart under 15 min keeps them.
+  After a longer stop, the target starts at the cards that still answer, and the surplus is released once idle.
 
 Each card runs:
 

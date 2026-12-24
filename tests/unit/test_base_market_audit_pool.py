@@ -323,3 +323,39 @@ def test_the_target_stops_at_what_the_platform_rents():
         pool.update(floor=1, backlog_units=5_000_000_000, oldest_s=10_000)
         t[0] += UP_COOLDOWN_S + 1
     assert pool.target == MAX_CARDS
+
+
+def test_a_start_without_a_state_keeps_the_cards_that_answer_then_lets_the_surplus_go():
+    # 2026-12-24: restarted at the floor with three cards live, the platform ended one in the middle of a lease.
+    pool, clock = _pool()
+    pool.restore(None)
+    clock.t += 200                                         # the market loads before it answers a claim
+    for card in ("a", "b", "c"):
+        pool.seen(card)
+    assert pool.update(floor=1, backlog_units=0, oldest_s=0)["audit_cards_target"] == 3
+    released = []
+    for _ in range(int((MIN_RENTAL_S + 120) // 30)):
+        clock.t += 30
+        for card in ("a", "b", "c"):
+            pool.seen(card)
+        out = pool.update(floor=1, backlog_units=0, oldest_s=0)
+        assert out["audit_cards_target"] + len(out["audit_cards_release"]) >= 3, "none above the target but released"
+        released = out["audit_cards_release"]
+    assert out["audit_cards_target"] == 1 and len(released) == 2
+
+
+def test_a_start_without_a_state_leaves_a_load_test_card_to_the_platform():
+    pool, clock = _pool()
+    pool.restore(None)
+    pool.seen("a")
+    assert pool.update(floor=0, backlog_units=0, oldest_s=0)["audit_cards_target"] == 0
+
+
+def test_restored_cards_have_the_market_start_to_claim_again():
+    pool, clock = _pool()
+    pool.seen("a")
+    pool.update(floor=1, backlog_units=0, oldest_s=0)
+    after = AuditPool(clock=clock)
+    after.restore(pool.snapshot())
+    clock.t += 300
+    assert after.update(floor=1, backlog_units=0, oldest_s=0)["audit_cards_live_ids"] == ["a"]
