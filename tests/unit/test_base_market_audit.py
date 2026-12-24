@@ -956,6 +956,45 @@ def test_the_route_builds_a_lease_off_the_event_loop(tmp_path):
     assert env.coord.leased_by() == {"ex1"} and asyncio.run(env.coord.claim_json(req)) is None
 
 
+def _wire(env, *tags):
+    """The lease an executor receives, as sent."""
+    req = ClaimRequest(executor_id="ex1", model_id=MODEL, model_revision=REV, protocols=[AUDIT_PROTOCOL_V3, *tags])
+    return json.loads(asyncio.run(env.coord.claim_json(req)))
+
+
+def test_a_lease_is_sent_with_the_fields_it_uses_and_no_other(tmp_path):
+    """A card refuses a lease holding a field it does not know, even null (``_Strict``), and a card runs the code of
+    its published environment: a field added since then is sent only with the items that use it."""
+    lease_fields = {"protocol", "lease_id", "model_id", "model_revision", "chunk_tokens", "topk", "expires_at",
+                    "dtype", "items"}
+    item_fields = {"tokens", "prompt_len", "proofs", "draw"}
+    for name in ("one", "episode", "images"):
+        (tmp_path / name).mkdir()
+
+    env = Env(tmp_path / "one", kind="eval", samples=1, adapter=None, audit_params={"audit_q": 1.0})
+    env.deliver()
+    env.sweep()
+    lease = _wire(env)
+    assert set(lease) == lease_fields and lease["items"]
+    assert all(set(i) == item_fields for i in lease["items"])
+    assert AuditLease.model_validate(lease).items[0].images is None
+
+    env = Env(tmp_path / "episode", kind="eval")
+    ep = Episodes(env)
+    ep.deliver([("5A", 4), ("5B", 3)])
+    env.sweep()
+    lease = _wire(env, AUDIT_SPAN_DRAWS)
+    assert set(lease) == lease_fields and lease["items"]
+    item_fields |= {"adapter", "spans", "span_draws"}
+    assert all(set(i) == item_fields for i in lease["items"])
+
+    env = Env(tmp_path / "images", kind="eval")
+    env.coord.deliver_episode(ORDER, "e" * 64, _image_item(Episodes(env)))
+    env.sweep()
+    lease = _wire(env, AUDIT_SPAN_DRAWS, AUDIT_IMAGES)
+    assert lease["items"] and all(set(i) == item_fields | {"images"} for i in lease["items"])
+
+
 def test_episode_items_go_only_to_executors_that_score_span_draws(tmp_path):
     env = Env(tmp_path, kind="eval", samples=1)
     ep = Episodes(env)

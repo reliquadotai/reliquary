@@ -325,11 +325,12 @@ class AuditCoordinator:
 
     async def claim_json(self, req: ClaimRequest) -> bytes | None:
         """``claim`` for the executors' route: items picked on the loop, the lease built in a thread (its routings
-        encoded, its JSON), so a large lease never stalls the market's other routes."""
+        encoded, its JSON), so a large lease never stalls the market's other routes. Only the fields it sets are
+        written: an executor refuses a lease with one it does not know, even null, and cards run older code."""
         build = self._claim(req)
         if build is None:
             return None
-        return await asyncio.to_thread(lambda: build().model_dump_json(by_alias=True).encode())
+        return await asyncio.to_thread(lambda: build().model_dump_json(by_alias=True, exclude_unset=True).encode())
 
     def _claim(self, req: ClaimRequest) -> Callable[[], AuditLease] | None:
         """The lease's items picked and marked leased; what builds it, or None (nothing to lease)."""
