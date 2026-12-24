@@ -291,19 +291,13 @@ async def capped_exec(argv: Sequence[str], *, max_bytes: int) -> tuple[int, byte
             if len(chunk) > room:
                 stop()          # and read on to the end: asyncio reports no exit while a full pipe is left unread
 
-    async def drain(stream) -> None:
-        while await stream.read(_READ_CHUNK):
-            pass
-
     try:
         out, err = await asyncio.gather(read(process.stdout), read(process.stderr))
         code = await process.wait()
-    except BaseException:           # the deadline, most often: it leaves both pipes as they were
-        if process.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                process.kill()
-        with contextlib.suppress(Exception):
-            await asyncio.gather(drain(process.stdout), drain(process.stderr))
+    except BaseException:
+        # The deadline, most often. This kills a live child and closes both pipes: asyncio reports the exit once
+        # they are closed, and neither a full pipe nor another process that holds one can delay that.
+        process._transport.close()
         with contextlib.suppress(Exception):
             await process.wait()
         raise
