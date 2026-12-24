@@ -101,7 +101,7 @@ jobs:
       OMP_NUM_THREADS: "2"
       MKL_NUM_THREADS: "2"
       SIGNED_SANDBOX_MODULES: >-
-        test_agentic_swe_signed test_bridged_episode test_bridged_swe
+        test_agentic_swe_signed test_base_market_phase3_e2e test_bridged_episode test_bridged_swe
         test_corpus_export_signed test_corpus_job_signed_sandbox test_corpus_multi_job_contract
         test_corpus_period_settlement test_corpus_quota test_corpus_settlement
         test_rl_async_episode_service test_rl_async_episodes
