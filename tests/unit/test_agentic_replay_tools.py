@@ -389,6 +389,27 @@ def test_capped_exec_ends_when_the_pipe_was_full_before_the_cap(monkeypatch):
     assert (code, out, err, truncated) == (-9, b"x" * 100, b"", True)
 
 
+def test_capped_exec_kills_its_process_once(monkeypatch):
+    """A second kill can reap the process before asyncio does, which then answers 255 for its exit code."""
+    start, kills = asyncio.create_subprocess_exec, []
+
+    async def counted(*argv, **kwargs):
+        process = await start(*argv, **kwargs)
+        kill = process.kill
+        process.kill = lambda: (kills.append(1), kill())
+        await asyncio.sleep(0.5)                        # both pipes hold more than one read past the cap
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", counted)
+    loud = ("import os, threading\n"
+            "def write(fd):\n"
+            "    while True: os.write(fd, b'x' * 65536)\n"
+            "threading.Thread(target=write, args=(2,)).start()\nwrite(1)")
+    code, out, err, truncated = asyncio.run(asyncio.wait_for(agentic_replay.capped_exec(
+        [sys.executable, "-c", loud], max_bytes=100), 30))
+    assert kills == [1] and (code, out, err, truncated) == (-9, b"x" * 100, b"x" * 100, True)
+
+
 def test_an_observation_is_never_longer_than_a_lease_can_compare(monkeypatch):
     class Loud(_FakeBox):
         async def run(self, argv, env):

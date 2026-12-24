@@ -273,6 +273,8 @@ async def capped_exec(argv: Sequence[str], *, max_bytes: int) -> tuple[int, byte
 
     def stop() -> None:
         nonlocal truncated
+        if truncated:
+            return                  # one kill: a second could reap the process before asyncio, and lose its exit code
         truncated = True
         if process.returncode is None:
             with contextlib.suppress(ProcessLookupError):
