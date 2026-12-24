@@ -429,3 +429,39 @@ def test_job_rollout_start_round_trips_store_and_lease_view(tmp_path):
     [lease] = JobBoard(vocab_size=100, lease_s=10, store=JobStore(path)).lease("m1", max_jobs=1)
     assert lease["rollout_start"] == 3
     assert "rollout_start" not in _job("j2").lease_view()
+
+
+def test_free_tokens_counts_the_expected_length_once_lengths_are_known():
+    from reliquary.tinker_market.jobs import EXPECTED_MIN_SEEN
+
+    board, _ = _board()
+    board.submit(_sized("held", 5, 10))
+    board.lease("m1", max_jobs=1, free_tokens=100_000)      # not idle: its space is checked
+    board.submit(_sized("early", 20, 1_000))
+    assert board.lease("m1", max_jobs=1, free_tokens=900) == [], "nothing known: max_tokens"
+    board.cancel("early")
+    for i in range(EXPECTED_MIN_SEEN):                      # every sequence stops at 100 of 1 000
+        board.submit(_sized(f"d{i}", 20, 1_000))
+        board.lease("m2", max_jobs=1, free_tokens=100_000)
+        board.submit_result("m2", f"d{i}", _seqs(1, tokens=(7,) * 100))
+    board.submit(_sized("first", 20, 1_000))
+    assert board.expected_tokens(board.job("first")) == 100
+    assert [j["job_id"] for j in board.lease("m1", max_jobs=1, free_tokens=900)] == ["first"]
+    assert board.job("first").lease_expires - board.job("first").leased_at >= 1_000 / 8.0, \
+        "the lease keeps max_tokens' time"
+
+
+def test_expected_length_is_per_order_then_per_class():
+    from reliquary.tinker_market.jobs import EXPECTED_MIN_SEEN
+
+    board, _ = _board()
+    for i in range(EXPECTED_MIN_SEEN):
+        job = _sized(f"d{i}", 5, 100)
+        job.order_id = "short"
+        board.submit(job)
+        board.lease("m1", max_jobs=1, free_tokens=100_000)
+        board.submit_result("m1", f"d{i}", _seqs(1, tokens=(1, 2, 3, 4, 5)))
+    other = _sized("other", 5, 1_000)
+    other.order_id = "unseen"
+    board.submit(other)
+    assert board.expected_tokens(other) == 50, "an unseen order: its class's ratio (5 of 100)"

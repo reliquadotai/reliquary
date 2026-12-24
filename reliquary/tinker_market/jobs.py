@@ -29,9 +29,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 
@@ -49,6 +50,9 @@ MINER_SILENT_S = 60.0          # a heartbeating miner silent this long is down: 
 CLASSES = ("pressed", "elastic", "background")
 DOWNTIME_GAP_S = 30.0          # a longer silence of the market's upkeep is our downtime
 GATEWAY_QUIET_S = 180.0        # three of the gateway pod's config reads (gateway_pod.KEEPALIVE_S)
+# A job's expected output length: this quantile of the lengths delivered for its order (else its class), as a
+# fraction of max_tokens, once EXPECTED_MIN_SEEN are known; the last EXPECTED_KEEP are kept.
+EXPECTED_QUANTILE, EXPECTED_MIN_SEEN, EXPECTED_KEEP = 0.75, 32, 512
 
 
 class JobError(ValueError):
@@ -186,6 +190,8 @@ class JobBoard:
         self._gateway_seen: float | None = None
         self.pricing = None                   # pricing.TinkerPricing, set by the market (None: no auction)
         self.refusal: str | None = None
+        self._lengths: dict[tuple[str, str], deque] = {}      # (order or class) -> delivered length / max_tokens
+        self._quantile: dict[tuple[str, str], float] = {}
         if store is not None:
             jobs, results, failed = store.load()
             for job in jobs:
@@ -196,6 +202,42 @@ class JobBoard:
             self._failed.update(failed)
             if any(j.leased_by is None for j in self._jobs.values()):
                 self._new_job.set()
+
+    def _length_ratio(self, key: tuple[str, str]) -> float | None:
+        if key not in self._quantile:
+            seen = self._lengths.get(key)
+            if seen is None or len(seen) < EXPECTED_MIN_SEEN:
+                return None
+            ordered = sorted(seen)
+            self._quantile[key] = ordered[min(len(ordered) - 1, int(EXPECTED_QUANTILE * len(ordered)))]
+        return self._quantile[key]
+
+    def expected_tokens(self, job: SampleJob) -> int:
+        """Output tokens a sequence of ``job`` is expected to take: ``max_tokens`` until lengths are known."""
+        ratio = self._length_ratio(("order", job.order_id)) if job.order_id else None
+        if ratio is None:
+            ratio = self._length_ratio(("class", job.job_class))
+        if ratio is None:
+            return job.max_tokens
+        return max(1, min(job.max_tokens, math.ceil(ratio * job.max_tokens)))
+
+    def expected_units(self, job: SampleJob) -> float:
+        """``job.units`` (worst case) at its expected length."""
+        n = self.expected_tokens(job)
+        if n >= job.max_tokens or not job.units:
+            return job.units
+        if self.factors is None:
+            return job.units * n / job.max_tokens
+        from reliquary.base_market.work import expected_units
+
+        p = len(job.prompt_tokens)
+        return expected_units(self.factors, p, n, job.num_samples, p)
+
+    def _note_lengths(self, job: SampleJob, sequences: Sequence[dict]) -> None:
+        ratios = [len(seq["tokens"]) / job.max_tokens for seq in sequences]
+        for key in ((("order", job.order_id),) if job.order_id else ()) + (("class", job.job_class),):
+            self._lengths.setdefault(key, deque(maxlen=EXPECTED_KEEP)).extend(ratios)
+            self._quantile.pop(key, None)
 
     def _save(self, *jobs: SampleJob) -> None:
         if self._store is not None:
@@ -387,8 +429,8 @@ class JobBoard:
                     refused[job.job_class] = why
                     continue
                 client = True
-            if room is not None:
-                need = len(job.prompt_tokens) + job.max_tokens * job.num_samples
+            if room is not None:      # at the expected length: most sequences stop well before max_tokens
+                need = len(job.prompt_tokens) + self.expected_tokens(job) * job.num_samples
                 if need > room and not (idle and not out):     # an idle miner takes a job bigger than its space
                     continue
             elif out and samples + job.num_samples > LEASE_MAX_SAMPLES:
@@ -409,7 +451,8 @@ class JobBoard:
                     break
             samples += job.num_samples
             if room is not None:
-                room = max(0, room - (len(job.prompt_tokens) + job.max_tokens * job.num_samples))
+                room = max(0, room - need)
+            # the lease keeps max_tokens: a long sequence still has the time to finish
             default = (self.lease_s + len(job.prompt_tokens) / PREFILL_FLOOR_TOK_S
                        + job.max_tokens / LEASE_TOKENS_PER_S)
             seconds = default if pricing is None else pricing.lease_seconds(miner, default, held_now + len(leased))
@@ -442,6 +485,7 @@ class JobBoard:
             raise JobError("lease expired")
         clean = self._check_sequences(job, sequences)
         now = self._clock()
+        self._note_lengths(job, clean)
         result = JobResult(job_id, miner, clean, now, price=job.price)
         commitments = () if self.routing_shape is None else [
             (idx, seq["routing_sha256"], len(job.prompt_tokens), len(seq["tokens"]))

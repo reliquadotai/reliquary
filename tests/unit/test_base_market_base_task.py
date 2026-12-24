@@ -151,7 +151,7 @@ def test_leases_share_one_count_of_an_orders_remaining_work(tmp_path, monkeypatc
 def test_a_background_delivery_is_recorded_in_output_tokens_at_no_price(tmp_path):
     m = _market(tmp_path, Records(), mode="on")
     asyncio.run(m.upkeep_once())
-    m.admission.trust.allowance = lambda hk, held: 1e12      # served at the ceiling (compat): a priced lease
+    m.admission.trust.capacity = lambda hk, rate, now=None: 1e12      # served at the ceiling (compat): a priced lease
     [lease] = m.board.lease("5Miner", max_jobs=1, free_tokens=100_000)
     assert m.board._jobs[lease["job_id"]].price is not None
     m.board.submit_result("5Miner", lease["job_id"], _seqs(4))
@@ -175,7 +175,7 @@ def test_a_miner_on_the_market_but_not_admitted_takes_background_within_its_trus
     jobs = [m.board._jobs[j["job_id"]] for j in leased]
     assert jobs and {j.job_class for j in jobs} == {"background"}, "no client job, but the base task"
     assert {j.price for j in jobs} == {0.0}
-    m.admission.trust.allowance = lambda hk, inflight: inflight    # its trust is all in flight
+    m.admission.trust.capacity = lambda hk, rate, now=None: 0.0    # its trust is all in flight
     assert m.board.lease("5Dear", max_jobs=10, free_tokens=100_000) == []
     assert m.board.refusal == "not_admitted"
     assert m.board.lease("5NoOffer", max_jobs=10, free_tokens=100_000) == []

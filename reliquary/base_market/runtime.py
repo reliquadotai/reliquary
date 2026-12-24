@@ -44,6 +44,7 @@ logger = logging.getLogger(__name__)
 
 CURRENT_ORDER: ContextVar[str | None] = ContextVar("base_market_order", default=None)
 RATE_WINDOW_S = 300.0      # measured units/s: units verified-delivered over this window
+RATE_MIN_WINDOW_S = 60.0   # after a start, a hotkey's rate is read over the time since, at least this
 DRAIN_S = 600.0            # queued units are wanted within this
 UPKEEP_EVERY_S, TICK_EVERY_S, SETTLE_EVERY_S, REFRESH_EVERY_S = 10.0, 30.0, 60.0, 60.0
 # Liveness beats on its own task: a slow upkeep (awaiting the bucket) is not downtime, a blocked loop is.
@@ -232,11 +233,12 @@ class BaseBoard(JobBoard):
         return len(queued)
 
     def inflight(self, *, background: bool = True) -> dict[str, float]:
-        """Units leased per miner; ``background`` False: client jobs only (what a client allowance bounds)."""
+        """Expected units leased per miner (``expected_units``); ``background`` False: client jobs only (what a
+        client allowance bounds)."""
         out: dict[str, float] = {}
         for j in self._jobs.values():
             if j.leased_by is not None and (background or j.job_class != "background"):
-                out[j.leased_by] = out.get(j.leased_by, 0.0) + j.units
+                out[j.leased_by] = out.get(j.leased_by, 0.0) + self.expected_units(j)
         return out
 
 
@@ -267,7 +269,7 @@ class BasePricing:
             return "no_offer"
         held = m.board.inflight(background=False).get(hotkey, 0.0)     # the base task never holds back a client job
         allowed = (m.admission.allowance(hotkey) if m.admission.offer_of(hotkey) is not None
-                   else m.admission.trust.allowance(hotkey, held))
+                   else m.admission.trust.capacity(hotkey, m.measured_rate(hotkey), m.clock()))
         if held >= allowed:
             return "not_admitted"
         return Grant(terms[0], terms[1], compat=m.admission.offer_of(hotkey) is None)
@@ -284,7 +286,7 @@ class BasePricing:
         if self.mode == "on" and m.admission.offer_of(hotkey) is None and not m.clock() < m.compat_until:
             return "no_offer"
         held = m.board.inflight().get(hotkey, 0.0)
-        if held >= m.admission.trust.allowance(hotkey, held):
+        if held >= m.admission.trust.capacity(hotkey, m.measured_rate(hotkey), m.clock()):
             return "not_admitted"
         return Grant(0.0, 0.0)
 
@@ -307,7 +309,7 @@ class BasePricing:
         pass
 
     def lapsed(self, hotkey: str, price, held_fraction: float = 1.0) -> None:
-        pass
+        self.market.admission.trust.lapsed(hotkey, self.market.clock())
 
     def take_debit(self, hotkey: str, value: float) -> float:
         return 0.0
@@ -366,6 +368,7 @@ class BaseMarket:
         self.board.pricing = self.pricing
         self.ledger = TinkerLedger(self.state / "base-market.sqlite3", clock=clock)
         self._rates: dict[str, deque] = {}
+        self._started = clock()
         self._served: dict[str, deque] = {}
         self._delivered_units: dict[str, float] = {}
         from reliquary.tinker_market.__main__ import routing_books, routing_strike_mode
@@ -534,13 +537,19 @@ class BaseMarket:
             q.popleft()
         return sum(u for _, u in q) / RATE_WINDOW_S
 
+    def measured_rate(self, hotkey: str) -> float:
+        """Units/s the hotkey delivered over ``RATE_WINDOW_S``; right after a start, over the time since."""
+        now = self.clock()
+        window = min(RATE_WINDOW_S, max(RATE_MIN_WINDOW_S, now - self._started))
+        return self._rate(self._rates, hotkey, now) * RATE_WINDOW_S / window
+
     def tick(self) -> None:
         now = self.clock()
         paces = self.paces()
         queued = sum(j.units for j in self.board._jobs.values()
                      if j.leased_by is None and j.job_class != "background")     # background asks for no miner
         demand = sum(floors(paces, now).values()) + queued / DRAIN_S
-        measured = {hk: r for hk in list(self._rates) if (r := self._rate(self._rates, hk, now)) > 0}
+        measured = {hk: r for hk in list(self._rates) if (r := self.measured_rate(hk)) > 0}
         self.admission.tick(demand, measured, self.board.inflight(), silent=self._miner_silent)
         self.save()
 
