@@ -1363,3 +1363,14 @@ def test_the_audit_sweeps_on_its_own_loop_whatever_the_upkeep(monkeypatch):
 
     asyncio.run(run())
     assert len(sweeps) >= 3 and not any(sweeps)
+
+
+def test_an_items_lateness_starts_when_a_card_can_take_it(tmp_path):
+    env = Env(tmp_path, kind="eval", samples=1, audit_params={"audit_q": 1.0})
+    env.deliver()
+    env.clock.t += 400                              # its miner's reveal took this long
+    env.sweep()
+    b = env.coord.backlog()
+    assert b["oldest_s"] >= 400 and b["card_units"] > 0 and b["card_oldest_s"] == 0.0
+    env.clock.t += 50
+    assert env.coord.backlog()["card_oldest_s"] == 50.0

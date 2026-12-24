@@ -31,17 +31,19 @@ The base market says how many cards it wants (`reliquary/base_market/audit_pool.
 
 | Signal | The platform |
 |---|---|
-| `audit_cards_target` | keeps this many cards rented (booting ones count); 1 while the base serves eval, batch or agentic orders, 0 on an RL-only base |
+| `audit_cards_target` | keeps this many cards rented (booting ones count); at least 1 while an eval, batch or agentic order runs on the base; else what is left to audit asks for (the base task included), down to 0 |
 | `audit_cards_release` | releases the cards listed (executor ids): drained, no lease left |
 | `audit_cards_live` | cards that claimed or heartbeat in the last 120 s; a rented card missing from it is replaced |
 
-- The target rises when the need stays above it for 2 min, or at once when the oldest item waits past 300 s: at
-  most 2 cards a step, 5 min between steps.
-- It falls one card at a time, after 20 min where the other cards cover the demand under 60 % of their speed, and
-  only a card rented 30 min or more. That card gets no new lease and is listed once its leases are done.
-- Demand: the units audited per second (10 min average) plus the backlog cleared in 5 min, with a 20 % margin.
-  Card speed: measured per card.
-- The target is kept in memory: a restart starts from the floor.
+- Demand: the units that become ready to audit per second (10 min average) plus the backlog cleared in 5 min, with a
+  20 % margin. Card speed: measured per card, the last one known when no card is live.
+- The target rises when the need stays above it for 2 min, or at once when an item has been ready for 300 s: at most
+  2 cards a step, 5 min between steps, never past the need. It does not rise while the live cards are mostly idle
+  (`audit_cards_busy` under 0.5): what waits then is not waiting for a card.
+- After 15 min where fewer cards cover the demand under 60 % of their speed, every card past the most needed in that
+  time goes, the newest first, once rented 30 min. It gets no new lease and is listed once its leases are done.
+- `audit_stalled_s`: how long work has waited with no result. Past 10 min the market logs an `ALERT` every 10 min.
+- The target, the cards and their speed are saved in `base-market.json`: a restart under 15 min keeps them.
 
 Each card runs:
 

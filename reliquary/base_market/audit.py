@@ -691,12 +691,16 @@ class AuditCoordinator:
             item["state"], item["outcome"] = "verdict", {"passed": False, "audited": False, "reason": reason,
                                                          "charge": False}
 
+    def _ready(self, item: dict) -> None:
+        """A card can take the item from now on."""
+        item["state"], item["ready_at"] = "queued", self.clock()
+
     def _to_audit(self, item: dict) -> None:
         if item.get("episode"):
             self._episode_to_audit(item)
             return
         if self.reveals is None or item.get("routing") is not None:
-            item["state"] = "queued"
+            self._ready(item)
             return
         commitment = self.commitment_of(item["board_job"], item["seq"]) if self.commitment_of else None
         if commitment is None:
@@ -751,7 +755,7 @@ class AuditCoordinator:
         groups.append(current)
         item["parts"] = [{"end": spans[g[-1]]["end"], "spans": g, "state": "queued",
                           "routed_by": spans[g[-1]]["board_job"]} for g in groups]
-        item["state"] = "queued"
+        self._ready(item)
 
     def _queue_episode(self, item: dict) -> None:
         """The episode's judged turns in parts of at most ``EPISODE_WINDOW_TOKENS`` new tokens (and
@@ -769,7 +773,7 @@ class AuditCoordinator:
             current.append(k)
         groups.append(current)
         item["parts"] = [{"end": item["spans"][g[-1]]["end"], "spans": g, "state": "queued"} for g in groups]
-        item["state"] = "queued"
+        self._ready(item)
 
     def _reveal_step(self) -> None:
         from reliquary.moe.routing import encode_routing
@@ -790,7 +794,8 @@ class AuditCoordinator:
             self._dirty = True
             routing = self.reveals.routing(item["board_job"], item["seq"]) if state == "revealed" else None
             if routing is not None:
-                item["routing"], item["state"] = encode_routing(routing), "queued"
+                item["routing"] = encode_routing(routing)
+                self._ready(item)
                 self._payloads.put(item)
             else:
                 item["state"], item["outcome"] = "verdict", {"passed": False, "audited": False,
@@ -1048,7 +1053,7 @@ class AuditCoordinator:
         return {"items": len(waiting), "units": float(sum(self._units(i) for i in waiting)),
                 "oldest_s": max((now - i["received_at"] for i in waiting), default=0.0),
                 "card_units": float(sum(self._units(i) for i in ready)),
-                "card_oldest_s": max((now - i["received_at"] for i in ready), default=0.0)}
+                "card_oldest_s": max((now - i.get("ready_at", i["received_at"]) for i in ready), default=0.0)}
 
     @staticmethod
     def _units(item: dict) -> int:

@@ -61,8 +61,8 @@ BACKGROUND_QUEUED_PER_MINER, BACKGROUND_WINDOW_MIN, BACKGROUND_WINDOW_MAX = 16, 
 _AUTO = object()
 
 
-# Audit cards kept while the base serves orders: one card dying, or being renewed, never stops the audit.
-AUDIT_FLOOR_WITH_ORDERS = 2
+# Audit cards kept while the base serves orders, so that none waits for a card to boot.
+AUDIT_FLOOR_WITH_ORDERS = 1
 
 class _Journal:
     """One order source's journal file: a line per change, written whole or not at all (a failed write is cut
@@ -417,12 +417,16 @@ class BaseMarket:
         self._stops = d.get("stops") or {}
         self.pay_on_from_period = d.get("pay_on_from_period")
         self._final = set(d.get("final") or ())
+        try:
+            self.audit_pool.restore(d.get("audit_pool"))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            logger.exception("base market: audit pool state unreadable; starting from the floor")
 
     def save(self) -> None:
         stops = {t: [o.stopped_at, o.stop_reason] for t, o in self.orders.items() if o.stopped_at is not None}
         body = json.dumps({"admission": self.admission.snapshot(), "delivered_units": self._delivered_units,
                            "stops": stops, "pay_on_from_period": self.pay_on_from_period,
-                           "final": sorted(self._final)})
+                           "final": sorted(self._final), "audit_pool": self.audit_pool.snapshot()})
         tmp = self._path().with_suffix(".tmp")
         tmp.write_text(body)
         tmp.replace(self._path())
@@ -565,11 +569,14 @@ class BaseMarket:
 
     def _audit_demand(self) -> dict:
         """The audit pool's load and the cards it wants rented (``audit_pool``: floor ``AUDIT_FLOOR_WITH_ORDERS`` while the base serves an
-        eval, batch or agentic order, quick to add, slow to release); new miners are let in only while the audit
+        eval, batch or agentic order); new miners are let in only while the audit
         keeps up."""
         from reliquary.base_market.audit import HOLD_S
 
-        floor = AUDIT_FLOOR_WITH_ORDERS if any(o.kind == "order" for o in self.orders.values()) else 0
+        # A stopped order stays in ``orders``, and the base task never ends: what they leave to audit asks for cards,
+        # they do not.
+        running = any(o.kind == "order" and not o.background and o.stopped_at is None for o in self.orders.values())
+        floor = AUDIT_FLOOR_WITH_ORDERS if running else 0
         backlog = getattr(self.audit, "backlog", None)
         b = backlog() if backlog is not None else {"units": 0.0, "oldest_s": 0.0}
         leased = self.audit.leased_by() if hasattr(self.audit, "leased_by") else ()
