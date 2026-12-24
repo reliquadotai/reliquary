@@ -8,6 +8,9 @@ the base's board, awaited through ``BaseMarket.submit_and_wait``.
 * ``max_tokens`` is what is left of the episode's total at the turn's start (its prompt length), at most
   ``max_tokens_per_turn``. A prompt with no room left, or over the base's context, raises the harness's
   ``OverlongPrompt`` (the episode stops on ``context_length``).
+* A prompt that shows images (an image env, a family that reads them) carries them on its job: the episode renderer's
+  images so far, in prompt order (each one run of image placeholders in the ids). The validator played the episode,
+  so they are its own, never a miner's; ``images`` keeps the last recorded turn's, for the audit.
 * ``pending`` is the turn job being awaited, kept when its wait is cancelled while a miner holds it (the episode
   settles it: ``EpisodeSource``); ``on_change`` is told before each turn job is queued and after each is recorded.
 """
@@ -39,6 +42,13 @@ def token_digest(ids: Sequence[int]) -> str:
     return hashlib.sha256(array("I", ids).tobytes()).hexdigest()
 
 
+def prompt_images(renderer) -> list[str]:
+    """The images the renderer's current prompt shows (none for a renderer that shows no images)."""
+    if not getattr(renderer, "_images", False):
+        return []
+    return [str(uri) for uri in getattr(renderer, "images", None) or ()]
+
+
 def _overlong(message: str) -> Exception:
     from reliquary_harness.engine import OverlongPrompt
 
@@ -60,6 +70,7 @@ class MarketGenerate:
         self.refused = frozenset(refused)          # miners refused for this slot's jobs
         self.turns: list[TurnRecord] = []
         self.sequence: list[int] = []              # the last turn's prompt and completion
+        self.images: list[str] = []                # the images ``sequence`` shows (data URIs, prompt order)
         self.pending: SampleJob | None = None      # the turn job awaited, not recorded yet
         self.on_change: Callable[[], None] | None = None
 
@@ -82,7 +93,7 @@ class MarketGenerate:
             turn=turn, prev_miner=None if prev is None else prev.miner,
             prev_context_len=0 if prev is None else prev.prompt_len + prev.completion_len,
             draw=dict(self.draw), draw_offset=sum(t.completion_len for t in self.turns), rollout_start=self.slot,
-            refused_by=set(self.refused))
+            refused_by=set(self.refused), images=tuple(prompt_images(self.renderer)))
 
     async def __call__(self, prompt_ids, bridged_from: int | None = None) -> Any:
         del bridged_from                       # a turn job carries its whole prompt
@@ -104,6 +115,7 @@ class MarketGenerate:
         completion = [int(t) for t in seq["tokens"]]
         prompt_ids = [int(t) for t in job.prompt_tokens]
         self.sequence = prompt_ids + completion
+        self.images = list(job.images)
         self.turns.append(TurnRecord(job.job_id, out.miner, len(prompt_ids), len(completion), job.draw_offset,
                                      token_digest(self.sequence)))
         self.pending = None
@@ -114,4 +126,4 @@ class MarketGenerate:
             self.on_change()
 
 
-__all__ = ["MarketGenerate", "TurnFailed", "TurnRecord", "token_digest"]
+__all__ = ["MarketGenerate", "TurnFailed", "TurnRecord", "prompt_images", "token_digest"]

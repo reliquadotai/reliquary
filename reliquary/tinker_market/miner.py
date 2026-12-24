@@ -217,7 +217,7 @@ class TinkerMiner:
                  ask_alpha_per_mtoken: float | None = None, ask_capacity: int = 16, adapter_workers: int = 4,
                  submit_workers: int = 16, step_s: float = STEP_S, max_samples: int | None = None,
                  routing_shape: Any = None, spool: Any = None, ask_usd_per_munits: float | None = None,
-                 max_context: int | None = None) -> None:
+                 max_context: int | None = None, max_images: int = 0) -> None:
         self.markets: list[str] = [] if market_url is None else [market_url.rstrip("/")]
         self.hotkey = hotkey
         self._sign = sign
@@ -240,6 +240,8 @@ class TinkerMiner:
         # liveness (a heartbeat even when full) and back-off after a "not admitted".
         self.ask_usd_per_munits = ask_usd_per_munits
         self.max_context = max_context
+        # The most images a prompt may hold for its engine (an engine started with images); 0: text jobs only.
+        self.max_images = int(max_images)
         self._contacted: dict[str, float] = {}       # market -> its last contact
         self._backoff_until: dict[str, float] = {}
         self.step_s = step_s
@@ -292,7 +294,8 @@ class TinkerMiner:
         free = self._free_tokens()
         body = {"miner_hotkey": self.hotkey, "at": at, "max_jobs": max_jobs, "adapters_held": held,
                 "wait_s": wait_s}
-        extra = {k: v for k, v in (("free_tokens", free), ("max_context", self.max_context)) if v is not None}
+        extra = {k: v for k, v in (("free_tokens", free), ("max_context", self.max_context),
+                                   ("max_images", self.max_images or None)) if v is not None}
         body |= extra
         body["signature"] = self._sign(signing.build_lease_binding(
             hotkey=self.hotkey, at=at, max_jobs=max_jobs, adapters_held=held,
@@ -543,7 +546,8 @@ class TinkerMiner:
                     [draw_extra_args(job["nonce"], job.get("rollout_start", 0) + i, job["temperature"],
                                      job.get("draw"), job.get("draw_offset", 0))
                      for i in range(job["num_samples"])],
-                    int(job["max_tokens"]), eos_ids=stop, lora_request=lora, logprobs=True)
+                    int(job["max_tokens"]), eos_ids=stop, lora_request=lora, logprobs=True,
+                    **({"images": list(job["images"])} if job.get("images") else {}))
             except Exception as error:  # noqa: BLE001 - one bad job must not stop the engine
                 logger.warning("job %s not started (%s); left to expire", job["job_id"], error)
                 with self._lock:
