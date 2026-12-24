@@ -20,7 +20,8 @@ needs_sandbox = pytest.mark.skipif(importlib.util.find_spec("reliquary_sandbox")
 
 ROOT = Path(__file__).resolve().parents[2]
 Q4, Q38, Q9 = "Qwen/Qwen4-35B-A3B", "Qwen/Qwen3.8-27B", "Qwen/Qwen3.5-9B"
-QWEN4_DIGEST = "d0b85bac02d4c8efa2df06d9cd3f42515b0648e1dc46658f73f9ef9e4bd9f45b"
+QWEN4_DIGEST = "1aace6946605d905dacdd028737ffbc996fa4807fd8beb4df0e1fc68541b9f4e"
+TEXT_ONLY_QWEN4_DIGEST = "d0b85bac02d4c8efa2df06d9cd3f42515b0648e1dc46658f73f9ef9e4bd9f45b"   # 60488cf
 QWEN4_PIN = {"id": "native", "version": "1", "digest": QWEN4_DIGEST}
 QWEN4_RENDERER = "reliquary-harness:qwen4@1"
 AGENTIC_SWE_SHA256 = "cbeb95f0d34a70256b003add602207bbf6201a3cede8e24db687d62314d0fc6a"
@@ -57,6 +58,15 @@ def test_the_qwen4_pin_names_the_qwen4_family_and_legacy_digests_stay():
     assert family.name == "qwen4" and family.renderer == QWEN4_RENDERER
 
 
+def test_a_job_pinned_at_the_text_only_qwen4_digest_is_still_served_as_qwen4():
+    from reliquary.environment import agentic_swe
+
+    old = {**QWEN4_PIN, "digest": TEXT_ONLY_QWEN4_DIGEST}
+    assert agentic_swe.harness_pin_refusal(old, variants=False) is None
+    assert agentic_swe._native_family(old).name == "qwen4"
+    assert agentic_swe.harness_pin_refusal({**QWEN4_PIN, "digest": "0" * 64}, variants=False) is not None
+
+
 def test_the_native_base_renders_qwen4_with_its_own_module_and_qwen38_as_before(monkeypatch):
     import reliquary_harness.family_renderers as family_renderers
     import reliquary_harness.qwen as harness_qwen
@@ -90,7 +100,7 @@ def test_a_qwen4_job_renders_a_harbor_tasks_record0_in_qwen4s_format():
     (env_spec, _routes), why = build_env_spec_explained(dict(BUILDABLE))
     assert why is None
     renderers = NativeRenderers(QWEN4_PIN, QWEN4_CHECKPOINT)
-    assert renderers.family.name == "qwen4" and renderers.image_pad_id is None
+    assert renderers.family.name == "qwen4" and renderers.image_pad_id == 248056   # reads images
     renderer = renderers.for_record0({"env_spec": env_spec})
     text = _native_base(QWEN4_CHECKPOINT, "qwen4")[0]._tokenizer.decode(renderer.initial_ids(None))
     assert text.startswith("<|im_start|>system\nReasoning effort is set to high.")

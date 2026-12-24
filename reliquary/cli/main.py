@@ -3517,32 +3517,40 @@ def mine_tinker(
     wallet_name: str = typer.Option("default", help="Wallet name"),
     hotkey: str = typer.Option("default", help="Hotkey name"),
     wallet_path: str = typer.Option(os.getenv("BT_WALLET_PATH", ""), help="Optional wallet base path"),
-    base_model: str = typer.Option("Qwen/Qwen3.5-9B", "--base-model",
+    base_model: str = typer.Option("Qwen/Qwen4-35B-A3B", "--base-model",
                                    help="The base model this GPU serves: every open Tinker market of it"),
-    rl_task: str = typer.Option("", "--rl-task", help="Serve this Tinker task only"),
-    work_dir: str = typer.Option("tinker-work", "--work-dir", help="Customers' adapters (an LRU cache)"),
+    rl_task: str = typer.Option("", "--rl-task", help="Mine only while this task is open: the market still gives "
+                                "you its base's other orders, and the miner idles once this one ends"),
+    work_dir: str = typer.Option("tinker-work", "--work-dir", help="Customers' adapters (an LRU cache), and the "
+                                 "routings the audit asks for after a delivery: keep it across restarts"),
     max_adapters_on_disk: int = typer.Option(64, "--max-adapters-on-disk", min=1),
     routing_spool_gb: float = typer.Option(32.0, "--routing-spool-gb", min=0.1,
                                            help="Replay base: disk kept for routings until revealed or expired"),
     max_loras: int = typer.Option(8, "--max-loras", min=1, help="vLLM: adapters in one batch (8: Qwen4 rank 32 fits an H200)"),
     max_lora_rank: int = typer.Option(32, "--max-lora-rank", min=1, help="vLLM: the largest adapter rank served"),
-    max_jobs: int = typer.Option(32, "--max-jobs", min=1,
-                                 help="Most jobs held at once (in the engine, ready, or waiting for their adapter)"),
+    max_jobs: int = typer.Option(32, "--max-jobs", min=1, max=64,      # tinker_market.routes.MAX_JOBS_PER_LEASE
+                                 help="Most jobs held at once (in the engine, ready, or waiting for their adapter): "
+                                 "fewer than --max-adapters-on-disk"),
     gpu_memory_utilization: float = typer.Option(0.85, "--gpu-memory-utilization", help="vLLM's GPU share"),
     max_num_seqs: int = typer.Option(256, "--max-num-seqs", help="vLLM's concurrent sequences"),
-    max_model_len: int = typer.Option(16384, "--max-model-len", min=1, help="vLLM's context length"),
+    max_model_len: int = typer.Option(16384, "--max-model-len", min=1,
+                                      help="vLLM's context length: you are given no longer job. 16384 leaves out the base "
+                                           "task and agentic work, 65536 takes both"),
     ask_alpha_per_mtoken: float = typer.Option(
         0.0, "--ask-alpha-per-mtoken", min=0.0,
-        help="Your offer on markets priced by auction, alpha per million verified tokens (0: none yet)"),
+        help="The old auction's offer, in alpha: a per-base market refuses it, use --usd-per-munits (0: none)"),
     ask_capacity: int = typer.Option(16, "--ask-capacity", min=1, help="Jobs you hold at once under your offer"),
     usd_per_munits: float = typer.Option(
         0.0, "--usd-per-munits", min=0.0,
-        help="Your offer on a per-base market: USD per million work units (0: none)"),
+        help="Your offer: USD per million work units, at most the market's ceiling. Without one, no work (0: none)"),
     max_context: int = typer.Option(0, "--max-context", min=0, help="Longest job context you take (0: max-model-len)"),
+    max_images: int = typer.Option(0, "--max-images", min=0,
+                                   help="Take jobs whose prompts hold up to this many images (image envs; 0: text "
+                                        "jobs only). The engine then loads the checkpoint's processor."),
     log_level: str = typer.Option("INFO", help="Log level"),
 ) -> None:
     """Mine the Tinker markets: sample for customers' LoRA adapters on one base model, every open market of it in
-    the same vLLM batches, under the forced draw of each job (paid per verified token, as a corpus task)."""
+    the same vLLM batches, under the forced draw of each job (paid at your offer once verified)."""
     import httpx
 
     from reliquary.tinker_market.follow import TinkerFollower, first_revision
@@ -3550,6 +3558,10 @@ def mine_tinker(
     setup_logging(log_level)
     if validator_url and not validator_hotkey:
         typer.echo("error: --validator-url needs --validator-hotkey (or give neither: discovery)", err=True)
+        raise typer.Exit(code=2)
+    if max_adapters_on_disk <= max_jobs:             # TinkerMiner's own rule, before the model is downloaded
+        typer.echo(f"error: --max-adapters-on-disk ({max_adapters_on_disk}) must be above --max-jobs ({max_jobs}): "
+                   "an adapter a held job names stays on disk", err=True)
         raise typer.Exit(code=2)
     if not validator_url:
         try:
@@ -3606,7 +3618,7 @@ def mine_tinker(
                                      max_lora_rank=vllm_max_lora_rank(
                                          model_dir, max_lora_rank,
                                          published_vllm_form=bool(family and family.lora_published_vllm_form)),
-                                     routing=routing)
+                                     routing=routing, images=max_images)
     miner = TinkerMiner(hotkey=wallet.hotkey.ss58_address, sign=lambda binding: wallet.hotkey.sign(binding).hex(),
                         validator_hotkey=validator_hotkey, generator=generator,
                         cache=AdapterCache(Path(work_dir) / "adapters", max_adapters=max_adapters_on_disk,
@@ -3614,7 +3626,7 @@ def mine_tinker(
                         eos_ids=_model_eos_ids(model_dir), max_jobs=max_jobs,
                         ask_alpha_per_mtoken=ask_alpha_per_mtoken or None, ask_capacity=ask_capacity,
                         routing_shape=shape, spool=spool, ask_usd_per_munits=usd_per_munits or None,
-                        max_context=max_context or max_model_len)
+                        max_context=max_context or max_model_len, max_images=max_images)
     follower = TinkerFollower(miner, validator_url=validator_url, fetch=fetch, model_id=base_model,
                               revision=revision, pinned=rl_task or None)
     logging.info("tinker miner %s on %s@%s via %s", wallet.hotkey.ss58_address, base_model, revision, validator_url)

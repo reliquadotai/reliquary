@@ -443,17 +443,6 @@ def _play(records, sid, prompt, slot, *, reward=1.0, at=1.0):
     records.verdicts[sid] |= {"turns": [{"job_id": "j", "miner": "5Miner", "passed": True}], "received_at": at}
 
 
-def test_a_market_episode_bills_the_tokens_of_its_record(tmp_path, monkeypatch):
-    job, rows, subnet = _publish(tmp_path, monkeypatch, "swe")
-    records = _GradeRecords(job, submissions_readable=False)
-    for (prompt, k) in [(0, 0), (0, 1), (1, 0), (1, 1)]:
-        _play(records, _sid(prompt, k), prompt, k)
-    manifest = _grade_job(tmp_path, job, records, subnet)
-    assert manifest["complete"] is True
-    assert _report(tmp_path)["billing"]["completion_tokens"] == 4 * 7
-    assert sorted(records.meta_reads) == sorted(records.subs) and records.full_reads == []
-
-
 def test_a_slot_a_market_played_twice_is_one_sample(tmp_path, monkeypatch):
     """A market killed before it saved a delivered episode plays its slot again: the first play counts, whatever
     the order of the submission ids, and it never takes the place of the prompt's other sample."""
@@ -500,3 +489,24 @@ def test_turn_pay_documents_read_as_absent_verdicts():
     collected = asyncio.run(EpisodeJobRows.collect(job, without_turn_pay(records), allow_incomplete=False))
     assert collected.samples_by_prompt == {0: 1} and collected.verdicts == 1 and collected.ungraded == 0
     assert collected.hotkeys == {"hk0"}
+
+
+def test_a_market_episodes_row_counts_the_tokens_its_turns_generated(tmp_path, monkeypatch):
+    # Its verdict holds 0 (each turn is paid under its own document): the submission says what was generated.
+    from reliquary.eval.grading import EpisodeJobRows
+    from reliquary.infrastructure.corpus_record_store import without_turn_pay
+
+    job, _, _ = _publish(tmp_path, monkeypatch, "swe")
+    records = _GradeRecords(job, submissions_readable=False)
+    for sid, tokens in ((_sid(0, 0), 0), (_sid(0, 1), 5)):
+        records.submit(sid, 0, reward=1.0)
+        records.verdicts[sid]["token_count"] = tokens
+    records.submit(_sid(1, 0), 1, reward=1.0)
+    records.verdicts[_sid(1, 0)].update(passed=False, token_count=0)
+
+    async def rows():
+        collected = await EpisodeJobRows.collect(job, without_turn_pay(records), allow_incomplete=False)
+        return [row["completion_tokens"] async for row in collected]
+
+    assert asyncio.run(rows()) == [7, 5]
+    assert records.meta_reads == [_sid(0, 0)], "read only where the verdict holds none"

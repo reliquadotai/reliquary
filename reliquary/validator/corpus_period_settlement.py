@@ -490,14 +490,19 @@ class CorpusPeriodSettler:
             return await self._finish(state, etag)
 
         settled = await self._off(set, state["settled"])
+        # The close bound, then the list: a verdict stored between the two is listed, one stored after the list was
+        # still pending at the bound and holds its period. The other way round, its period would close without it.
+        bound_at = self._clock()
+        try:
+            oldest, known = self._oldest_pending(), True
+        except LookupError:
+            oldest, known = None, False  # the auditor cannot tell yet what is still undecided
         new_ids = await self._verdict_ids(settled)
         if not new_ids:
             self.open_periods, self.open_periods_at = {}, self._clock()
             return None
-        try:
-            oldest = self._oldest_pending()
-        except LookupError:
-            return None  # the auditor cannot tell yet what is still undecided
+        if not known:
+            return None
         if self._ready is not None:
             # Read after the close bound: a grade landing in between only
             # makes a submission payable that its period already waited for.
@@ -508,7 +513,7 @@ class CorpusPeriodSettler:
                 return None
         genesis = self._genesis()
         now = self._clock()
-        closed = cp.closed_through(now=now, oldest_pending=oldest, genesis=genesis,
+        closed = cp.closed_through(now=bound_at, oldest_pending=oldest, genesis=genesis,
                                    slack=self._slack)
         if oldest is not None and cp.period_of(now, genesis) - cp.period_of(
                 max(oldest, now - 10**9), genesis) > STUCK_PERIODS:

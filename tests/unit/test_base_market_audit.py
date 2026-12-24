@@ -24,8 +24,10 @@ from reliquary.models.spec import MarketFactors
 from reliquary.tinker_market.jobs import Adapter, JobResult
 from reliquary.tinker_market.ledger import TinkerLedger
 from reliquary.validator.corpus_audit_protocol import (
+    AUDIT_IMAGES,
     AUDIT_PROTOCOL_V3,
     AUDIT_SPAN_DRAWS,
+    AuditLease,
     AuditResult,
     ClaimRequest,
 )
@@ -298,7 +300,8 @@ def test_fail_writes_verdict_strikes_and_reissues(tmp_path):
     assert "lease_price" not in v, "a refusal is never paid"
     state = env.records.miner("5Miner")
     assert state["suspect_until"] is not None and state["failure_ids"] == [sids[1]]
-    assert env.trust._level["5Miner"] == env.trust.start_units, "trust ramp reset"
+    assert "5Miner" not in env.trust._level, "trust ramp reset"
+    assert env.trust.allowance("5Miner", 1e12) == env.trust.start_units and not env.trust.proven("5Miner")
     assert env.ledger.has_verdict(job.job_id, 1)
     [again] = env.source.pending_jobs(5)
     assert (again.rollout_start, again.num_samples, again.refused_by) == (1, 1, {"5Miner"})
@@ -741,7 +744,7 @@ def test_failed_span_strikes_its_miner_pays_the_others_and_reruns(tmp_path):
     failed = env.records.miner("5B")
     assert failed["suspect_until"] is not None and len(failed["failure_ids"]) == 1
     assert env.records.miner("5A").get("failure_ids", []) == [] and env.records.miner("5C")["audited_passed"] == 1
-    assert env.trust._level["5B"] == env.trust.start_units
+    assert "5B" not in env.trust._level and env.trust.allowance("5B", 1e12) == env.trust.start_units
     assert ep.calls == [(sid, False, True, ("5B",))], "the slot re-runs with the failing miner refused"
 
 
@@ -925,6 +928,33 @@ def test_replay_episode_takes_each_turns_routing_and_skips_a_missed_one(tmp_path
                                                                 (True, None)]
     assert sorted(d["hotkey"] for d in ep.outbox()) == ["5B", "5C"] and env.records.miner("5A") == {}
     assert ep.calls == [(sid, False, False, ())], "re-run, nobody refused"
+
+
+def test_the_route_builds_a_lease_off_the_event_loop(tmp_path):
+    import threading
+
+    from reliquary.moe.routing import encode_routing
+
+    reveals = Reveals()
+    env = Env(tmp_path, kind="eval", reveals=reveals)
+    ep = Episodes(env)
+    sid, item = ep.deliver([("5A", 4), ("5B", 3)])
+    jobs = [s["board_job"] for s in item["spans"]]
+    env.sweep()
+    reveals.states.update({(j, 0): "revealed" for j in jobs})
+    reveals.routings[(jobs[0], 0)] = bytes([1]) * 12
+    reveals.routings[(jobs[1], 0)] = bytes([2]) * 22
+    env.sweep()
+    threads = []
+    read = reveals.routing
+    reveals.routing = lambda *a: threads.append(threading.current_thread()) or read(*a)
+    req = ClaimRequest(executor_id="ex1", model_id=MODEL, model_revision=REV,
+                       protocols=[AUDIT_PROTOCOL_V3, AUDIT_SPAN_DRAWS])
+    body = asyncio.run(env.coord.claim_json(req))
+    lease = AuditLease.model_validate_json(body)
+    assert threads and threading.main_thread() not in threads, "reveals read and encoded in a thread"
+    assert [w.routing for w in lease.items][-1] == encode_routing(bytes([2]) * 22)
+    assert env.coord.leased_by() == {"ex1"} and asyncio.run(env.coord.claim_json(req)) is None
 
 
 def test_episode_items_go_only_to_executors_that_score_span_draws(tmp_path):
@@ -1335,3 +1365,74 @@ def test_the_audit_sweeps_on_its_own_loop_whatever_the_upkeep(monkeypatch):
 
     asyncio.run(run())
     assert len(sweeps) >= 3 and not any(sweeps)
+
+
+def test_an_items_lateness_starts_when_a_card_can_take_it(tmp_path):
+    env = Env(tmp_path, kind="eval", samples=1, audit_params={"audit_q": 1.0})
+    env.deliver()
+    env.clock.t += 400                              # its miner's reveal took this long
+    env.sweep()
+    b = env.coord.backlog()
+    assert b["oldest_s"] >= 400 and b["card_units"] > 0 and b["card_oldest_s"] == 0.0
+    env.clock.t += 50
+    assert env.coord.backlog()["card_oldest_s"] == 50.0
+
+
+# ---- episodes whose prompts show images: leased only to an executor with the vision tower --------------------------
+PAD = 999
+IMG1, IMG2 = "data:image/png;base64,AAAA", "data:image/png;base64,BBBB"
+
+
+def _image_item(ep):
+    """Two turns; the prompt shows one image, the observation before turn 1 another (one pad run each)."""
+    item = ep.item([("5A", 4), ("5B", 3)])
+    tokens = item["tokens"]
+    tokens[0:2] = [PAD, PAD]                         # the prompt's image
+    first_obs = item["spans"][0]["end"]
+    tokens[first_obs] = PAD                          # the observation's image
+    return {**item, "tokens": tokens, "images": [IMG1, IMG2], "image_pad": PAD}
+
+
+def test_an_episode_with_images_goes_only_to_an_executor_that_reads_them_with_its_prefixes_images(tmp_path):
+    from reliquary.base_market.audit import image_runs
+
+    env = Env(tmp_path, kind="eval")
+    ep = Episodes(env)
+    item = _image_item(ep)
+    env.coord.deliver_episode(ORDER, "e" * 64, item)
+    env.sweep()
+    assert ep.claim() is None, "no vision tower: never leased"
+    lease = env.claim(protocols=(AUDIT_PROTOCOL_V3, AUDIT_SPAN_DRAWS, AUDIT_IMAGES))
+    assert lease is not None
+    for wire in lease.items:
+        shown = image_runs(wire.tokens, PAD)
+        assert wire.images == [IMG1, IMG2][:shown] and shown >= 1
+    env.coord.save()
+    again = env.make()
+    assert again._items["e" * 64]["images"] == [IMG1, IMG2] and again._items["e" * 64]["image_pad"] == PAD
+    assert "BBBB" not in (tmp_path / "audit.json").read_text(), "images live in the payload store"
+
+
+def test_image_runs_counts_one_per_placeholder_run():
+    from reliquary.base_market.audit import image_runs
+
+    assert image_runs([1, PAD, PAD, 2, PAD, 3], PAD) == 2 and image_runs([PAD], PAD) == 1
+    assert image_runs([1, 2], PAD) == 0
+
+
+def test_a_payload_store_from_before_images_gains_the_column(tmp_path):
+    import sqlite3
+
+    from reliquary.base_market.audit import _Payloads
+
+    path = tmp_path / "p.sqlite3"
+    db = sqlite3.connect(str(path))
+    db.execute("CREATE TABLE payloads (sid TEXT PRIMARY KEY, tokens BLOB NOT NULL, routing TEXT)")
+    db.execute("INSERT INTO payloads VALUES ('old', x'01000000', NULL)")
+    db.commit()
+    db.close()
+    store = _Payloads(path)
+    assert store.load("old") == ([1], None, None)
+    store.put({"sid": "new", "tokens": [1, 2], "images": [IMG1]})
+    store.flush()
+    assert store.load("new") == ([1, 2], None, [IMG1])

@@ -52,12 +52,33 @@ def test_cards_target_floor_and_late_backlog(tmp_path):
     m.orders["o1"].kind = "order"                            # an eval, batch or agentic order
     m.audit = _Backlog(units=0.0)
     d = m._audit_demand()
-    assert d["audit_cards_target"] == d["audit_cards_wanted"] == 2 and d["audit_cards_release"] == []
+    assert d["audit_cards_target"] == d["audit_cards_wanted"] == 1 and d["audit_cards_release"] == []
     m.audit = _Backlog(units=600 * 40_000 * 2.5, oldest_s=10.0)          # a spike: waits for a sustained need
-    assert m._audit_demand()["audit_cards_target"] == 2
+    assert m._audit_demand()["audit_cards_target"] == 1
     m.audit = _Backlog(units=600 * 40_000 * 2.5, oldest_s=301.0)         # late: added at once, two at most
     d = m._audit_demand()
-    assert d["audit_cards_target"] == 4 and d["audit_backlog_units"] == 600 * 40_000 * 2.5
+    assert d["audit_cards_target"] == 3 and d["audit_backlog_units"] == 600 * 40_000 * 2.5
+
+
+def test_a_stopped_order_asks_for_no_card(tmp_path):
+    m = _market(tmp_path, {"o1": _task("o1"), "o2": _task("o2")})
+    m.audit = _Backlog(units=0.0)
+    for o in m.orders.values():
+        o.kind, o.stopped_at = "order", 1.0                  # ended: it stays in the registry
+    assert m._audit_demand()["audit_cards_target"] == 0
+    m.orders["o2"].stopped_at, m.orders["o2"].background = None, True
+    assert m._audit_demand()["audit_cards_target"] == 0      # the base task: only what it leaves to audit
+    m.orders["o2"].background = False
+    assert m._audit_demand()["audit_cards_target"] == 1
+
+
+def test_the_audit_pool_survives_a_market_restart(tmp_path):
+    m = _market(tmp_path, {"o1": _task("o1")})
+    m.audit_pool.seen("c1")
+    m.audit_pool.target = 3
+    m.save()
+    again = _market(tmp_path, {"o1": _task("o1")})
+    assert again.audit_pool.target == 3 and again.audit_pool.live() == ["c1"]
 
 
 def test_probation_closes_when_audit_late(tmp_path):

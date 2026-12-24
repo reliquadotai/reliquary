@@ -372,6 +372,88 @@ def test_capped_exec_stops_reading_past_its_cap_and_ends_the_process():
     assert (code, out, err, truncated) == (3, b"hi\n", b"e\n", False)
 
 
+def test_capped_exec_ends_when_the_pipe_was_full_before_the_cap(monkeypatch):
+    """The pipe fills before anyone reads it and stderr closes first, so nothing but stdout's own end tells the
+    exit: left unread, the call never came back."""
+    start = asyncio.create_subprocess_exec
+
+    async def slow_start(*argv, **kwargs):
+        process = await start(*argv, **kwargs)
+        await asyncio.sleep(0.5)
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", slow_start)
+    code, out, err, truncated = asyncio.run(asyncio.wait_for(agentic_replay.capped_exec(
+        [sys.executable, "-c", "import os\nos.close(2)\nwhile True: os.write(1, b'x' * 65536)"],
+        max_bytes=100), 30))
+    assert (code, out, err, truncated) == (-9, b"x" * 100, b"", True)
+
+
+def test_capped_exec_kills_its_process_once(monkeypatch):
+    """A second kill can reap the process before asyncio does, which then answers 255 for its exit code."""
+    start, kills = asyncio.create_subprocess_exec, []
+
+    async def counted(*argv, **kwargs):
+        process = await start(*argv, **kwargs)
+        kill = process.kill
+        process.kill = lambda: (kills.append(1), kill())
+        await asyncio.sleep(0.5)                        # both pipes hold more than one read past the cap
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", counted)
+    loud = ("import os, threading\n"
+            "def write(fd):\n"
+            "    while True: os.write(fd, b'x' * 65536)\n"
+            "threading.Thread(target=write, args=(2,)).start()\nwrite(1)")
+    code, out, err, truncated = asyncio.run(asyncio.wait_for(agentic_replay.capped_exec(
+        [sys.executable, "-c", loud], max_bytes=100), 30))
+    assert kills == [1] and (code, out, err, truncated) == (-9, b"x" * 100, b"x" * 100, True)
+
+
+def ends_at_its_deadline(argv) -> bool:
+    async def deadline():
+        async with asyncio.timeout(1.0):
+            await agentic_replay.capped_exec(argv, max_bytes=100)
+
+    async def bounded():
+        task = asyncio.ensure_future(deadline())
+        done, _ = await asyncio.wait({task}, timeout=6)
+        if not done:
+            task.cancel()                               # a second cancel ends the wait: the test fails, not hangs
+            await asyncio.wait({task}, timeout=6)
+        return bool(done) and isinstance(task.exception(), TimeoutError)
+
+    return asyncio.run(bounded())
+
+
+@pytest.mark.parametrize("command", [
+    "sleep 9 & exit 0",                                 # the child has exited
+    "sleep 9 & wait",                                   # it is killed at the deadline
+])
+def test_capped_exec_ends_at_the_deadline_when_another_process_holds_the_pipe(command):
+    assert ends_at_its_deadline(["sh", "-c", command])
+
+
+def test_capped_exec_ends_at_the_deadline_with_a_full_pipe(monkeypatch):
+    """The deadline cancels the readers and leaves the pipe full: asyncio reports no exit as long as it is open,
+    and the call outlived its own deadline."""
+    start = asyncio.create_subprocess_exec
+
+    async def unread(*argv, **kwargs):
+        process = await start(*argv, **kwargs)
+        read = process.stdout.read
+
+        async def first(_size):
+            process.stdout.read = read
+            await asyncio.Event().wait()                # nothing is read before the deadline
+
+        process.stdout.read = first
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", unread)
+    assert ends_at_its_deadline([sys.executable, "-c", "import os\nwhile True: os.write(1, b'x' * 65536)"])
+
+
 def test_an_observation_is_never_longer_than_a_lease_can_compare(monkeypatch):
     class Loud(_FakeBox):
         async def run(self, argv, env):

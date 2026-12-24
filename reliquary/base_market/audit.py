@@ -69,6 +69,7 @@ from reliquary.corpus.audit_policy import (
 from reliquary.infrastructure.corpus_record_store import TURN_PAY
 from reliquary.validator.corpus_audit_protocol import (
     AUDIT_PROTOCOL_V3,
+    AUDIT_IMAGES,
     AUDIT_SPAN_DRAWS,
     MAX_ITEM_SPANS,
     MAX_LEASE_ITEMS,
@@ -111,7 +112,7 @@ def market_audit_params(audit_params: Mapping, kind: str) -> AuditParams:
     return replace(base, q=q, probation_submissions=PROBATION_SUBMISSIONS, hold_seconds=HOLD_S)
 
 
-_HEAVY = ("tokens", "routing")          # an item's fields kept in the payload store, not in the state file
+_HEAVY = ("tokens", "routing", "images")   # an item's fields kept in the payload store, not in the state file
 
 
 class _Payloads:
@@ -125,34 +126,43 @@ class _Payloads:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.execute("CREATE TABLE IF NOT EXISTS payloads (sid TEXT PRIMARY KEY, tokens BLOB NOT NULL, routing TEXT)")
-        self._put: dict[str, tuple[bytes, str | None]] = {}
+        if "images" not in {row[1] for row in self.db.execute("PRAGMA table_info(payloads)")}:
+            self.db.execute("ALTER TABLE payloads ADD COLUMN images TEXT")     # a store from before images
+        self._put: dict[str, tuple[bytes, str | None, str | None]] = {}
         self._gone: set[str] = set()
 
     def put(self, item: dict) -> None:
-        self._put[item["sid"]] = (array("I", item["tokens"]).tobytes(), item.get("routing"))
+        images = item.get("images")
+        self._put[item["sid"]] = (array("I", item["tokens"]).tobytes(), item.get("routing"),
+                                  json.dumps(images) if images else None)
         self._gone.discard(item["sid"])
 
     def drop(self, sid: str) -> None:
         self._put.pop(sid, None)
         self._gone.add(sid)
 
-    def load(self, sid: str) -> tuple[list[int], str | None] | None:
-        row = self.db.execute("SELECT tokens, routing FROM payloads WHERE sid = ?", (sid,)).fetchone()
-        return None if row is None else (array("I", row[0]).tolist(), row[1])
+    def load(self, sid: str) -> tuple[list[int], str | None, list[str] | None] | None:
+        row = self.db.execute("SELECT tokens, routing, images FROM payloads WHERE sid = ?", (sid,)).fetchone()
+        return None if row is None else (array("I", row[0]).tolist(), row[1], json.loads(row[2]) if row[2] else None)
 
     def flush(self) -> None:
         if not self._put and not self._gone:
             return
         self.db.execute("BEGIN")
         try:
-            self.db.executemany("INSERT OR REPLACE INTO payloads VALUES (?, ?, ?)",
-                                [(sid, t, r) for sid, (t, r) in self._put.items()])
+            self.db.executemany("INSERT OR REPLACE INTO payloads (sid, tokens, routing, images) VALUES (?, ?, ?, ?)",
+                                [(sid, t, r, i) for sid, (t, r, i) in self._put.items()])
             self.db.executemany("DELETE FROM payloads WHERE sid = ?", [(sid,) for sid in self._gone])
             self.db.execute("COMMIT")
         except BaseException:
             self.db.execute("ROLLBACK")
             raise
         self._put, self._gone = {}, set()
+
+
+def image_runs(tokens, pad: int) -> int:
+    """How many runs of the image placeholder ``pad`` ``tokens`` holds (one per image shown)."""
+    return sum(1 for k, t in enumerate(tokens) if t == pad and (k == 0 or tokens[k - 1] != pad))
 
 
 def trust_doc_id(base: str) -> str:
@@ -246,6 +256,10 @@ class AuditCoordinator:
         """Whether a submission is held here or already decided."""
         return sid in self._items or sid in self._done
 
+    def holds_order(self, order_id: str) -> bool:
+        """Whether anything of an order is still to be judged or settled here."""
+        return any(item["order"] == order_id for item in self._items.values())
+
     def deliver_episode(self, order_id: str, sid: str, item: dict) -> None:
         """An episode to decide (``EpisodeSource.audit_item``'s shape). A submission already known is ignored."""
         if self.holds(sid):
@@ -261,6 +275,8 @@ class AuditCoordinator:
                  "kind": item["kind"], "adapter": item.get("adapter"), "tokens": [int(x) for x in item["tokens"]],
                  "prompt_len": int(item["prompt_len"]), "spans": spans, "skipped": [None] * len(spans),
                  "unplaced": list(item.get("unplaced") or ()), "routing": None, "parts": None,
+                 **({"images": list(item["images"]), "image_pad": int(item["image_pad"])} if item.get("images")
+                    else {}),
                  "draw": spans[0]["draw"] if spans else self._spec(order_id, nonce, slot, draw, t),
                  "state": "undecided", "errors": 0}
         if not spans:                    # no turn found in its tokens: nothing to judge
@@ -308,6 +324,19 @@ class AuditCoordinator:
 
     # ---- the executors' side ---------------------------------------------------------------------------------
     def claim(self, req: ClaimRequest) -> AuditLease | None:
+        build = self._claim(req)
+        return None if build is None else build()
+
+    async def claim_json(self, req: ClaimRequest) -> bytes | None:
+        """``claim`` for the executors' route: items picked on the loop, the lease built in a thread (its routings
+        encoded, its JSON), so a large lease never stalls the market's other routes."""
+        build = self._claim(req)
+        if build is None:
+            return None
+        return await asyncio.to_thread(lambda: build().model_dump_json(by_alias=True).encode())
+
+    def _claim(self, req: ClaimRequest) -> Callable[[], AuditLease] | None:
+        """The lease's items picked and marked leased; what builds it, or None (nothing to lease)."""
         if (req.model_id, req.model_revision) != (self.model_id, self.model_revision):
             raise LeaseRefused(409, "wrong_model")
         if req.dtypes and "bfloat16" not in req.dtypes:
@@ -320,10 +349,11 @@ class AuditCoordinator:
         if AUDIT_PROTOCOL_V3 in req.protocols:
             lease = self._load_test_lease(req.executor_id, now)
             if lease is not None:
-                return lease
+                return lambda: lease
         spans_ok = AUDIT_SPAN_DRAWS in req.protocols     # an older executor never gets an episode's item
+        images_ok = AUDIT_IMAGES in req.protocols        # nor one without the vision tower an item with images
         queued = sorted((i for i in self._items.values() if i["state"] == "queued" and self._open_parts(i)
-                         and (spans_ok or not i.get("episode"))
+                         and (spans_ok or not i.get("episode")) and (images_ok or not i.get("images"))
                          and draw_protocol(i["draw"]) in req.protocols), key=lambda i: i["received_at"])
         if not queued:
             return None
@@ -354,13 +384,17 @@ class AuditCoordinator:
                                   "expires": expires, "claimed": now, "units": tokens}
         self._dirty = True
         wired = {"adapter": {"sha256": adapter, "url": url}} if adapter is not None else {}
-        return AuditLease(protocol=protocol, lease_id=lease_id, model_id=self.model_id,
-                          model_revision=self.model_revision, chunk_tokens=_CHUNK_TOKENS, topk=_TOPK,
-                          expires_at=expires, dtype="bfloat16", items=[
-                              {"tokens": i["tokens"], "prompt_len": i["prompt_len"], "proofs": [], "draw": i["draw"],
-                               **wired, **({"routing": i["routing"]} if i.get("routing") is not None else {})}
-                              if part is None else {**self._part_wire(i, part), **wired}
-                              for i, part in picked])
+        specs = [({"tokens": i["tokens"], "prompt_len": i["prompt_len"], "proofs": [], "draw": i["draw"],
+                   **wired, **({"routing": i["routing"]} if i.get("routing") is not None else {}),
+                   **({"images": i["images"]} if i.get("images") else {})}, None)
+                 if part is None else self._part_spec(i, part, wired) for i, part in picked]
+
+        def build() -> AuditLease:                   # reads only the snapshot and the reveal book (thread-safe)
+            return AuditLease(protocol=protocol, lease_id=lease_id, model_id=self.model_id,
+                              model_revision=self.model_revision, chunk_tokens=_CHUNK_TOKENS, topk=_TOPK,
+                              expires_at=expires, dtype="bfloat16",
+                              items=[self._with_routing(wire, ref) for wire, ref in specs])
+        return build
 
     @staticmethod
     def _open_parts(item: dict) -> list:
@@ -369,22 +403,34 @@ class AuditCoordinator:
             return [None]
         return [k for k, p in enumerate(item["parts"] or ()) if p["state"] == "queued"]
 
-    def _part_wire(self, item: dict, k: int) -> dict:
-        """One part of an episode as a lease item: the tokens to its last turn, its spans and their draws."""
-        from reliquary.moe.routing import encode_routing
-
+    def _part_spec(self, item: dict, k: int, wired: dict) -> tuple[dict, tuple[str, int] | None]:
+        """One part of an episode as a lease item: the tokens to its last turn, its spans and their draws; and
+        its last turn's reveal to add (``_with_routing``): its board job and byte length."""
         part = item["parts"][k]
         spans = [item["spans"][j] for j in part["spans"]]
         wire = {"tokens": item["tokens"][:part["end"]], "prompt_len": item["prompt_len"], "proofs": [],
                 "spans": [[s["start"], s["end"]] for s in spans], "draw": spans[0]["draw"],
-                "span_draws": [s["draw"] for s in spans]}
-        if part.get("routed_by") is not None:            # its last turn's whole reveal, read from the book
-            raw = self.reveals.routing(part["routed_by"], 0) if self.reveals is not None else None
-            if raw is not None and len(raw) == (part["end"] - 1) * item["routing_rb"]:
-                wire["routing"] = encode_routing(bytes(raw))
-            else:                                        # the executor refuses it: an audit error, uncharged
-                logger.error("base market audit: reveal of %s gone; its part goes without routing",
-                             part["routed_by"])
+                "span_draws": [s["draw"] for s in spans], **wired}
+        if item.get("images"):           # the images its prefix shows: one placeholder run each, in order
+            shown = image_runs(wire["tokens"], item["image_pad"])
+            if shown:
+                wire["images"] = item["images"][:shown]
+        if part.get("routed_by") is None:
+            return wire, None
+        return wire, (part["routed_by"], (part["end"] - 1) * item["routing_rb"])
+
+    def _with_routing(self, wire: dict, ref: tuple[str, int] | None) -> dict:
+        """A part's wire with its last turn's whole reveal, read from the book and encoded."""
+        from reliquary.moe.routing import encode_routing
+
+        if ref is None:
+            return wire
+        routed_by, size = ref
+        raw = self.reveals.routing(routed_by, 0) if self.reveals is not None else None
+        if raw is not None and len(raw) == size:
+            return {**wire, "routing": encode_routing(bytes(raw))}
+        # the executor refuses it: an audit error, uncharged
+        logger.error("base market audit: reveal of %s gone; its part goes without routing", routed_by)
         return wire
 
     def _load_test_lease(self, executor_id: str, now: float) -> AuditLease | None:
@@ -667,12 +713,16 @@ class AuditCoordinator:
             item["state"], item["outcome"] = "verdict", {"passed": False, "audited": False, "reason": reason,
                                                          "charge": False}
 
+    def _ready(self, item: dict) -> None:
+        """A card can take the item from now on."""
+        item["state"], item["ready_at"] = "queued", self.clock()
+
     def _to_audit(self, item: dict) -> None:
         if item.get("episode"):
             self._episode_to_audit(item)
             return
         if self.reveals is None or item.get("routing") is not None:
-            item["state"] = "queued"
+            self._ready(item)
             return
         commitment = self.commitment_of(item["board_job"], item["seq"]) if self.commitment_of else None
         if commitment is None:
@@ -727,7 +777,7 @@ class AuditCoordinator:
         groups.append(current)
         item["parts"] = [{"end": spans[g[-1]]["end"], "spans": g, "state": "queued",
                           "routed_by": spans[g[-1]]["board_job"]} for g in groups]
-        item["state"] = "queued"
+        self._ready(item)
 
     def _queue_episode(self, item: dict) -> None:
         """The episode's judged turns in parts of at most ``EPISODE_WINDOW_TOKENS`` new tokens (and
@@ -745,7 +795,7 @@ class AuditCoordinator:
             current.append(k)
         groups.append(current)
         item["parts"] = [{"end": item["spans"][g[-1]]["end"], "spans": g, "state": "queued"} for g in groups]
-        item["state"] = "queued"
+        self._ready(item)
 
     def _reveal_step(self) -> None:
         from reliquary.moe.routing import encode_routing
@@ -766,7 +816,8 @@ class AuditCoordinator:
             self._dirty = True
             routing = self.reveals.routing(item["board_job"], item["seq"]) if state == "revealed" else None
             if routing is not None:
-                item["routing"], item["state"] = encode_routing(routing), "queued"
+                item["routing"] = encode_routing(routing)
+                self._ready(item)
                 self._payloads.put(item)
             else:
                 item["state"], item["outcome"] = "verdict", {"passed": False, "audited": False,
@@ -1024,7 +1075,7 @@ class AuditCoordinator:
         return {"items": len(waiting), "units": float(sum(self._units(i) for i in waiting)),
                 "oldest_s": max((now - i["received_at"] for i in waiting), default=0.0),
                 "card_units": float(sum(self._units(i) for i in ready)),
-                "card_oldest_s": max((now - i["received_at"] for i in ready), default=0.0)}
+                "card_oldest_s": max((now - i.get("ready_at", i["received_at"]) for i in ready), default=0.0)}
 
     @staticmethod
     def _units(item: dict) -> int:
@@ -1060,7 +1111,9 @@ class AuditCoordinator:
                 if payload is None:
                     logger.error("base market audit: item %s has no saved tokens; dropped", item["sid"][:12])
                     continue
-                item["tokens"], item["routing"] = payload
+                item["tokens"], item["routing"], images = payload
+                if images:
+                    item["images"] = images
             self._items[item["sid"]] = item
         self._payloads.flush()
         for item in self._items.values():

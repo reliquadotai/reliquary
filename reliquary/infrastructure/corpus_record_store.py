@@ -64,12 +64,11 @@ def is_turn_pay(verdict: Any) -> bool:
 
 
 class _WithoutTurnPay:
-    """A record store as an episode job's grading rows read it (``eval.grading`` is sealed: it sorts nothing out
-    itself). A market pays each turn of an episode apart, so there:
+    """A record store as an episode job's grading rows read it (``eval.grading`` is sealed: it neither filters nor
+    counts anything itself). A market pays each turn of an episode under its own document, so there:
 
     * a turn pay document reads as an absent verdict;
-    * a passed episode's verdict, which counts 0 tokens, reads with the output tokens of its record: what an order
-      is billed;
+    * a passed episode's verdict holds the tokens its turns generated (stored as 0);
     * a slot played twice (its market was killed before it saved the delivery) is one sample, its first play: the
       others read as voided."""
 
@@ -88,12 +87,14 @@ class _WithoutTurnPay:
 
     async def _episode_verdict(self, job_id: str, submission_id: str) -> Any:
         verdict = await self._records.read_verdict(job_id, submission_id)
-        if not verdict or is_turn_pay(verdict):
+        if is_turn_pay(verdict):
             return None
-        reader = getattr(self._records, "read_submission_meta", None)
-        if reader is None or "turns" not in verdict or not verdict.get("passed") or verdict.get("token_count"):
+        if not verdict or not verdict.get("passed") or verdict.get("token_count"):
             return verdict
-        meta = await reader(job_id, submission_id) or {}
+        reader = getattr(self._records, "read_submission_meta", None) or self._records.read_submission
+        meta = await reader(job_id, submission_id)
+        if meta is None:
+            return verdict
         if meta.get(EPISODE_SLOT) is not None:
             self._slots[submission_id] = meta[EPISODE_SLOT]
         return {**verdict, "token_count": int(meta.get("token_count") or 0)}

@@ -99,13 +99,46 @@ def test_a_drained_job_is_final_and_reads_no_verdict():
     assert counts["drained"] is True and counts["final"] is True and records.verdict_reads == 0
 
 
-def test_an_episode_job_waits_for_its_drain():
-    records = _eval_records()
+def _episode_records(*, market=True, graded="ac", **kw):
+    """``_eval_records`` as an agentic job: its grades, and one turn's pay document (no submission of its own)."""
+    records = _eval_records(**kw)
     records.job = SimpleNamespace(**{k: getattr(records.job, k) for k in (
         "job_id", "prompt_count", "prompt_start", "slots_per_prompt", "prompt_source")},
-        episode=object())
-    counts = asyncio.run(stored_job_counts(records, "j", with_final=True))
-    assert counts["final"] is False
+        episode=object(), market={"base": "m"} if market else None)
+    subs = list(records.verdicts)
+    records.verdicts[SID["d"]] = {"passed": True, "episode": SID["a"]}
+
+    async def list_submission_ids(job_id):
+        return subs
+
+    async def list_grade_ids(job_id):
+        return [SID[k] for k in graded]
+
+    records.list_submission_ids, records.list_grade_ids = list_submission_ids, list_grade_ids
+    return records
+
+
+def _final(records):
+    return asyncio.run(stored_job_counts(records, "j", with_final=True))
+
+
+def test_a_markets_episode_job_is_final_once_judged_and_graded():
+    counts = _final(_episode_records())
+    assert counts["final"] is True and counts["drained"] is False and counts["verdicts"] == 3
+
+
+def test_a_markets_episode_job_waits_for_its_grades():
+    assert _final(_episode_records(graded="a"))["final"] is False
+
+
+def test_a_markets_episode_job_waits_for_its_open_prompts_and_recorded_failures():
+    assert _final(_episode_records(open_prompt=True))["final"] is False
+    assert _final(_episode_records(failed_recorded=False))["final"] is False
+
+
+def test_an_episode_job_off_the_market_waits_for_its_drain():
+    # Its grades may be redone (a quarantined executor).
+    assert _final(_episode_records(market=False))["final"] is False
 
 
 def test_the_settler_reports_verdicts_unsettled_at_boot_to_the_status():

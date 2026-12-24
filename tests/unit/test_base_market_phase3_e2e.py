@@ -483,6 +483,9 @@ def test_agentic_episodes_on_a_base_market_end_to_end(world):
     assert counts["verdicts"] == 5 and counts["unaudited"] == 0
     rows = asyncio.run(EpisodeJobRows.collect(eval_job, without_turn_pay(records), allow_incomplete=False))
     assert rows.samples_by_prompt == {0: 2, 1: 2} and rows.verdicts == 5 and rows.ungraded == 0
+    generated = {sid: sum(t["end"] - t["start"] for t in turns) for sid, turns in turns_of.items()}
+    assert sum(v["token_count"] for _, _, _, v in rows._passing) == sum(
+        n for sid, n in generated.items() if sid != failed) > 0, "billed on what the turns generated"
     exported = {}
 
     class Unrendered(Renderer):                          # the rows need the job's real renderer: counts only here
@@ -543,4 +546,105 @@ def test_agentic_episodes_on_a_base_market_end_to_end(world):
     p, s = subs[failed]["prompt_index"], subs[failed]["cursor"]
     assert src._slot(p, s).refused == {A} and src._slot(p, s).attempts == 2
     assert A in reset and B not in reset, "A's trust ramp was reset by its failure"
+    market.close()
+
+
+# ---- the same order on an image env: images ride on each turn job to a miner that reads them, and to the audit ----
+PAD = 999
+
+
+def _image(k):
+    import base64
+
+    return "data:image/png;base64," + base64.b64encode(f"image {k}".encode()).decode()
+
+
+def _runs(ids):
+    return sum(1 for k, t in enumerate(ids) if t == PAD and (k == 0 or ids[k - 1] != PAD))
+
+
+class ImageRenderer(Renderer):
+    """The task prompt shows an image, each observation another (one placeholder run each). Its ``images`` are its
+    last render's (read by the turn job before any await, as the episode's own renderer would hold them)."""
+
+    _images, image_pad_id = True, PAD
+
+    def __init__(self):
+        self.images = []
+
+    def initial_ids(self, prompt):
+        ids = [10, PAD, PAD, 11, 20 + int(prompt.rstrip(".").split()[-1])]
+        self.images = [_image(0)]
+        return ids
+
+    def next_prompt(self, prompt_ids, completion_ids, observations):
+        ids = [*prompt_ids, *completion_ids, 40, PAD, 41]
+        self.images = [_image(k) for k in range(_runs(ids))]
+        return ids
+
+
+def test_an_image_episodes_turn_jobs_and_audit_carry_its_images(world, monkeypatch):
+    from reliquary.environment import agentic_swe
+    from reliquary.validator.corpus_audit_protocol import AUDIT_IMAGES
+
+    monkeypatch.setattr(agentic_swe, "job_turn_renderer", lambda job, directory: ImageRenderer())
+    market, clock = world.market, world.clock
+    app = build_base_app(market, validator_hotkey="5V", verify=False)
+    leased, audited = [], []
+
+    def scores(lease):
+        out = []
+        for item in lease.items:
+            audited.append((list(item.tokens), list(item.images or ())))
+            out.append({"status": "ok", "chunks": [], "span_draws": [GOOD for _ in item.spans],
+                        "span_routing": [{"cells_over": 0, "cells": 400} for _ in item.spans]})
+        return out
+
+    async def go():
+        http = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://market")
+        text_only, executor = _executor(http), _executor(http)
+        executor._score, executor._images = scores, True
+        text_only._score = lambda lease: pytest.fail("an executor without the vision tower got an image item")
+        miners = Miners(http)
+
+        async def lease(hk, max_jobs=4, images=4):
+            got = await http.post("/rl/tinker/lease", json=_miner(hk, max_jobs=max_jobs, free_tokens=1_000_000,
+                                                                     **({"max_images": images} if images else {})))
+            jobs = got.json()["jobs"]
+            leased.extend(jobs)
+            return jobs
+
+        miners.lease = lease
+        loops = await market.sessions.start()
+        await market.refresh()
+        src = market.orders[JOB].source
+        await miners.ask()
+        market.tick()
+        await market.upkeep_once()
+        await _until(lambda: len(_queued(market, 0)) == 4, "four turn-0 jobs")
+        assert await lease(A, images=0) == [], "a miner whose engine reads no images gets no image job"
+        for turn in range(CALLS + 1):
+            await _until(lambda: len(_queued(market, turn)) == 4, f"four turn-{turn} jobs")
+            assert len(await miners.work(A)) == 4
+        await _until(lambda: src.live() == 0, "every episode played")
+        await market.upkeep_once()
+        await market.upkeep_once()
+        await miners.reveal()
+        await market.upkeep_once()
+        assert not await text_only.step(), "no image item for an executor without AUDIT_IMAGES"
+        while await executor.step():
+            pass
+        await market.upkeep_once()
+        for task in loops:
+            task.cancel()
+        await src.stop()
+        await http.aclose()
+        return src
+
+    src = asyncio.run(go())
+    assert leased and all(len(j["images"]) == _runs(j["prompt_tokens"]) >= 1 for j in leased)
+    assert {len(j["images"]) for j in leased} == {1, 2, 3}, "each turn's prompt shows one image more"
+    assert audited and all(images == [_image(k) for k in range(_runs(tokens))] and images
+                           for tokens, images in audited)
+    assert AUDIT_IMAGES and not market.audit._items, "every episode decided"
     market.close()

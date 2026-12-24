@@ -58,6 +58,7 @@ MAX_REFUSALS = 20            # uncounted refusals in a row that spend a slot (ca
 CAPACITY_REFUSALS = frozenset({"sandbox_capacity", "sandbox_saturated", "open_queue_full", "environment_unserved",
                                "live_cap", "job_live_cap", "prompt_live_cap", "aborted_cap", "open_rate_cap",
                                "open_refused_rate", "session_busy"})
+GATEWAY_HOLD_S = 60.0        # no new episode for this long after a gateway could not open one
 REFUSED_SPEND_S = 6 * 3600.0  # or refused this long since the first of them
 RESTORES_COUNTED = 2         # restores in a row of one slot from which the release counts
 START_BATCH_S = 10.0         # new episodes wait while the pressed queue holds more than this many seconds of work
@@ -106,20 +107,24 @@ def episode_sid(order_id: str, episode_id: str) -> str:
 
 @dataclass
 class Unsettled:
-    """An episode's delivered turns, its last context and the turn job still out (``pending``: its job id, prompt
-    and draw offset), for the audit once that job is settled."""
+    """An episode's delivered turns, its last context and the turn job still out (``pending``: its job id, prompt,
+    draw offset and images), for the audit once that job is settled; ``images``: the last context's."""
     prompt: int
     slot: int
     turns: list = field(default_factory=list)
     sequence: list = field(default_factory=list)
     pending: dict | None = None
+    images: list = field(default_factory=list)
+    image_pad: int | None = None
 
     @classmethod
     def of(cls, gen: MarketGenerate, prompt: int) -> "Unsettled":
         job = gen.pending
         pending = None if job is None else {"job_id": job.job_id, "prompt": [int(t) for t in job.prompt_tokens],
-                                            "draw_offset": int(job.draw_offset)}
-        return cls(prompt, gen.slot, list(gen.turns), list(gen.sequence), pending)
+                                            "draw_offset": int(job.draw_offset),
+                                            **({"images": list(job.images)} if job.images else {})}
+        return cls(prompt, gen.slot, list(gen.turns), list(gen.sequence), pending, list(gen.images),
+                   getattr(gen, "image_pad", None))
 
     def add(self, result) -> None:
         """The pending job's delivery as the next turn."""
@@ -128,16 +133,19 @@ class Unsettled:
         self.sequence = prompt + completion
         self.turns.append(TurnRecord(self.pending["job_id"], result.miner, len(prompt), len(completion),
                                      int(self.pending["draw_offset"]), token_digest(self.sequence)))
+        self.images = list(self.pending.get("images") or ())
         self.pending = None
 
     def doc(self) -> dict:
         return {"prompt": self.prompt, "slot": self.slot, "turns": [list(t) for t in self.turns],
-                "sequence": self.sequence, "pending": self.pending}
+                "sequence": self.sequence, "pending": self.pending,
+                **({"images": self.images, "image_pad": self.image_pad} if self.images else {})}
 
     @classmethod
     def from_doc(cls, doc: Mapping) -> "Unsettled":
         return cls(int(doc["prompt"]), int(doc["slot"]), [TurnRecord(*row) for row in doc.get("turns") or ()],
-                   [int(t) for t in doc.get("sequence") or ()], doc.get("pending"))
+                   [int(t) for t in doc.get("sequence") or ()], doc.get("pending"), list(doc.get("images") or ()),
+                   doc.get("image_pad"))
 
 
 def _refusal(grant) -> str | None:
@@ -145,6 +153,17 @@ def _refusal(grant) -> str | None:
     if getattr(grant, "token", None) is not None:
         return None
     return str(getattr(grant, "reason", None) or grant)
+
+
+def _gateway_fault(exc: Exception) -> bool:
+    """Whether an episode could not open because of its machine (its image gone, no box, unreachable), as when the
+    sandbox provider is down: an attempt the slot does not pay."""
+    status = getattr(exc, "status", None)
+    if isinstance(status, int):
+        return status == 409 or status >= 500
+    import httpx
+
+    return isinstance(exc, httpx.TransportError)
 
 
 class EpisodeSource(OrderSource):
@@ -193,6 +212,10 @@ class EpisodeSource(OrderSource):
     def running(self) -> set[str]:
         """The episodes whose turn jobs the market keeps: running or unsettled."""
         return set(self._running) | set(self._unsettled)
+
+    def quiet(self) -> bool:
+        """And no episode running or unsettled: its delivered turns are still to be judged and paid."""
+        return super().quiet() and not self.running()
 
     def live(self) -> int:
         return len(self._running)
@@ -262,7 +285,9 @@ class EpisodeSource(OrderSource):
         slot.status = SPENT if spend or slot.attempts >= MAX_ATTEMPTS else TODO
 
     def _save(self) -> None:
-        self.market.save_source(self.order_id)
+        # In full: the journal holds the verdicts only, so a market killed before its next full write would play its
+        # delivered episodes again and never hand over the turns of those it was running.
+        self.market.save_source(self.order_id, force=True)
         for episode_id in list(self._stale):      # after the save: a restore never reads a file it still names
             if episode_id not in self._running and episode_id not in self._unsettled:
                 path = self._episode_path(episode_id)
@@ -360,12 +385,12 @@ class EpisodeSource(OrderSource):
             self._hold_until = self.clock() + float(getattr(grant, "retry_after", None) or 10)
             self._release(episode_id, counted=counted, spend=spend)
             return
-        self._refusals.pop((p, s), None)
         holder: dict[str, MarketGenerate] = {}
         adapter = self._adapter()
         nonce = order_nonce(self.job.job_id, p, self.job.seed)
 
         def keep_renderer(renderer) -> None:
+            self._refusals.pop((p, s), None)             # it opened: the slot's refusals in a row end
             gen = holder["gen"] = self._gens[episode_id] = MarketGenerate(
                 self.market, order_id=self.order_id, renderer=renderer, episode_id=episode_id, prompt_index=p,
                 slot=s, nonce=nonce, draw=self.job.draw, max_tokens_per_turn=self.config.max_tokens_per_turn,
@@ -376,13 +401,14 @@ class EpisodeSource(OrderSource):
         async def generate(prompt_ids, bridged_from):
             return await holder["gen"](prompt_ids, bridged_from)
 
-        result, record, state = None, None, None
+        result, record, state, unopened = None, None, None, False
         try:
             runner = self.runner_factory(grant, keep_renderer)
             prompt = self.prompt_of(p) if self.prompt_of is not None else None
             result = await runner.run(token=grant.token, prompt=prompt, generate=generate)
             record = self._record(episode_id, p, s, result, holder.get("gen"), nonce, adapter)
-        except Exception:  # noqa: BLE001 - the episode is not submitted; its turns are kept below
+        except Exception as exc:  # noqa: BLE001 - the episode is not submitted; its turns are kept below
+            unopened = "gen" not in holder and _gateway_fault(exc)
             logger.exception("base market: order %s episode %s failed", self.order_id, episode_id)
         finally:
             transcript = getattr(result, "transcript", None)
@@ -395,7 +421,10 @@ class EpisodeSource(OrderSource):
                 logger.warning("base market: order %s episode %s: its session ended %s, not submitted",
                                self.order_id, episode_id, state)
             gen = holder.get("gen")
-            self._release(episode_id, counted=True)
+            counted, spend = self._refused(p, s, "gateway_unavailable") if unopened else (True, False)
+            if unopened:
+                self._hold_until = self.clock() + GATEWAY_HOLD_S
+            self._release(episode_id, counted=counted, spend=spend)
             if gen is not None:
                 self._keep_unsettled(episode_id, Unsettled.of(gen, p))
                 self.settle()
@@ -446,7 +475,8 @@ class EpisodeSource(OrderSource):
                 "hotkey": self.open_session.hotkey, "received_at": float(self.clock()), "kind": self.job.kind,
                 "spans": [{"start": t.prompt_len, "end": t.prompt_len + t.completion_len, "miner": t.miner,
                            "board_job": t.job_id, "draw_offset": int(t.draw_offset)} for t in placed],
-                "unplaced": unplaced, "unrecorded": True}
+                "unplaced": unplaced, "unrecorded": True,
+                **({"images": list(gen.images), "image_pad": gen.image_pad} if gen.images else {})}
 
     def _record(self, episode_id: str, p: int, s: int, result, gen: MarketGenerate | None, nonce: str,
                 adapter: Adapter | None) -> dict | None:
@@ -492,12 +522,14 @@ class EpisodeSource(OrderSource):
                               "draw_offset": turn.draw_offset, "adapter_sha256": sha}
         trajectory["prompt_tokens"] = list(built.prompt_ids)
         sid = episode_sid(self.order_id, episode_id)
+        images = ({"images": list(gen.images), "image_pad": gen.image_pad} if gen is not None and gen.images
+                  else {})
         return {"schema": RECORD_SCHEMA_V2, "submission_id": sid, "job_id": self.job.job_id,
                 "hotkey": self.open_session.hotkey, "cursor": s, "prompt_index": p, "rendered_prompt": "",
                 "received_at": float(self.clock()), "token_count": sum(e - b for b, e in built.spans),
                 "completions": [trajectory],
                 "market": {"episode_id": episode_id, "index": s, "nonce": nonce, "draw": draw,
-                           "adapter_sha256": sha}}
+                           "adapter_sha256": sha, **images}}
 
     def _deliver(self, episode_id: str, p: int, s: int, record: dict) -> None:
         self._running.pop(episode_id, None)
@@ -541,7 +573,8 @@ class EpisodeSource(OrderSource):
                 "received_at": float(record["received_at"]), "kind": self.job.kind,
                 "spans": [{"start": n + int(t["start"]), "end": n + int(t["end"]), "miner": t["market"]["miner"],
                            "board_job": t["market"]["job_id"], "draw_offset": int(t["market"]["draw_offset"])}
-                          for t in trajectory["turns"]]}
+                          for t in trajectory["turns"]],
+                **({"images": list(m["images"]), "image_pad": m["image_pad"]} if m.get("images") else {})}
 
     def hand_to_audit(self, audit, sid: str, record: Mapping) -> None:
         deliver = getattr(audit, "deliver_episode", None)

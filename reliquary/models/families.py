@@ -92,7 +92,8 @@ FAMILIES: tuple[Family, ...] = (
         # trainer died at step 11 (OOM, 2026-12-20); two hold the experts in halves with room for multi-turn
         # episodes. TP stays 1: TP2 turns on sequence parallel, which the routing stats refuse.
         LoraSpec(("H200",), 1, 32, "reliquary_qwen4", "reliquary_qwen4_disable_thinking", native_targets="attn,mlp",
-                allowed_targets=QWEN4_LORA_TARGETS, gateway_context=32768, ep=2),
+                allowed_targets=QWEN4_LORA_TARGETS, gateway_context=32768, ep=2,
+                vision_provider="miles_plugins.models.qwen3_8_next.model_provider.get_qwen3_8_next_mm_model_provider"),
         stack="qwen4",
         moe_audit=MoeAudit(
             replay=True, draw_floor=0.95, inv_epsilon=0.1, group_size=16, group_threshold=0.0030, top_k=8,
