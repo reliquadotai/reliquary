@@ -372,6 +372,23 @@ def test_capped_exec_stops_reading_past_its_cap_and_ends_the_process():
     assert (code, out, err, truncated) == (3, b"hi\n", b"e\n", False)
 
 
+def test_capped_exec_ends_when_the_pipe_was_full_before_the_cap(monkeypatch):
+    """The pipe fills before anyone reads it and stderr closes first, so nothing but stdout's own end tells the
+    exit: left unread, the call never came back."""
+    start = asyncio.create_subprocess_exec
+
+    async def slow_start(*argv, **kwargs):
+        process = await start(*argv, **kwargs)
+        await asyncio.sleep(0.5)
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", slow_start)
+    code, out, err, truncated = asyncio.run(asyncio.wait_for(agentic_replay.capped_exec(
+        [sys.executable, "-c", "import os\nos.close(2)\nwhile True: os.write(1, b'x' * 65536)"],
+        max_bytes=100), 30))
+    assert (code, out, err, truncated) == (-9, b"x" * 100, b"", True)
+
+
 def test_an_observation_is_never_longer_than_a_lease_can_compare(monkeypatch):
     class Loud(_FakeBox):
         async def run(self, argv, env):
