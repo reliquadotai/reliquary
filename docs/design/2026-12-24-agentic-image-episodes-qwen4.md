@@ -98,7 +98,7 @@ envhub `admin.py` vision refusal follows `family.vision` (no change once the fam
 
 ## Status (2026-12-24)
 
-Done on branches (local commits, not pushed): A (reliquary-sandbox-client feat/qwen4-images 3490b0b), B1-B6
+Done: A (reliquary-sandbox-client #7, merged 492a0b3), B1-B6
 (feat/image-prompts), the audit env's torchvision, and an image variant of the phase 3 market e2e test.
 
 GPU gate on the branches' code (3-turn image episodes, the miner's engine, the audit executor with the vision tower,

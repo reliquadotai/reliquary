@@ -22,7 +22,7 @@ from typing import Any
 
 MODULE_FAMILY_DIGESTS = {"qwen4": "1aace6946605d905dacdd028737ffbc996fa4807fd8beb4df0e1fc68541b9f4e"}
 """native@1 digests of the families the harness renders with its own module, served beside
-``agentic_swe.NATIVE_DIGESTS`` (reliquary-sandbox-client 3490b0b: qwen4 reads images)."""
+``agentic_swe.NATIVE_DIGESTS`` (reliquary-sandbox-client 492a0b3: qwen4 reads images)."""
 PREVIOUS_MODULE_FAMILY_DIGESTS = {"qwen4": ("d0b85bac02d4c8efa2df06d9cd3f42515b0648e1dc46658f73f9ef9e4bd9f45b",)}
 """Earlier native@1 digests still served, newest first: 60488cf's qwen4 (text only). A text episode renders the same
 ids under both (only image parts changed), and no image env was ever served on qwen4, so a job pinned there keeps

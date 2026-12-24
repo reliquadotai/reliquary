@@ -14,7 +14,7 @@ from collections.abc import Mapping
 SANDBOX_DISTRIBUTION = "reliquary-sandbox"
 # The reliquary-sandbox commit this build verifies and drives. A job's contract pins
 # its own (`episode.sandbox.sandbox_commit`); both must agree.
-SANDBOX_COMMIT = "3490b0b2a1771431b9f9acc6607ffb4d0b4ac457"  # 60488cf + the qwen4 family reads images
+SANDBOX_COMMIT = "492a0b3a7899ac76cd9d52a65fe17ff941c6e8ad"  # 60488cf + the qwen4 family reads images
 
 # The gateway (reliquary-sandbox-gateway, private) the tests run as a local gateway: it depends on the client at
 # SANDBOX_COMMIT. Never a dependency of a miner or a validator.

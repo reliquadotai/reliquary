@@ -148,9 +148,9 @@ def test_jobs_pinned_before_the_qwen4_renderer_keep_running(monkeypatch):
 
 
 def test_jobs_pinned_before_qwen4_read_images_keep_running(monkeypatch):
-    """3490b0b only changes the qwen4 renderer (image parts; no sandbox module moves, the old qwen4 digest is still
+    """492a0b3 only changes the qwen4 renderer (image parts; no sandbox module moves, the old qwen4 digest is still
     served): a job pinning 60488cf keeps running, and an install still at 60488cf is accepted."""
-    assert sandbox.SANDBOX_COMMIT == "3490b0b2a1771431b9f9acc6607ffb4d0b4ac457"
+    assert sandbox.SANDBOX_COMMIT == "492a0b3a7899ac76cd9d52a65fe17ff941c6e8ad"
     before = "60488cfbb056e14e637395f44cda9adc0c78778d"
     assert before in sandbox.COMPATIBLE_SANDBOX_COMMITS
     monkeypatch.setattr(sandbox, "_installed_commit", lambda: sandbox.SANDBOX_COMMIT)
