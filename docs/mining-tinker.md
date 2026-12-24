@@ -52,7 +52,8 @@ Some Qwen4 jobs show images: an agentic env's screenshots or renders, a managed 
 miner with `--max-images 4` to take them: vLLM then reads images (the checkpoint's vision tower, about 1 GB of GPU
 memory) and the lease asks for jobs of at most 4 images. A job's images come with it as data URIs; its token ids hold
 one `<|image_pad|>` run per image, which the miner hands to vLLM with the decoded images. Text jobs run exactly as
-before. Without the option a miner never receives an image job.
+before. Without the option a miner never receives an image job. It needs the container
+`miner-qwen4-sha-a848e2ba9f0d12a337d302404888eca708434793` (24 December 2026) or a later one.
 
 ## Leases
 
