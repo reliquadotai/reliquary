@@ -156,10 +156,12 @@ train them. [Read the vision →](VISION.md)
 
 Set your price in USD per million work units, up to the market's ceiling (0.6
 today). The cheapest offers get work first. From 2026-12-26 00:00 UTC, a miner
-without an offer gets no work.
+without an offer gets no work. Agentic work needs a longer context than the
+default: read the guide first.
 
 ```sh
-reliquary mine-tinker --validator-url https://api.reliqua.ai --validator-hotkey <validator ss58> \
+reliquary mine-tinker --validator-url https://api.reliqua.ai \
+  --validator-hotkey 5H47sFL6bGi3xPLzKpHxFqjBnmRZkQh4gk5jzkCeNXn4wdDa \
   --wallet-name YOUR_WALLET --hotkey YOUR_HOTKEY \
   --base-model Qwen/Qwen4-35B-A3B --usd-per-munits 0.6
 ```

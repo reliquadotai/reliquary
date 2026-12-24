@@ -238,6 +238,32 @@ def test_the_miner_default_names_the_base_with_a_market():
         assert f'typer.Option("{without_market}", "--base-model"' not in source
 
 
+def test_the_miner_command_refuses_a_job_count_the_market_or_its_own_cache_cannot_take():
+    """Before any download: the market refuses every lease past its bound, the miner a cache its jobs can fill."""
+    from typer.testing import CliRunner
+
+    from reliquary.cli.main import app
+    from reliquary.tinker_market.routes import MAX_JOBS_PER_LEASE
+
+    args = ["mine-tinker", "--validator-url", "http://127.0.0.1:9", "--validator-hotkey", "5x"]
+    past = CliRunner().invoke(app, [*args, "--max-jobs", str(MAX_JOBS_PER_LEASE + 1), "--max-adapters-on-disk", "200"])
+    assert past.exit_code == 2 and str(MAX_JOBS_PER_LEASE) in past.output
+    full = CliRunner().invoke(app, [*args, "--max-jobs", str(MAX_JOBS_PER_LEASE)])
+    assert full.exit_code == 2 and "must be above --max-jobs" in full.output
+
+
+def test_the_miner_pages_name_one_validator_address():
+    """A miner signs for this address: a second one in the pages would have every lease of it refused."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    named = [re.findall(r"--validator-hotkey (5[1-9A-HJ-NP-Za-km-z]{47})\b", (root / page).read_text(encoding="utf-8"))
+             for page in ("README.md", "docs/mining-tinker.md")]
+    assert named[0] == named[1] and len(named[0]) == 1
+    assert not re.findall(r"\b5[1-9A-HJ-NP-Za-km-z]{47}\b", (root / "docs/mining.md").read_text(encoding="utf-8"))
+
+
 def test_the_lora_run_defaults_name_qwen35_9b():
     import inspect
 

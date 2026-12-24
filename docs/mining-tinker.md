@@ -2,8 +2,7 @@
 
 A base market serves every order on one open base model: the samples of customers' training runs, their batches and
 their evaluations, with or without a LoRA adapter. Each order becomes jobs that miners lease, generate under the
-forced draw, and submit. Each submitted sequence is verified, a training run's inside the training forward that uses
-it, a batch's or an evaluation's by the subnet's audit, and paid at your own offer.
+forced draw, and submit. Customers' work is paid at your own offer once it is verified: see [Pay](#pay).
 
 - **One base model, many adapters.** You load the base model once; customers' adapters (rank <= 32, a few hundred
   MB each) are downloaded and hot-swapped in the same vLLM batches. No full checkpoint per step.
@@ -22,31 +21,43 @@ it, a batch's or an evaluation's by the subnet's audit, and paid at your own off
 
 ```sh
 reliquary mine-tinker \
-  --validator-url https://api.reliqua.ai --validator-hotkey <validator ss58> \
+  --validator-url https://api.reliqua.ai \
+  --validator-hotkey 5H47sFL6bGi3xPLzKpHxFqjBnmRZkQh4gk5jzkCeNXn4wdDa \
   --wallet-name YOUR_WALLET --hotkey YOUR_HOTKEY \
   --base-model Qwen/Qwen4-35B-A3B --usd-per-munits 0.6
 ```
 
 The miner reads `GET /rl/tasks`, waits until a Tinker market on `--base-model` is open, downloads the model at the
-market's pinned revision, then serves every open market of that model in the same batches. `--rl-task <task>` serves
-one market only. Base model served today: `Qwen/Qwen4-35B-A3B`. `--usd-per-munits` is [your offer](#offers).
+market's pinned revision, then serves every open market of that model in the same batches. Base model served today:
+`Qwen/Qwen4-35B-A3B`. `--usd-per-munits` is [your offer](#offers). `--validator-hotkey` is the subnet owner's
+validator: your requests are signed for it, and with another address every lease is refused (`bad signature`).
+
+**Set `--max-model-len` for the work you want.** It is the longest job you are given, prompt and output together, and
+its default, 16384, leaves agentic work out: one turn can ask for 16,384 output tokens on top of its prompt, and an
+episode goes up to 60,000 tokens. 65536 covers them. vLLM refuses to start when the GPU cannot hold that context: try
+it before you rely on it.
 
 On Qwen3.5 models the miner rewrites each adapter for vLLM as it arrives: the export's `in_proj_q/k/v` LoRAs of a
 GatedDeltaNet layer become one `in_proj_qkv` LoRA with the same product (rank 3r), so it starts vLLM with
 `max_lora_rank` 128 for rank-32 adapters.
 
-Useful options: `--max-loras` (adapters in one batch, default 8), `--max-adapters-on-disk` (LRU cache, default 64),
-`--max-jobs` (jobs held at once, default 32), `--max-model-len` (default 16384: you are given no longer job),
-`--max-num-seqs`, `--gpu-memory-utilization`.
+Useful options: `--max-loras` (adapters in one batch, default 8), `--max-jobs` (jobs held at once, default 32, at
+most 64 and fewer than the next one), `--max-adapters-on-disk` (LRU cache, default 64), `--work-dir` (the adapters, and
+the routings the audit can ask for: keep it across restarts), `--max-num-seqs`, `--gpu-memory-utilization`.
 
 ## Leases
 
-A lease asks for up to `--max-jobs` jobs and names the adapters you already hold: jobs on those come first (no
-download), then the oldest, within the space your GPU has left. A lease lasts 60 s, plus the job's prompt at 2,000
-tokens per second and its `max_tokens` at 8 tokens per second (a 4096-token job: about 9.5 min). A lease not
-submitted in time goes back to the queue and is not offered to you again; there is no other penalty. A miner silent
-for a minute is taken for down, and its leases go back at once. The draw is keyed by the job's nonce, so whoever mines
-a job draws the same tokens.
+A lease asks for up to `--max-jobs` jobs and names the adapters you already hold. It is given training steps first,
+then the orders furthest behind their deadline; among equals, jobs on an adapter you hold (no download), then the
+oldest, within the space your GPU has left. The draw is keyed by the job's nonce, so whoever mines a job draws the
+same tokens.
+
+A lease lasts 60 s, plus the job's prompt at 2,000 tokens per second and its `max_tokens` at 8 tokens per second (a
+4096-token job: about 9.5 min). A lease not submitted in time goes back to the queue and is not offered to you again;
+there is no other penalty. A miner silent for a minute is taken for down, and its leases go back at once.
+
+**Leave the miner running after its last delivery.** The audit or the training run can ask for the routing of a
+sequence you delivered (which experts of the model computed it). One not answered within 10 minutes is not paid.
 
 ## Offers
 
@@ -54,24 +65,37 @@ Your offer is `--usd-per-munits`, in USD per million work units: above 0 and at 
 Qwen4-35B-A3B today.
 
 **From 2026-12-26 00:00 UTC, a miner without an offer gets no work**: its leases answer `no_offer`. Until then it is
-paid the ceiling. Post yours before that date: a first offer can be refused for a while (`probation_full`), and the
-miner sends it again only 10 minutes later.
+paid the ceiling, and no price can refuse it. An offer counts from the moment it is posted, before that date too: a
+miner with one competes, a miner without one does not. Have yours in place by that date.
 
 The miner posts its offer at start and every 10 minutes. An offer lives an hour, and its price can change once every
-10 minutes. Customers' jobs go to the cheapest offers first. When cheaper offers cover the demand, your leases answer
-`not_admitted`. An offer above the ceiling is refused (`over_ceiling`), and so is one in alpha
-(`--ask-alpha-per-mtoken`, the old auction's).
+10 minutes. An offer above the ceiling is refused (`over_ceiling`), and so is one in alpha (`--ask-alpha-per-mtoken`,
+the old auction's). A hotkey with no verified work yet can see its first offer refused for a while
+(`probation_full`): the miner sends it again 10 minutes later.
+
+Customers' jobs go to the cheapest offers first. Your leases answer `not_admitted` in two cases:
+
+- cheaper offers cover the demand: a lower price gets you in;
+- you already hold as much work as the market trusts you with, 1.5 million units at first and 20 % more after each
+  verified delivery: a lower price changes nothing.
 
 A work unit is one output token, times 1 when the whole sequence (prompt and output) is at most 8,192 tokens, 2.05 up
 to 32,768, 3.06 up to 65,536 and 5.45 beyond, plus 0.076 for each prompt token to compute.
 
 `GET /rl/<task>/auction` shows the ceiling, the number of offers and the number admitted.
 
+When no customer job waits, the market gives you the subnet's base task. It has no price: it is paid through the
+chain's weights, from the fixed share of the miners' emission (10 %, split by verified output tokens, customers' jobs
+included). You can get it while your offer is not admitted, but it needs a live offer too from the date above.
+
 ## Pay
 
-A verified sequence is paid its work units at the offer you had when you leased it. A refused one is unpaid, and a
-hotkey with confirmed failures becomes suspect, then banned. What a UTC day earns is sent two days later:
-[Payouts at J+2](miner-payouts.md).
+A verified sequence of a customer's order is paid its work units at the offer you had when you leased it. What a UTC
+day earns is sent two days later: [Payouts at J+2](miner-payouts.md).
 
-A training run's sequence is verified when the run trains on it: one it never uses (for example in a group whose
-rewards are all equal, which RL loops drop) is not paid today.
+- **Training runs.** A sequence is verified when the run trains on it. One it never uses (for example in a group whose
+  rewards are all equal, which RL loops drop) is not paid today.
+- **Batches and evaluations.** Until 20 of your sequences have passed the audit, all are audited. Then one in five is
+  drawn at random, and the others are paid after 10 minutes. A confirmed failure also cancels the pay of everything
+  you delivered before it that is not settled yet, and your work is audited in full for the next 24 hours. Three
+  failures in 7 days ban the hotkey for 7 days.

@@ -142,6 +142,7 @@ def test_verified_work_opens_the_first_offer_while_probation_is_closed():
     a.trust.verified("refused")
     a.trust.failed("refused")
     assert a.post("refused", 0.1) == "probation_full"
+    assert "refused" not in a.trust.snapshot()               # restored under a lower start, it is not proven either
 
 
 def test_a_silent_miner_does_not_cover_demand():
