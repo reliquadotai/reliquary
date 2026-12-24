@@ -50,8 +50,8 @@ MINER_SILENT_S = 60.0          # a heartbeating miner silent this long is down: 
 CLASSES = ("pressed", "elastic", "background")
 DOWNTIME_GAP_S = 30.0          # a longer silence of the market's upkeep is our downtime
 GATEWAY_QUIET_S = 180.0        # three of the gateway pod's config reads (gateway_pod.KEEPALIVE_S)
-# A job's expected output length: this quantile of the lengths delivered for its order (else its class), as a
-# fraction of max_tokens, once EXPECTED_MIN_SEEN are known; the last EXPECTED_KEEP are kept.
+# A job's expected output length: this quantile of the lengths delivered for its order, or their mean when it is
+# higher, as a fraction of max_tokens, once EXPECTED_MIN_SEEN are known; the last EXPECTED_KEEP are kept.
 EXPECTED_QUANTILE, EXPECTED_MIN_SEEN, EXPECTED_KEEP = 0.75, 32, 512
 
 
@@ -190,8 +190,8 @@ class JobBoard:
         self._gateway_seen: float | None = None
         self.pricing = None                   # pricing.TinkerPricing, set by the market (None: no auction)
         self.refusal: str | None = None
-        self._lengths: dict[tuple[str, str], deque] = {}      # (order or class) -> delivered length / max_tokens
-        self._quantile: dict[tuple[str, str], float] = {}
+        self._lengths: dict[str, deque] = {}                  # order -> delivered length / max_tokens
+        self._expected: dict[str, float] = {}
         if store is not None:
             jobs, results, failed = store.load()
             for job in jobs:
@@ -203,20 +203,21 @@ class JobBoard:
             if any(j.leased_by is None for j in self._jobs.values()):
                 self._new_job.set()
 
-    def _length_ratio(self, key: tuple[str, str]) -> float | None:
-        if key not in self._quantile:
-            seen = self._lengths.get(key)
+    def _length_ratio(self, order: str) -> float | None:
+        if order not in self._expected:
+            seen = self._lengths.get(order)
             if seen is None or len(seen) < EXPECTED_MIN_SEEN:
                 return None
             ordered = sorted(seen)
-            self._quantile[key] = ordered[min(len(ordered) - 1, int(EXPECTED_QUANTILE * len(ordered)))]
-        return self._quantile[key]
+            # Under a quarter of long sequences the quantile is a short length, while they hold most of the tokens.
+            self._expected[order] = max(ordered[min(len(ordered) - 1, int(EXPECTED_QUANTILE * len(ordered)))],
+                                        sum(ordered) / len(ordered))
+        return self._expected[order]
 
     def expected_tokens(self, job: SampleJob) -> int:
-        """Output tokens a sequence of ``job`` is expected to take: ``max_tokens`` until lengths are known."""
-        ratio = self._length_ratio(("order", job.order_id)) if job.order_id else None
-        if ratio is None:
-            ratio = self._length_ratio(("class", job.job_class))
+        """Output tokens a sequence of ``job`` is expected to take: ``max_tokens`` until its own order's lengths are
+        known (another order's say nothing about it)."""
+        ratio = self._length_ratio(job.order_id)
         if ratio is None:
             return job.max_tokens
         return max(1, min(job.max_tokens, math.ceil(ratio * job.max_tokens)))
@@ -234,10 +235,9 @@ class JobBoard:
         return expected_units(self.factors, p, n, job.num_samples, p)
 
     def _note_lengths(self, job: SampleJob, sequences: Sequence[dict]) -> None:
-        ratios = [len(seq["tokens"]) / job.max_tokens for seq in sequences]
-        for key in ((("order", job.order_id),) if job.order_id else ()) + (("class", job.job_class),):
-            self._lengths.setdefault(key, deque(maxlen=EXPECTED_KEEP)).extend(ratios)
-            self._quantile.pop(key, None)
+        self._lengths.setdefault(job.order_id, deque(maxlen=EXPECTED_KEEP)).extend(
+            len(seq["tokens"]) / job.max_tokens for seq in sequences)
+        self._expected.pop(job.order_id, None)
 
     def _save(self, *jobs: SampleJob) -> None:
         if self._store is not None:
@@ -429,8 +429,11 @@ class JobBoard:
                     refused[job.job_class] = why
                     continue
                 client = True
-            if room is not None:      # at the expected length: most sequences stop well before max_tokens
-                need = len(job.prompt_tokens) + self.expected_tokens(job) * job.num_samples
+            if room is not None:
+                # At the expected length: most sequences stop well before max_tokens. The base task counts at
+                # max_tokens, so that it leaves space on the card for customers' work.
+                each = job.max_tokens if job.job_class == "background" else self.expected_tokens(job)
+                need = len(job.prompt_tokens) + each * job.num_samples
                 if need > room and not (idle and not out):     # an idle miner takes a job bigger than its space
                     continue
             elif out and samples + job.num_samples > LEASE_MAX_SAMPLES:

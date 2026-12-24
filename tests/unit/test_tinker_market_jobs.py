@@ -451,17 +451,46 @@ def test_free_tokens_counts_the_expected_length_once_lengths_are_known():
         "the lease keeps max_tokens' time"
 
 
-def test_expected_length_is_per_order_then_per_class():
+def _deliver_lengths(board, order, lengths, *, max_tokens=100):
+    for i, n in enumerate(lengths):
+        job = _sized(f"{order}{i}", 5, max_tokens)
+        job.order_id = order
+        board.submit(job)
+        board.lease("m1", max_jobs=1, free_tokens=100_000)
+        board.submit_result("m1", job.job_id, _seqs(1, tokens=(7,) * n))
+
+
+def _of(board, order, job_id="next", *, max_tokens=1_000, job_class="pressed"):
+    job = _sized(job_id, 5, max_tokens)
+    job.order_id, job.job_class = order, job_class
+    board.submit(job)
+    return job
+
+
+def test_an_expected_length_comes_from_the_orders_own_deliveries():
     from reliquary.tinker_market.jobs import EXPECTED_MIN_SEEN
 
     board, _ = _board()
-    for i in range(EXPECTED_MIN_SEEN):
-        job = _sized(f"d{i}", 5, 100)
-        job.order_id = "short"
-        board.submit(job)
-        board.lease("m1", max_jobs=1, free_tokens=100_000)
-        board.submit_result("m1", f"d{i}", _seqs(1, tokens=(1, 2, 3, 4, 5)))
-    other = _sized("other", 5, 1_000)
-    other.order_id = "unseen"
-    board.submit(other)
-    assert board.expected_tokens(other) == 50, "an unseen order: its class's ratio (5 of 100)"
+    _deliver_lengths(board, "short", [5] * EXPECTED_MIN_SEEN)
+    assert board.expected_tokens(_of(board, "short", "a")) == 50
+    assert board.expected_tokens(_of(board, "long", "b")) == 1_000, "another order's lengths say nothing about it"
+
+
+def test_a_few_long_sequences_raise_the_expected_length():
+    board, _ = _board()
+    _deliver_lengths(board, "o", [25] * 80 + [100] * 20)    # the quantile is 25 %, the mean 40 %
+    assert board.expected_tokens(_of(board, "o")) == 400
+
+
+def test_the_base_task_leaves_room_for_customers_work():
+    from reliquary.tinker_market.jobs import EXPECTED_MIN_SEEN
+
+    board, _ = _board()
+    board.submit(_sized("held", 5, 10))
+    board.lease("m1", max_jobs=1, free_tokens=100_000)      # not idle: its space is checked
+    for order in ("base", "client"):
+        _deliver_lengths(board, order, [5] * EXPECTED_MIN_SEEN)
+    _of(board, "base", "b", job_class="background")
+    assert board.lease("m1", max_jobs=1, free_tokens=900) == [], "at max_tokens, whatever its lengths"
+    _of(board, "client", "c")
+    assert [j["job_id"] for j in board.lease("m1", max_jobs=1, free_tokens=900)] == ["c"]

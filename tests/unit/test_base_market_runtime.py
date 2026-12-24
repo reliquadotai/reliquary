@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import deque
 
 from fastapi.testclient import TestClient
 
@@ -760,3 +761,27 @@ def test_a_declared_space_never_lifts_the_measured_capacity(tmp_path):
     m.board.note_gateway()                                 # the gateway is up: the expiries are the miner's
     m.board.sweep()
     assert len(m.admission.trust._lapses["5Hog"]) == 3, "each lease it let expire is counted"
+
+
+def test_a_miner_without_an_offer_keeps_its_room_through_a_pause(tmp_path):
+    from reliquary.base_market.trust import TrustRamp
+
+    clock = Clock()
+    m = _market(tmp_path, {"o1": _task("o1")}, clock=clock, mode="on")
+    m.compat_until = clock.t + 10_000
+    m.admission.trust = TrustRamp(start_units=10.0)
+    for _ in range(200):
+        m.admission.trust.verified("5Miner")
+    c = _client(m)
+    m._rates["5Miner"] = deque([(clock.t, 3_000.0)])        # 10 units/s, measured
+    for k in range(40):
+        c.post("/rl/trainer/tinker/jobs", json=_job(f"j{k}"), headers=_gw("o1"))
+
+    def ask():
+        return len(c.post("/rl/tinker/lease", json=_miner(max_jobs=8, free_tokens=10**9)).json()["jobs"])
+
+    assert ask() == 8
+    clock.t += 400                                          # an engine restart: nothing delivered for 400 s
+    m.board.note_contact("5Miner", heartbeat=True)
+    assert m.measured_rate("5Miner") == 0
+    assert ask() == 8, "more than the 3 jobs the start holds"
