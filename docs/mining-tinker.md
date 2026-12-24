@@ -24,7 +24,7 @@ reliquary mine-tinker \
   --validator-url https://api.reliqua.ai \
   --validator-hotkey 5H47sFL6bGi3xPLzKpHxFqjBnmRZkQh4gk5jzkCeNXn4wdDa \
   --wallet-name YOUR_WALLET --hotkey YOUR_HOTKEY \
-  --base-model Qwen/Qwen4-35B-A3B --usd-per-munits 0.6
+  --base-model Qwen/Qwen4-35B-A3B --usd-per-munits 0.6 --max-model-len 65536
 ```
 
 The miner reads `GET /rl/tasks`, waits until a Tinker market on `--base-model` is open, downloads the model at the
@@ -32,10 +32,11 @@ market's pinned revision, then serves every open market of that model in the sam
 `Qwen/Qwen4-35B-A3B`. `--usd-per-munits` is [your offer](#offers). `--validator-hotkey` is the subnet owner's
 validator: your requests are signed for it, and with another address every lease is refused (`bad signature`).
 
-**Set `--max-model-len` for the work you want.** It is the longest job you are given, prompt and output together, and
-its default, 16384, leaves agentic work out: one turn can ask for 16,384 output tokens on top of its prompt, and an
-episode goes up to 60,000 tokens. 65536 covers them. vLLM refuses to start when the GPU cannot hold that context: try
-it before you rely on it.
+**Keep `--max-model-len` at 65536.** It is the longest job you are given, prompt and output together. Its default,
+16384, leaves out the base task (16,384 output tokens on top of its prompt) and agentic work (an episode goes up to
+60,000 tokens), and nothing tells you: your leases come back empty. If vLLM refuses to start because the context does
+not fit your GPU, raise `--gpu-memory-utilization` first, then lower the length; the base task alone needs a few
+thousand tokens above 16384.
 
 On Qwen3.5 models the miner rewrites each adapter for vLLM as it arrives: the export's `in_proj_q/k/v` LoRAs of a
 GatedDeltaNet layer become one `in_proj_qkv` LoRA with the same product (rank 3r), so it starts vLLM with
@@ -57,7 +58,9 @@ A lease lasts 60 s, plus the job's prompt at 2,000 tokens per second and its `ma
 there is no other penalty. A miner silent for a minute is taken for down, and its leases go back at once.
 
 **Leave the miner running after its last delivery.** The audit or the training run can ask for the routing of a
-sequence you delivered (which experts of the model computed it). One not answered within 10 minutes is not paid.
+sequence you delivered (which experts of the model computed it), up to 4 hours later. One not answered within
+10 minutes is not paid. Two unanswered among your last 16 requests can also count as a confirmed failure, with all
+that it costs (see [Pay](#pay)): do not stop your GPU right after a burst.
 
 ## Offers
 
@@ -73,11 +76,13 @@ The miner posts its offer at start and every 10 minutes. An offer lives an hour,
 the old auction's). A hotkey with no verified work yet can see its first offer refused for a while
 (`probation_full`): the miner sends it again 10 minutes later.
 
-Customers' jobs go to the cheapest offers first. Your leases answer `not_admitted` in two cases:
+Customers' jobs go to the cheapest offers first. Your leases answer `not_admitted` in three cases:
 
 - cheaper offers cover the demand: a lower price gets you in;
 - you already hold as much work as the market trusts you with, 1.5 million units at first and 20 % more after each
-  verified delivery: a lower price changes nothing.
+  verified delivery: a lower price changes nothing;
+- customers' work has just come back after a quiet time (your log says `cutoff None`): the market counts its demand
+  every 30 seconds, so it clears by itself. Do not change your price.
 
 A work unit is one output token, times 1 when the whole sequence (prompt and output) is at most 8,192 tokens, 2.05 up
 to 32,768, 3.06 up to 65,536 and 5.45 beyond, plus 0.076 for each prompt token to compute.
@@ -85,8 +90,9 @@ to 32,768, 3.06 up to 65,536 and 5.45 beyond, plus 0.076 for each prompt token t
 `GET /rl/<task>/auction` shows the ceiling, the number of offers and the number admitted.
 
 When no customer job waits, the market gives you the subnet's base task. It has no price: it is paid through the
-chain's weights, from the fixed share of the miners' emission (10 %, split by verified output tokens, customers' jobs
-included). You can get it while your offer is not admitted, but it needs a live offer too from the date above.
+chain's weights, from the fixed share of the miners' emission. That share is 10 %, split by verified work: output
+tokens for the base task, work units for customers' jobs. You can get the base task while your offer is not admitted,
+but it needs a live offer too from the date above.
 
 ## Pay
 

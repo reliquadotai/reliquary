@@ -3534,7 +3534,8 @@ def mine_tinker(
     gpu_memory_utilization: float = typer.Option(0.85, "--gpu-memory-utilization", help="vLLM's GPU share"),
     max_num_seqs: int = typer.Option(256, "--max-num-seqs", help="vLLM's concurrent sequences"),
     max_model_len: int = typer.Option(16384, "--max-model-len", min=1,
-                                      help="vLLM's context length: you are given no longer job (agentic work: 65536)"),
+                                      help="vLLM's context length: you are given no longer job. 16384 leaves out the base "
+                                           "task and agentic work, 65536 takes both"),
     ask_alpha_per_mtoken: float = typer.Option(
         0.0, "--ask-alpha-per-mtoken", min=0.0,
         help="The old auction's offer, in alpha: a per-base market refuses it, use --usd-per-munits (0: none)"),

@@ -117,7 +117,8 @@ ahead of its block.
   rule will come later.
 - The split reads each period archive's `tokens_by_hotkey`: the passed output
   tokens per hotkey, on every rail (the collector's and the base task's
-  included). An archive without `tokens_by_hotkey` counts nothing.
+  included). A customer's job on a base market counts in work units instead,
+  which weigh a long sequence more. An archive without `tokens_by_hotkey` counts nothing.
 - The tasks are clamped to 1 − `FIXED_SHARE`, and the fixed share itself is
   never clamped. The collector's tier applies to 1 − `FIXED_SHARE` − the
   tasks' total. A period with no tokens burns its share.
