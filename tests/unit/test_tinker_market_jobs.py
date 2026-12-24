@@ -437,17 +437,17 @@ def test_free_tokens_counts_the_expected_length_once_lengths_are_known():
     board, _ = _board()
     board.submit(_sized("held", 5, 10))
     board.lease("m1", max_jobs=1, free_tokens=100_000)      # not idle: its space is checked
-    board.submit(_sized("early", 20, 1_000))
+    board.submit(_sized("early", 20, 500, 2))
     assert board.lease("m1", max_jobs=1, free_tokens=900) == [], "nothing known: max_tokens"
     board.cancel("early")
-    for i in range(EXPECTED_MIN_SEEN):                      # every sequence stops at 100 of 1 000
-        board.submit(_sized(f"d{i}", 20, 1_000))
+    for i in range(EXPECTED_MIN_SEEN):                      # every sequence stops at 50 of 500
+        board.submit(_sized(f"d{i}", 20, 500, 2))
         board.lease("m2", max_jobs=1, free_tokens=100_000)
-        board.submit_result("m2", f"d{i}", _seqs(1, tokens=(7,) * 100))
-    board.submit(_sized("first", 20, 1_000))
-    assert board.expected_tokens(board.job("first")) == 100
+        board.submit_result("m2", f"d{i}", _seqs(2, tokens=(7,) * 50))
+    board.submit(_sized("first", 20, 500, 2))
+    assert board.expected_tokens(board.job("first")) == 50
     assert [j["job_id"] for j in board.lease("m1", max_jobs=1, free_tokens=900)] == ["first"]
-    assert board.job("first").lease_expires - board.job("first").leased_at >= 1_000 / 8.0, \
+    assert board.job("first").lease_expires - board.job("first").leased_at >= 500 / 8.0, \
         "the lease keeps max_tokens' time"
 
 
@@ -460,8 +460,8 @@ def _deliver_lengths(board, order, lengths, *, max_tokens=100):
         board.submit_result("m1", job.job_id, _seqs(1, tokens=(7,) * n))
 
 
-def _of(board, order, job_id="next", *, max_tokens=1_000, job_class="pressed"):
-    job = _sized(job_id, 5, max_tokens)
+def _of(board, order, job_id="next", *, max_tokens=1_000, samples=1, job_class="pressed"):
+    job = _sized(job_id, 5, max_tokens, samples)
     job.order_id, job.job_class = order, job_class
     board.submit(job)
     return job
@@ -476,13 +476,19 @@ def test_an_expected_length_comes_from_the_orders_own_deliveries():
     assert board.expected_tokens(_of(board, "long", "b")) == 1_000, "another order's lengths say nothing about it"
 
 
+def test_the_expected_length_covers_most_sequences():
+    board, _ = _board()
+    _deliver_lengths(board, "o", [10] * 60 + [30] * 40)     # the mean is 18 %, the quantile 30 %
+    assert board.expected_tokens(_of(board, "o")) == 300
+
+
 def test_a_few_long_sequences_raise_the_expected_length():
     board, _ = _board()
     _deliver_lengths(board, "o", [25] * 80 + [100] * 20)    # the quantile is 25 %, the mean 40 %
     assert board.expected_tokens(_of(board, "o")) == 400
 
 
-def test_the_base_task_leaves_room_for_customers_work():
+def test_one_sequence_and_the_base_task_need_the_room_of_max_tokens():
     from reliquary.tinker_market.jobs import EXPECTED_MIN_SEEN
 
     board, _ = _board()
@@ -490,7 +496,8 @@ def test_the_base_task_leaves_room_for_customers_work():
     board.lease("m1", max_jobs=1, free_tokens=100_000)      # not idle: its space is checked
     for order in ("base", "client"):
         _deliver_lengths(board, order, [5] * EXPECTED_MIN_SEEN)
-    _of(board, "base", "b", job_class="background")
-    assert board.lease("m1", max_jobs=1, free_tokens=900) == [], "at max_tokens, whatever its lengths"
-    _of(board, "client", "c")
-    assert [j["job_id"] for j in board.lease("m1", max_jobs=1, free_tokens=900)] == ["c"]
+    _of(board, "base", "b", max_tokens=500, samples=2, job_class="background")
+    _of(board, "client", "one")
+    assert board.lease("m1", max_jobs=1, free_tokens=900) == [], "at max_tokens, whatever the lengths"
+    _of(board, "client", "two", max_tokens=500, samples=2)
+    assert [j["job_id"] for j in board.lease("m1", max_jobs=1, free_tokens=900)] == ["two"]

@@ -52,6 +52,18 @@ def test_all_admitted_when_demand_exceeds_supply():
     assert a.allowance("a") > 0 and a.allowance("b") > 0
 
 
+def test_an_offer_that_delivers_nothing_now_covers_the_starts_rate():
+    a, clock = _adm()
+    for _ in range(50):
+        a.trust.verified("a")
+    a.trust.landed("a", clock.t, leased=1.0, delivered=3.6e6)           # 1,000 units a second over the hour
+    a.post("a", 0.10)
+    a.post("b", 0.20)
+    a.tick(demand_units_s=100.0, measured_units_s={"b": 50.0}, inflight={})
+    assert a.allowance("b") > 0, "a is measured at nothing: 1,000 units / 60 s, short of the demand"
+    assert a.allowance("a") == 4 * 1_000 * 600, "its own room follows its hour"
+
+
 def test_last_admitted_kept_by_hysteresis():
     a, _ = _adm()
     for hk, p in (("a", 0.10), ("b", 0.20)):

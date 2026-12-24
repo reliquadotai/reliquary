@@ -240,11 +240,15 @@ class BaseBoard(JobBoard):
                 out[j.leased_by] = out.get(j.leased_by, 0.0) + self.expected_units(j)
         return out
 
-    def held(self, miner: str, *, background: bool = True) -> float:
-        """Expected units ``miner`` has leased; ``background`` False: client jobs only (what a client allowance
-        bounds)."""
-        return sum(self.expected_units(j) for j in self._jobs.values()
+    def held(self, miner: str, *, background: bool = True, worst: bool = False) -> float:
+        """Expected units ``miner`` has leased (``worst``: at ``max_tokens``); ``background`` False: client jobs only
+        (what a client allowance bounds)."""
+        return sum(j.units if worst else self.expected_units(j) for j in self._jobs.values()
                    if j.leased_by == miner and (background or j.job_class != "background"))
+
+    def _lapse(self, job, now: float) -> None:
+        # Whatever ``outage()`` says: a miner delivers here, not to a gateway, and most orders have none.
+        self.market.admission.trust.lapsed(job.leased_by, now, job.units or 1.0)
 
 
 class BasePricing:
@@ -272,10 +276,9 @@ class BasePricing:
         terms = lease_terms(m.admission, hotkey, compat=compat, **kw)
         if terms is None:
             return "no_offer"
-        held = m.board.held(hotkey, background=False)     # the base task never holds back a client job
         allowed = (m.admission.allowance(hotkey) if m.admission.offer_of(hotkey) is not None
-                   else m.admission.trust.steady_capacity(hotkey, m.measured_rate(hotkey), m.clock()))
-        if held >= allowed:
+                   else m.admission.trust.capacity(hotkey, m.measured_rate(hotkey), m.clock()))
+        if self._full(hotkey, allowed, background=False):     # the base task never holds back a client job
             return "not_admitted"
         return Grant(terms[0], terms[1], compat=m.admission.offer_of(hotkey) is None)
 
@@ -290,10 +293,15 @@ class BasePricing:
         m = self.market
         if self.mode == "on" and m.admission.offer_of(hotkey) is None and not m.clock() < m.compat_until:
             return "no_offer"
-        held = m.board.held(hotkey)
-        if held >= m.admission.trust.steady_capacity(hotkey, m.measured_rate(hotkey), m.clock()):
+        if self._full(hotkey, m.admission.trust.capacity(hotkey, m.measured_rate(hotkey), m.clock()), background=True):
             return "not_admitted"
         return Grant(0.0, 0.0)
+
+    def _full(self, hotkey: str, allowed: float, *, background: bool) -> bool:
+        """Whether it holds ``allowed`` units. Up to the start, jobs count at ``max_tokens``: it has not shown yet that
+        it delivers, and at their expected length the start would cover an order's whole window."""
+        worst = allowed <= self.market.admission.trust.start_units
+        return self.market.board.held(hotkey, background=background, worst=worst) >= allowed
 
     def post_usd(self, hotkey: str, usd_per_munits: float) -> str | None:
         why = self.market.admission.post(hotkey, usd_per_munits)
@@ -314,7 +322,7 @@ class BasePricing:
         pass
 
     def lapsed(self, hotkey: str, price, held_fraction: float = 1.0) -> None:
-        self.market.admission.trust.lapsed(hotkey, self.market.clock())
+        pass                                   # ``BaseBoard._lapse``
 
     def take_debit(self, hotkey: str, value: float) -> float:
         return 0.0
@@ -666,7 +674,7 @@ class BaseMarket:
                             units=units if on else None, order_id=job.order_id)
         total = float(sum(units)) if units is not None else float(sum(counts))
         self._rates.setdefault(result.miner, deque()).append((now, total))
-        self.admission.trust.landed(result.miner, now)
+        self.admission.trust.landed(result.miner, now, job.units or 1.0, total)
         self._served.setdefault(job.order_id, deque()).append((now, total))
         self._delivered_units[job.order_id] = self._delivered_units.get(job.order_id, 0.0) + total
         runtime = self.orders.get(job.order_id) or self.detached.get(job.order_id)

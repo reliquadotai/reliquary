@@ -98,7 +98,7 @@ class Admission:
 
         def rate(hk: str) -> float:
             m = measured_units_s.get(hk)
-            return float(m) if m else self.trust.capacity(hk, 0.0, now) / HORIZON_S
+            return float(m) if m else self.trust.start_units / HORIZON_S
 
         admit_to, keep_to = demand_units_s * (1 + self.margin), demand_units_s * (1 + 2 * self.margin)
         admitted, covered = [], 0.0

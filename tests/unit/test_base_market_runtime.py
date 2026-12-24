@@ -6,6 +6,7 @@ import asyncio
 import time
 from collections import deque
 
+import pytest
 from fastapi.testclient import TestClient
 
 from reliquary.base_market.runtime import CURRENT_ORDER, BaseMarket, OrderRuntime, build_base_app
@@ -757,31 +758,90 @@ def test_a_declared_space_never_lifts_the_measured_capacity(tmp_path):
         c.post("/rl/trainer/tinker/jobs", json=_job(f"j{k}"), headers=_gw("o1"))
     got = c.post("/rl/tinker/lease", json=_miner("5Hog", max_jobs=6, free_tokens=10**9)).json()["jobs"]
     assert len(got) == 3, "4.2 units a job under a start of 10, whatever it declares"
-    clock.t += 3600
-    m.board.note_gateway()                                 # the gateway is up: the expiries are the miner's
+    m.board.note_gateway()
+    clock.t += 3600                                        # the gateway has left: the leases are not its business
     m.board.sweep()
-    assert len(m.admission.trust._lapses["5Hog"]) == 3, "each lease it let expire is counted"
+    assert m.admission.trust._lapsed.total("5Hog", clock.t) == pytest.approx(3 * 4.2), "each lease it let expire counts"
 
 
-def test_a_miner_without_an_offer_keeps_its_room_through_a_pause(tmp_path):
-    from reliquary.base_market.trust import TrustRamp
+class _Fleet:
+    """One order open to miners without an offer. ``miners``: full trust, nothing delivered yet; the start holds
+    2 jobs of 4.2 units (4 tokens at most)."""
 
-    clock = Clock()
-    m = _market(tmp_path, {"o1": _task("o1")}, clock=clock, mode="on")
-    m.compat_until = clock.t + 10_000
-    m.admission.trust = TrustRamp(start_units=10.0)
-    for _ in range(200):
-        m.admission.trust.verified("5Miner")
-    c = _client(m)
-    m._rates["5Miner"] = deque([(clock.t, 3_000.0)])        # 10 units/s, measured
-    for k in range(40):
-        c.post("/rl/trainer/tinker/jobs", json=_job(f"j{k}"), headers=_gw("o1"))
+    def __init__(self, tmp_path, *miners):
+        from reliquary.base_market.trust import TrustRamp
 
-    def ask():
-        return len(c.post("/rl/tinker/lease", json=_miner(max_jobs=8, free_tokens=10**9)).json()["jobs"])
+        self.clock, self.jobs = Clock(), 0
+        self.m = _market(tmp_path, {"o1": _task("o1")}, clock=self.clock, mode="on")
+        self.m.compat_until = self.clock.t + 10**6
+        self.m.admission.trust = TrustRamp(start_units=8.0)
+        for hk in miners:
+            for _ in range(200):
+                self.m.admission.trust.verified(hk)
+        self.c = _client(self.m)
 
-    assert ask() == 8
-    clock.t += 400                                          # an engine restart: nothing delivered for 400 s
-    m.board.note_contact("5Miner", heartbeat=True)
-    assert m.measured_rate("5Miner") == 0
-    assert ask() == 8, "more than the 3 jobs the start holds"
+    def queue(self, n, job_class="pressed"):
+        from reliquary.tinker_market.jobs import SampleJob
+
+        for self.jobs in range(self.jobs + 1, self.jobs + n + 1):
+            self.m.board.submit(SampleJob(f"j{self.jobs}", (1, 2), 1, 4, 1.0, (), None, "cd" * 16),
+                                order="o1", job_class=job_class)
+
+    def ask(self, hk, n=8):
+        return [j["job_id"] for j in self.c.post(
+            "/rl/tinker/lease", json=_miner(hk, max_jobs=n, free_tokens=10**9)).json()["jobs"]]
+
+    def deliver(self, hk, job_ids, tokens=2):
+        seq = [{"tokens": [5] * tokens, "logprobs": [-0.1] * tokens, "stop_reason": "stop"}]
+        for job_id in job_ids:
+            assert self.c.post("/rl/tinker/submit", json=_miner(hk, job_id=job_id, sequences=seq)).json() == {"ok": True}
+
+
+@pytest.mark.parametrize("job_class", ["pressed", "background"])
+def test_a_pause_leaves_a_miner_its_room(tmp_path, job_class):
+    f = _Fleet(tmp_path, "5Miner")
+    for minute in range(60):                                # an hour at 1 unit a second
+        f.m.admission.trust.landed("5Miner", f.clock.t + 60 * minute, 60.0, 60.0)
+    f.clock.t += 60 * 60 + 360
+    f.queue(40, job_class)
+    assert f.m.measured_rate("5Miner") == 0
+    assert len(f.ask("5Miner")) == 8, "more than the 2 jobs of the start"
+    f.m.admission.post("5Miner", 0.20)
+    f.m.tick()
+    assert f.m.admission.allowance("5Miner") > 1_000, "its first offer keeps it too"
+
+
+def test_the_start_holds_jobs_at_their_longest(tmp_path):
+    from reliquary.tinker_market.jobs import EXPECTED_MIN_SEEN
+
+    f = _Fleet(tmp_path, "5Proven", "5Idle")
+    f.queue(EXPECTED_MIN_SEEN + 40)
+    while f.jobs - f.m.board.demand() < EXPECTED_MIN_SEEN:
+        f.deliver("5Proven", f.ask("5Proven"), tokens=1)    # the order's sequences stop at 1 token of 4
+    assert len(f.ask("5Idle")) == 2, "nothing delivered yet: 4.2 units a job, not the 1.2 expected"
+    f.m.admission.trust.capacity = lambda hk, rate, now=None: 16.0      # its deliveries allow more than the start
+    assert len(f.ask("5Proven", 30)) == 14, "1.2 each"
+
+
+def test_what_a_miner_holds_takes_nothing_from_another(tmp_path):
+    f = _Fleet(tmp_path, "5Big", "5Small")
+    f.m._rates["5Big"] = deque([(f.clock.t, 3_000.0)])
+    f.queue(40)
+    assert len(f.ask("5Big", 30)) == 30
+    assert len(f.ask("5Small")) == 2
+
+
+def test_a_lease_lost_now_and_then_leaves_the_multiple_whole(tmp_path):
+    f = _Fleet(tmp_path, "5Miner")
+    f.m._rates["5Miner"] = deque([(f.clock.t, 3_000.0)])
+    f.queue(20)
+    held = f.ask("5Miner", 20)
+    f.deliver("5Miner", held[1:])
+    f.clock.t += 3_600
+    f.m.board.sweep()                                       # one lease of 20 lapsed
+    f.m._rates["5Miner"] = deque([(f.clock.t, 3_000.0)])    # 10 units a second
+    f.m.admission.post("5Miner", 0.20)
+    f.m.board.note_contact("5Miner")
+    f.queue(1)
+    f.m.tick()
+    assert f.m.admission.allowance("5Miner") == 4 * 10.0 * 600, "5 % of the work it leased within the hour"

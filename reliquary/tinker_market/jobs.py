@@ -430,9 +430,11 @@ class JobBoard:
                     continue
                 client = True
             if room is not None:
-                # At the expected length: most sequences stop well before max_tokens. The base task counts at
-                # max_tokens, so that it leaves space on the card for customers' work.
-                each = job.max_tokens if job.job_class == "background" else self.expected_tokens(job)
+                # Several sequences count at their expected length: most stop well before max_tokens. One alone counts at
+                # max_tokens, so that a long one waits for a card with the space; so does the base task, which leaves
+                # space on the card for customers' work.
+                longest = job.num_samples == 1 or job.job_class == "background"
+                each = job.max_tokens if longest else self.expected_tokens(job)
                 need = len(job.prompt_tokens) + each * job.num_samples
                 if need > room and not (idle and not out):     # an idle miner takes a job bigger than its space
                     continue
@@ -550,6 +552,11 @@ class JobBoard:
         return found
 
     # ---- upkeep ---------------------------------------------------------------------------------------------
+    def _lapse(self, job: SampleJob, now: float) -> None:
+        """A lease its miner let expire."""
+        if self.pricing is not None and not self.outage(now):
+            self.pricing.lapsed(job.leased_by, job.price)
+
     def sweep(self, now: float | None = None) -> None:
         now = self._clock() if now is None else now
         for job in list(self._jobs.values()):
@@ -562,8 +569,7 @@ class JobBoard:
                     job.attempts = max(0, job.attempts - 1)
                 else:
                     job.refused_by.add(job.leased_by)
-                    if self.pricing is not None and not self.outage(now):
-                        self.pricing.lapsed(job.leased_by, job.price)
+                    self._lapse(job, now)
                 job.leased_by, job.free_expiry = None, False
                 if job.attempts >= self.max_attempts:
                     self._leave(job.job_id, failure="no miner completed the job")
