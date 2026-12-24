@@ -4,25 +4,26 @@ From a task to a specialist that keeps improving. What is live, what comes
 next, and what comes later, with no dates until we are sure to hold them.
 Shipped milestones move to the bottom.
 
-Last updated: 2026-12-22.
+Last updated: 2026-12-24.
 
 ## At a glance
 
 | Live | Next | Later |
 | --- | --- | --- |
-| Train a specialist with RL on Qwen4, agentic tasks included | An environment engine on the network | Close the loop: self-improving agents that learn from their own production runs |
+| Train a specialist with RL on Qwen4 | An environment engine on the network | Close the loop: self-improving agents that learn from their own production runs |
 | Bring your own environments and graders | A real-time API per token, public or private | Confidential training and serving on network GPUs |
 | Batch and evaluations, with your specialist | Builders earn on every call to their specialist | The largest decentralized RL run ever |
-| Every run public by default; private training on request | An open specialist that beats the frontier on its task | |
+| A public page for every run by default; private training on request | An open specialist that beats the frontier on its task | |
+| | Code and agentic tasks from the catalog, in training | |
 
 ## In more detail
 
-**Live.** Managed LoRA RL on Qwen4-35B-A3B, on single-turn, code and agentic
-environments (software engineering, terminal tasks). Bring your own
-environments and graders, or start from the catalog. Use your specialist in
-batch generation and evaluations. Full fine-tuning and your own RL loop
-(Tinker-compatible) are not open yet. Private training is available on
-request.
+**Live.** Managed LoRA RL on Qwen4-35B-A3B: math, science and instruction
+following from the catalog, or your own environments and graders. Use your
+specialist in batch generation and evaluations. The page of a run shows its
+progress, its rewards and its settings; files, environments and weights are not
+published. Full fine-tuning and your own RL loop (Tinker-compatible) are not
+open yet. Private training is available on request.
 
 **Next.**
 - An environment engine on the network: we build our own RL environments,
@@ -34,6 +35,8 @@ request.
   their specialist, and the network serves it.
 - An open specialist that beats a frontier model on a public benchmark, on its
   task.
+- Code and agentic tasks from the catalog in training: software engineering,
+  terminal tasks.
 - More base models for RL, smaller and larger.
 
 **Later.**

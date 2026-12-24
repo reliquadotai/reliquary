@@ -24,15 +24,17 @@ Reliquary removes both.
   so one more specialist costs almost nothing to serve. It can be used per token,
   like any model, and the long tail of tasks becomes worth training for.
 
-Everything is open by default. Every run is public, with its recipe,
-environments, curves and weights, so results can be checked, cited and built on.
-Nobody needs permission to train, to bring a GPU, or to use what gets built.
+Training happens in the open. Every run has a public page by default, with its
+progress, its rewards and its settings, so results can be followed, compared and
+cited. What people bring and what they build stays theirs: files, environments
+and weights are not published. Nobody needs permission to train or to bring a
+GPU.
 
 The network already pays the people who bring GPUs. Next, it pays the people who
 bring models: when others call your specialist, you earn.
 
 That is the frontier we want: the best model for every task, trained in public,
-by anyone, and owned by everyone.
+by anyone.
 
 Built on [Bittensor](https://bittensor.com), subnet 81. See the
 [roadmap](ROADMAP.md) for what ships when.

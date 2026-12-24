@@ -71,9 +71,9 @@ open to everyone.
 | **Builders earn** | When others call your specialist, you earn | Coming soon |
 
 **Why open.** Research compounds when it's shared. Every run on
-Reliquary is public by default: recipe, environments, curves and weights.
-Anyone can check a result, cite it, or start from your specialist. Bringing a GPU needs no
-permission, and neither does training.
+Reliquary has a public page by default: its progress, its rewards and its settings, under a
+pseudonym. Your files, your environments and your weights are not published. Bringing a GPU
+needs no permission, and neither does training.
 [Live network dashboard →](https://www.reliqua.ai/dashboard)
 
 ### Quickstart
