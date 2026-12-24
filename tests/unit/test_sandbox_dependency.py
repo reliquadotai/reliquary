@@ -139,8 +139,19 @@ def test_jobs_pinned_before_the_control_tools_keep_running(monkeypatch):
 def test_jobs_pinned_before_the_qwen4_renderer_keep_running(monkeypatch):
     """60488cf only adds the harness's qwen4 family (no sandbox module, no released digest moves): a job pinning
     745eae3 keeps running, and an install still at 745eae3 is accepted."""
-    assert sandbox.SANDBOX_COMMIT == "60488cfbb056e14e637395f44cda9adc0c78778d"
     before = "745eae37154cbec3d71fa5586e2f078f2c4fb398"
+    assert before in sandbox.COMPATIBLE_SANDBOX_COMMITS
+    monkeypatch.setattr(sandbox, "_installed_commit", lambda: sandbox.SANDBOX_COMMIT)
+    assert sandbox.sandbox_commit_refusal(before) is None
+    monkeypatch.setattr(sandbox, "_installed_commit", lambda: before)
+    assert sandbox.sandbox_commit_refusal(sandbox.SANDBOX_COMMIT) is None
+
+
+def test_jobs_pinned_before_qwen4_read_images_keep_running(monkeypatch):
+    """3490b0b only changes the qwen4 renderer (image parts; no sandbox module moves, the old qwen4 digest is still
+    served): a job pinning 60488cf keeps running, and an install still at 60488cf is accepted."""
+    assert sandbox.SANDBOX_COMMIT == "3490b0b2a1771431b9f9acc6607ffb4d0b4ac457"
+    before = "60488cfbb056e14e637395f44cda9adc0c78778d"
     assert before in sandbox.COMPATIBLE_SANDBOX_COMMITS
     monkeypatch.setattr(sandbox, "_installed_commit", lambda: sandbox.SANDBOX_COMMIT)
     assert sandbox.sandbox_commit_refusal(before) is None

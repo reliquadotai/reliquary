@@ -20,9 +20,13 @@ import threading
 from collections.abc import Callable, Mapping
 from typing import Any
 
-MODULE_FAMILY_DIGESTS = {"qwen4": "d0b85bac02d4c8efa2df06d9cd3f42515b0648e1dc46658f73f9ef9e4bd9f45b"}
+MODULE_FAMILY_DIGESTS = {"qwen4": "1aace6946605d905dacdd028737ffbc996fa4807fd8beb4df0e1fc68541b9f4e"}
 """native@1 digests of the families the harness renders with its own module, served beside
-``agentic_swe.NATIVE_DIGESTS`` (reliquary-sandbox-client 60488cf)."""
+``agentic_swe.NATIVE_DIGESTS`` (reliquary-sandbox-client 3490b0b: qwen4 reads images)."""
+PREVIOUS_MODULE_FAMILY_DIGESTS = {"qwen4": ("d0b85bac02d4c8efa2df06d9cd3f42515b0648e1dc46658f73f9ef9e4bd9f45b",)}
+"""Earlier native@1 digests still served, newest first: 60488cf's qwen4 (text only). A text episode renders the same
+ids under both (only image parts changed), and no image env was ever served on qwen4, so a job pinned there keeps
+running."""
 _AGENTIC_SWE = "reliquary.environment.agentic_swe"
 
 
@@ -37,6 +41,29 @@ def extend_agentic_swe(module) -> None:
     if getattr(module._native_base, "module_families", False):
         return
     legacy = module._native_base
+    served = module._served_digests
+
+    def served_digests(key: str):
+        out = served(key)
+        if out is None or key != module.NATIVE_V1.key:
+            return out
+        previous = tuple(d for family, ds in PREVIOUS_MODULE_FAMILY_DIGESTS.items() if family in module.NATIVE_DIGESTS
+                         for d in ds)
+        return (*out, *(d for d in previous if d not in out))
+
+    module._served_digests = served_digests
+    pinned = module._pinned_family
+
+    @functools.lru_cache(maxsize=64)
+    def pinned_family(harness_id: str, version: str, digest: str):
+        # A previous digest names its family as the current one does: the installed harness knows only the latter.
+        if f"{harness_id}@{version}" == module.NATIVE_V1.key:
+            for family, digests in PREVIOUS_MODULE_FAMILY_DIGESTS.items():
+                if digest in digests and family in module.NATIVE_DIGESTS:
+                    digest = module.NATIVE_DIGESTS[family]
+        return pinned(harness_id, version, digest)
+
+    module._pinned_family = pinned_family
 
     @functools.lru_cache(maxsize=8)
     def native_base(checkpoint_dir: str, family: str):
@@ -225,6 +252,6 @@ def with_episode_entries(document: Mapping[str, Any]) -> dict:
                                      for f in document["families"]]}
 
 
-__all__ = ["MODULE_FAMILY_DIGESTS", "episode_pin_refusal", "episode_renderer_id", "extend_agentic_swe",
+__all__ = ["MODULE_FAMILY_DIGESTS", "PREVIOUS_MODULE_FAMILY_DIGESTS", "episode_pin_refusal", "episode_renderer_id", "extend_agentic_swe",
            "family_episode", "install_agentic_swe_hook", "with_episode_entries", "base_job_turn_renderer", "base_turn_renderer_refusal", "native_env_spec", "renderer_for_checkpoint",
            "turn_renderer_refusal", *_FROM_AGENTIC_SWE]

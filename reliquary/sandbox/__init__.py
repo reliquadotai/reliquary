@@ -14,7 +14,7 @@ from collections.abc import Mapping
 SANDBOX_DISTRIBUTION = "reliquary-sandbox"
 # The reliquary-sandbox commit this build verifies and drives. A job's contract pins
 # its own (`episode.sandbox.sandbox_commit`); both must agree.
-SANDBOX_COMMIT = "60488cfbb056e14e637395f44cda9adc0c78778d"  # 745eae3 + the harness's qwen4 family
+SANDBOX_COMMIT = "3490b0b2a1771431b9f9acc6607ffb4d0b4ac457"  # 60488cf + the qwen4 family reads images
 
 # The gateway (reliquary-sandbox-gateway, private) the tests run as a local gateway: it depends on the client at
 # SANDBOX_COMMIT. Never a dependency of a miner or a validator.
@@ -28,11 +28,13 @@ SANDBOX_GATEWAY_COMMIT = "21a767b0f2d9699590e2bdf7cb95cfae36546218"  # refuses c
 # packages-guarded and Hugging Face on packages). A job pinning one
 # keeps running across the release, and an install still at one is accepted (ad84192: same digests; ff8d1af: its harness digests are
 # `agentic_swe.PREVIOUS_HARNESS_DIGESTS`; 2f5dd21: same digests, its env spec still offering control tools; 745eae3: same
-# sandbox modules, without the harness's qwen4 family). ea5654fe is the last
+# sandbox modules, without the harness's qwen4 family; 60488cf: same sandbox modules, its qwen4 family text only, whose
+# digest `agentic.renderers.PREVIOUS_MODULE_FAMILY_DIGESTS` still serves). ea5654fe is the last
 # commit before the client split: the client's modules at SANDBOX_COMMIT are its modules, plus the gateway
 # runtime's Cathedral fix and the owner lookup of a package two distributions share.
 COMPATIBLE_SANDBOX_COMMITS = frozenset({
     SANDBOX_COMMIT,
+    "60488cfbb056e14e637395f44cda9adc0c78778d",
     "745eae37154cbec3d71fa5586e2f078f2c4fb398",
     "2f5dd21c081d714affcdc90e5e907c4e0e632ddf",
     "ad8419263d3e86c35405000b3e45bb84d5b54c8e",
