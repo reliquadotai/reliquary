@@ -300,7 +300,8 @@ def test_fail_writes_verdict_strikes_and_reissues(tmp_path):
     assert "lease_price" not in v, "a refusal is never paid"
     state = env.records.miner("5Miner")
     assert state["suspect_until"] is not None and state["failure_ids"] == [sids[1]]
-    assert env.trust._level["5Miner"] == env.trust.start_units, "trust ramp reset"
+    assert "5Miner" not in env.trust._level, "trust ramp reset"
+    assert env.trust.allowance("5Miner", 1e12) == env.trust.start_units and not env.trust.proven("5Miner")
     assert env.ledger.has_verdict(job.job_id, 1)
     [again] = env.source.pending_jobs(5)
     assert (again.rollout_start, again.num_samples, again.refused_by) == (1, 1, {"5Miner"})
@@ -743,7 +744,7 @@ def test_failed_span_strikes_its_miner_pays_the_others_and_reruns(tmp_path):
     failed = env.records.miner("5B")
     assert failed["suspect_until"] is not None and len(failed["failure_ids"]) == 1
     assert env.records.miner("5A").get("failure_ids", []) == [] and env.records.miner("5C")["audited_passed"] == 1
-    assert env.trust._level["5B"] == env.trust.start_units
+    assert "5B" not in env.trust._level and env.trust.allowance("5B", 1e12) == env.trust.start_units
     assert ep.calls == [(sid, False, True, ("5B",))], "the slot re-runs with the failing miner refused"
 
 

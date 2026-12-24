@@ -376,6 +376,12 @@ def test_a_new_offer_is_leasable_at_once(tmp_path):
     assert len(c.post("/rl/tinker/lease", json=_miner(max_jobs=1, free_tokens=10_000)).json()["jobs"]) == 1
 
 
+def test_an_offer_in_alpha_is_refused_with_the_option_to_use(tmp_path):
+    m = _market(tmp_path, {"o1": _task("o1")}, mode="on")
+    r = _client(m).post("/rl/tinker/ask", json=_miner(micro_alpha_per_mtoken=400_000, capacity=16))
+    assert r.status_code == 409 and "--usd-per-munits" in r.json()["error"]
+
+
 def test_the_tick_leaves_a_silent_miner_out_of_the_admission(tmp_path):
     from reliquary.tinker_market.jobs import MINER_SILENT_S
 

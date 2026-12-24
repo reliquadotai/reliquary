@@ -133,6 +133,18 @@ def test_probation_slots_per_coldkey():
     assert a.post("c16", 0.1) is None
 
 
+def test_verified_work_opens_the_first_offer_while_probation_is_closed():
+    a, _ = _adm()
+    a.probation_open = lambda: False                         # the audit is late
+    a.trust.verified("worked")                               # served at the ceiling so far, no offer yet
+    assert a.post("worked", 0.1) is None
+    assert a.post("new", 0.1) == "probation_full"
+    a.trust.verified("refused")
+    a.trust.failed("refused")
+    assert a.post("refused", 0.1) == "probation_full"
+    assert "refused" not in a.trust.snapshot()               # restored under a lower start, it is not proven either
+
+
 def test_a_silent_miner_does_not_cover_demand():
     """A cheaper miner gone silent keeps its allowance but no longer keeps a pricier one out."""
     a, _ = _adm()

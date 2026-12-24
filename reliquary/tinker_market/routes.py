@@ -165,8 +165,8 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
 
     @router.post(f"{MINER_PREFIX}/ask")
     async def ask(request: Request):
-        """A hotkey's offer on a market priced by auction (pricing.py): micro-alpha per million verified tokens and
-        the jobs it holds at once. Without one, a hotkey is served at the ceiling until the miners' release."""
+        """A hotkey's offer on a per-base market: micro-USD per million work units. One in alpha per million tokens
+        (the old auction's) is refused with the option to use, which the miner logs."""
         body = await request.json()
         usd = "micro_usd_per_munits" in body
         refused = await miner_error(body, "/tinker/ask", signing.verify_ask_usd if usd else signing.verify_ask)
@@ -186,13 +186,8 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
             if why is not None:
                 return _error(400, why)
             return {"accepted": True, "pricing": pricing.mode, "auction": pricing.view(body["miner_hotkey"])}
-        micro, capacity = body.get("micro_alpha_per_mtoken"), body.get("capacity")
-        if type(micro) is not int or type(capacity) is not int:
-            return _error(400, "micro_alpha_per_mtoken and capacity: integers")
-        why = pricing.auction.post_ask(body["miner_hotkey"], micro / 1e6, capacity)
-        if why is not None:
-            return _error(400, why)
-        return {"accepted": True, "pricing": pricing.mode, "auction": pricing.auction.view(body["miner_hotkey"])}
+        return _error(409, "usd_priced: this market takes offers in USD per million work units "
+                           "(mine-tinker --usd-per-munits)")
 
     @router.post(f"{MINER_PREFIX}/submit")
     async def submit(request: Request):
