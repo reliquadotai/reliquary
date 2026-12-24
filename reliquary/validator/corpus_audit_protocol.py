@@ -15,7 +15,7 @@ from __future__ import annotations
 import math
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 from reliquary.protocol.toploc_wire import MAX_PROOF_B64_CHARS
 
@@ -108,6 +108,14 @@ class AuditItem(_Strict):
     # The images its prompt shows (data URIs, prompt order), one run of the checkpoint's image placeholder each.
     images: list[Annotated[str, Field(max_length=MAX_IMAGE_URI_CHARS, pattern=r"^data:image/")]] | None = Field(
         default=None, min_length=1, max_length=MAX_ITEM_IMAGES)
+
+    @model_serializer(mode="wrap")
+    def _without_null_images(self, handler):
+        # An executor from before images forbids the field: an item without images never carries it.
+        data = handler(self)
+        if data.get("images") is None:
+            data.pop("images", None)
+        return data
 
     @field_validator("adapter")
     @classmethod
