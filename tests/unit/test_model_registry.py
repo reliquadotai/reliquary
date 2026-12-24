@@ -226,14 +226,21 @@ def test_the_launch_catalogue_is_9b_27b_and_qwen4():
     assert offered == {"qwen3.5-9b", "qwen3.8-27b", "qwen4-35b-a3b"}
 
 
-def test_the_defaults_name_qwen35_9b():
+def test_the_miner_default_names_the_base_with_a_market():
+    """Without a market of its base a miner polls for work forever: only Qwen4 has one."""
     import inspect
 
     from reliquary.cli import main as cli
 
     source = inspect.getsource(cli)
-    assert 'typer.Option("Qwen/Qwen3.5-9B", "--base-model"' in source
-    assert 'typer.Option("Qwen/Qwen3-8B", "--base-model"' not in source
+    assert 'typer.Option("Qwen/Qwen4-35B-A3B", "--base-model"' in source
+    for without_market in ("Qwen/Qwen3-8B", "Qwen/Qwen3.5-9B"):
+        assert f'typer.Option("{without_market}", "--base-model"' not in source
+
+
+def test_the_lora_run_defaults_name_qwen35_9b():
+    import inspect
+
     from reliquary.lora_rl import registry_rl
 
     rl_source = inspect.getsource(registry_rl)
