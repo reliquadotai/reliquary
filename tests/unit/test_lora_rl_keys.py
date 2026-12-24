@@ -75,3 +75,9 @@ def test_a_managed_market_without_a_secret_stops_at_start():
     byol = _pay({"mode": "lora"}).task
     assert managed_loop_secret(byol, {}) is None
     assert managed_loop_secret(_pay(None).task, {}) is None
+
+
+def test_config_asks_for_images_only_for_a_managed_order_on_an_image_env():
+    assert _pay({"mode": "lora", "lora": {"environments": [], "vision": True}}).config()["vision"] is True
+    assert "vision" not in _pay({"mode": "lora", "lora": {"environments": []}}).config()
+    assert "vision" not in _pay(None).config()

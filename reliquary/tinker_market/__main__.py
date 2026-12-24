@@ -84,9 +84,13 @@ class Pay:
     def config(self) -> dict:
         """The gateway pod's start (``GET /rl/trainer/tinker/config``)."""
         task = self.task
-        return {"task_id": task.task_id, "model_id": task.model_id, "model_revision": task.model_revision,
-                "max_lora_rank": task.max_lora_rank, "eos_token_id": task.eos_token_id,
-                "api_key_sha256s": self.api_key_sha256s()}
+        config = {"task_id": task.task_id, "model_id": task.model_id, "model_revision": task.model_revision,
+                  "max_lora_rank": task.max_lora_rank, "eos_token_id": task.eos_token_id,
+                  "api_key_sha256s": self.api_key_sha256s()}
+        lora = (task.params.get("training_order") or {}).get("lora")
+        if isinstance(lora, dict) and lora.get("vision"):
+            config["vision"] = True             # a managed order on an image env: the gateway trains images
+        return config
 
     def api_key_sha256s(self) -> list[str]:
         """The keys the market adds to its pod's gateway: a managed order's loop key digest, else none."""
