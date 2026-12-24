@@ -91,9 +91,24 @@ def episode_reward(result) -> float | None:
     return 0.0 if stop == CONTEXT_LENGTH else float(body["reward"])
 
 
+def prompt_images(renderer) -> list[str]:
+    from reliquary.base_market.turns import prompt_images as images
+
+    return images(renderer)
+
+
+def _observation(ids, media):
+    """A prompt event's model input: text tokens, or text and image chunks (``media``: ``[(images, pad id)]``)."""
+    from reliquary.lora_rl.image_inputs import episode_model_input
+
+    images, pad = media[0] if media else ((), None)
+    return episode_model_input(ids, images, pad)
+
+
 class EpisodeBridge:
     """One episode between the cookbook (``start``, ``step``) and the runner (``turn``, from its ``generate``).
-    Events: ``("prompt", ids, stop_ids)`` or ``("done", reward | None)``."""
+    Events: ``("prompt", ids, stop_ids)`` (``("prompt", ids, stop_ids, (images, image_pad_id))`` when the prompt
+    shows images) or ``("done", reward | None)``."""
 
     def __init__(self, play: Callable[[EpisodeBridge], Awaitable[float | None]]) -> None:
         self._play = play
@@ -113,10 +128,13 @@ class EpisodeBridge:
             reward = None
         self._events.put_nowait(("done", reward))
 
-    async def turn(self, prompt_ids, stop) -> tuple[list[int], Any]:
+    async def turn(self, prompt_ids, stop, images=(), image_pad_id: int | None = None) -> tuple[list[int], Any]:
         """The runner asks for a turn: ``(tokens, stop_reason)`` once the cookbook sampled it."""
         self._action = asyncio.get_running_loop().create_future()
-        self._events.put_nowait(("prompt", [int(t) for t in prompt_ids], [int(t) for t in stop]))
+        event = ("prompt", [int(t) for t in prompt_ids], [int(t) for t in stop])
+        if images:
+            event += ((list(images), image_pad_id),)
+        self._events.put_nowait(event)
         return await self._action
 
     async def step(self, tokens, stop_reason) -> tuple:
@@ -228,7 +246,8 @@ class EpisodePlayer:
             if self.max_episode_tokens - len(prompt_ids) < 2:
                 raise self.overlong(f"prompt of {len(prompt_ids)} tokens: no room under the episode's "
                                     f"{self.max_episode_tokens}")
-            tokens, reason = await bridge.turn(prompt_ids, sorted(int(t) for t in renderer.stop_ids))
+            tokens, reason = await bridge.turn(prompt_ids, sorted(int(t) for t in renderer.stop_ids),
+                                               prompt_images(renderer), getattr(renderer, "image_pad_id", None))
             return self.make_turn(renderer, prompt_ids, tokens, reason)
 
         result, refused = None, False
@@ -418,14 +437,14 @@ def agentic_classes():
             event = await self.bridge.start()
             if event[0] != "prompt":
                 raise EpisodeFailed("the episode ended before its first turn")
-            _, ids, self._stop = event
-            return tinker.ModelInput.from_ints(ids), self._stop
+            _, ids, self._stop, *media = event
+            return _observation(ids, media), self._stop
 
         async def step(self, action, *, extra=None):
             event = await self.bridge.step(action, (extra or {}).get("stop_reason"))
             if event[0] == "prompt":
-                _, ids, self._stop = event
-                return StepResult(reward=0.0, episode_done=False, next_observation=tinker.ModelInput.from_ints(ids),
+                _, ids, self._stop, *media = event
+                return StepResult(reward=0.0, episode_done=False, next_observation=_observation(ids, media),
                                   next_stop_condition=self._stop)
             reward = event[1]
             if reward is None:

@@ -66,6 +66,20 @@ def _record(body: dict) -> dict:
     return body
 
 
+# a sample job's images, as the harness bounds an episode's
+MAX_JOB_IMAGES = 64
+
+
+def gateway_job_images(value) -> tuple[str, ...]:
+    """A gateway job's ``images``: base64 data URIs in prompt order (none for a text job)."""
+    if value is None:
+        return ()
+    if not isinstance(value, list) or len(value) > MAX_JOB_IMAGES or not all(
+            isinstance(uri, str) and uri.startswith("data:image/") and ";base64," in uri for uri in value):
+        raise ValueError(f"images: at most {MAX_JOB_IMAGES} base64 data URIs (data:image/...)")
+    return tuple(value)
+
+
 def _error(status: int, message: str) -> JSONResponse:
     return JSONResponse({"error": message}, status_code=status)
 
@@ -122,8 +136,9 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
         if refused is not None:
             return refused
         max_jobs, free, ctx = body.get("max_jobs"), body.get("free_tokens"), body.get("max_context")
-        if any(v is not None and (type(v) is not int or v < 0) for v in (free, ctx)):
-            return _error(400, "free_tokens and max_context: non-negative integers")
+        images = body.get("max_images")
+        if any(v is not None and (type(v) is not int or v < 0) for v in (free, ctx, images)):
+            return _error(400, "free_tokens, max_context and max_images: non-negative integers")
         low = 0 if free is not None else 1             # max_jobs 0 with free_tokens: a heartbeat
         if type(max_jobs) is not int or not low <= max_jobs <= MAX_JOBS_PER_LEASE:
             return _error(400, f"max_jobs in [{low}, {MAX_JOBS_PER_LEASE}]")
@@ -132,7 +147,7 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
         deadline = time.monotonic() + wait_s
         while True:
             jobs = board.lease(body["miner_hotkey"], max_jobs=max_jobs, adapters_held=held, free_tokens=free,
-                               max_context=ctx)
+                               max_context=ctx, max_images=images)
             remaining = deadline - time.monotonic()
             refusal = board.refusal
             detail = getattr(board.pricing, "refusal_detail", None)
@@ -282,7 +297,7 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
                 adapter=None if adapter is None else Adapter(str(adapter["sha256"]), str(adapter["url"]),
                                                              int(adapter.get("rank", 32))),
                 nonce=str(body["nonce"]), routing_mode=body.get("routing"), draw=body.get("draw"),
-                draw_offset=int(body.get("draw_offset") or 0)))
+                draw_offset=int(body.get("draw_offset") or 0), images=gateway_job_images(body.get("images"))))
         except (KeyError, TypeError, ValueError) as error:
             return _error(400, str(error))
         return {"ok": True}

@@ -3544,6 +3544,9 @@ def mine_tinker(
         0.0, "--usd-per-munits", min=0.0,
         help="Your offer: USD per million work units, at most the market's ceiling. Without one, no work (0: none)"),
     max_context: int = typer.Option(0, "--max-context", min=0, help="Longest job context you take (0: max-model-len)"),
+    max_images: int = typer.Option(0, "--max-images", min=0,
+                                   help="Take jobs whose prompts hold up to this many images (image envs; 0: text "
+                                        "jobs only). The engine then loads the checkpoint's processor."),
     log_level: str = typer.Option("INFO", help="Log level"),
 ) -> None:
     """Mine the Tinker markets: sample for customers' LoRA adapters on one base model, every open market of it in
@@ -3615,7 +3618,7 @@ def mine_tinker(
                                      max_lora_rank=vllm_max_lora_rank(
                                          model_dir, max_lora_rank,
                                          published_vllm_form=bool(family and family.lora_published_vllm_form)),
-                                     routing=routing)
+                                     routing=routing, images=max_images)
     miner = TinkerMiner(hotkey=wallet.hotkey.ss58_address, sign=lambda binding: wallet.hotkey.sign(binding).hex(),
                         validator_hotkey=validator_hotkey, generator=generator,
                         cache=AdapterCache(Path(work_dir) / "adapters", max_adapters=max_adapters_on_disk,
@@ -3623,7 +3626,7 @@ def mine_tinker(
                         eos_ids=_model_eos_ids(model_dir), max_jobs=max_jobs,
                         ask_alpha_per_mtoken=ask_alpha_per_mtoken or None, ask_capacity=ask_capacity,
                         routing_shape=shape, spool=spool, ask_usd_per_munits=usd_per_munits or None,
-                        max_context=max_context or max_model_len)
+                        max_context=max_context or max_model_len, max_images=max_images)
     follower = TinkerFollower(miner, validator_url=validator_url, fetch=fetch, model_id=base_model,
                               revision=revision, pinned=rl_task or None)
     logging.info("tinker miner %s on %s@%s via %s", wallet.hotkey.ss58_address, base_model, revision, validator_url)

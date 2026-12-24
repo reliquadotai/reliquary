@@ -249,6 +249,28 @@ def customer_contract_entry(body: CreateTraining, *, task_id: str, cap: float, s
                    profile_sha256=canonical_sha256(contract), env_split=dict(split))
 
 
+# "1": the managed loop's gateways run a Miles build that trains on images (``--tinker-vision``) and the miners'
+# engines read them. Unset: a managed order on an image env is refused.
+LORA_IMAGE_ORDERS_ENV = "RELIQUARY_LORA_IMAGE_ORDERS"
+
+
+def managed_image_refusal(model: str, env: Mapping[str, str] | None = None) -> str | None:
+    """Why a managed LoRA order on ``model`` cannot train on an image env, or None: its harness family reads images,
+    its LoRA spec names a vision provider, and the deployment turned image orders on."""
+    from reliquary.models.registry import family_for_repo
+    from reliquary_harness.families import family_for_model
+
+    harness = family_for_model(model)
+    if harness is None or not harness.vision:
+        return f"image_env_needs_vision_model: this env shows images and {model} does not read them"
+    family = family_for_repo(model)
+    if family is None or family.lora is None or family.lora.vision_provider is None:
+        return f"image_env_unsupported: the managed loop trains no images on {model}"
+    if str((os.environ if env is None else env).get(LORA_IMAGE_ORDERS_ENV, "")).strip() != "1":
+        return "image_env_unsupported: the managed loop does not train on images on this deployment"
+    return None
+
+
 def image_env_refusal(model: str, *, backend: str) -> str | None:
     """Why an RL order on ``model`` (its base model) cannot train on an image env, or None."""
     from reliquary_harness.families import family_for_model
@@ -638,6 +660,7 @@ def lora_mix_check(model: str, environments, training: LoraTraining | None, *, a
     resolved = []
     for env in environments:
         episode = served = None
+        images = False
         if not is_customer_env(env.name):
             served = native_versions.registry_entry(env.name, registry)
             if served is None:
@@ -662,14 +685,21 @@ def lora_mix_check(model: str, environments, training: LoraTraining | None, *, a
                 if runner.get("sandbox") is not True:
                     raise LoraMixRefused("environment_sandbox_unavailable",
                                          f"customer env {env.name!r} plays in sandboxes the loop host cannot open")
+                shown: list[bool] = []
+
+                def image_refusal() -> str | None:
+                    shown.append(True)
+                    return managed_image_refusal(model)
+
                 try:
                     episode = agentic_episode_block(
                         env.name, record, model=model, max_turns=env.max_turns,
                         max_tokens_per_turn=length if cap is None else min(length, cap),
                         customer_source=customer_source, customer_identity=customer_identity,
-                        image_refusal=lambda: "image_env_unsupported: the managed loop does not train on images")
+                        image_refusal=image_refusal)
                 except ValueError as exc:
                     raise LoraMixRefused("environment_not_trainable", str(exc)[:500]) from exc
+                images = bool(shown)
             elif env.max_turns is not None:
                 raise LoraMixRefused("environment_not_single_turn",
                                      f"customer env {env.name!r} is single-turn: it takes no max_turns")
@@ -728,6 +758,8 @@ def lora_mix_check(model: str, environments, training: LoraTraining | None, *, a
                "max_new_tokens": length if cap is None else min(length, cap), "thinking": thinking}
         if episode is not None:
             row.update(max_turns=int(env.max_turns), episode=episode)
+        if images:
+            row["images"] = True
         if served is not None:
             row["version"] = str(served["version"])
         resolved.append(row)
@@ -831,6 +863,8 @@ def lora_entry(body: CreateLora, *, task_prefix: str, price_params: Mapping[str,
         order["lora"] = {"environments": [dict(e) for e in mix["environments"]],
                          "training": body.training.model_dump(mode="json"), "renderer": mix["renderer"],
                          "gateway_url": body.gateway_url}
+        if any(e.get("images") for e in mix["environments"]):
+            order["lora"]["vision"] = True          # its gateway boots the family's vision provider
     rail = {}
     if body.payout_rail is not None:
         from reliquary.shared.task_registry import PAYOUT_RAIL_FROM_PARAM, PAYOUT_RAIL_PARAM

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
+import contextvars
 from collections.abc import Sequence
 from dataclasses import dataclass
 import logging
@@ -17,6 +19,7 @@ import os
 import torch
 
 from reliquary.protocol.profiles import PROOF_SCHEME_TOPLOC, ProofProfile
+from reliquary.shared.modeling import VISION_AUDIT_MARK
 from reliquary.protocol.toploc import MIN_CHUNK_TOKENS, ChunkResult, sequence_verdict, span_chunk_count
 from reliquary.protocol.toploc_proof import verify_chunk_proofs, verify_span_proofs
 
@@ -33,7 +36,23 @@ class AuditOutcome:
 def _decoder(model):
     # The base model returns only the last (normed) hidden state; asking the LM
     # head model for all of them costs ~20 GB at 32k tokens on a 27B model.
+    if getattr(model, VISION_AUDIT_MARK, False) and _VISION.get() is None:
+        return model.model.language_model      # text: the module a text-only load holds
     return model.model if hasattr(model, "model") else model.get_decoder()
+
+
+_VISION: contextvars.ContextVar[dict | None] = contextvars.ContextVar("reliquary_audit_vision", default=None)
+
+
+@contextlib.contextmanager
+def vision(inputs: dict | None):
+    """The one sequence forwarded inside reads ``inputs`` (``shared.vision_inputs``: pixel values, grids,
+    placeholder mask) through the whole multimodal model; None: as text."""
+    token = _VISION.set(inputs)
+    try:
+        yield
+    finally:
+        _VISION.reset(token)
 
 
 def _packed(model) -> bool:
@@ -68,6 +87,15 @@ def batch_completion_hidden_states(
             # On CUDA an out-of-range embedding index kills the device context.
             raise ValueError(f"a token id is outside the vocabulary of {vocabulary}")
     device = next(model.parameters()).device
+    images = _VISION.get()
+    if images is not None:
+        if len(sequences) != 1:
+            raise ValueError("a sequence with images is forwarded alone")
+        (tokens, n), = sequences
+        ids = torch.tensor([list(tokens)], dtype=torch.long, device=device)
+        hidden = _decoder(model)(input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False,
+                                 **images).last_hidden_state
+        return [hidden[0, n - 1: len(tokens) - 1]]
     if _packed(model) and len(sequences) > 1:
         # One unpadded row: flash-attention's varlen path keeps each sequence to itself (positions restart).
         ids = torch.tensor([t for tokens, _ in sequences for t in tokens], dtype=torch.long, device=device)[None]

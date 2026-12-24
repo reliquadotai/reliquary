@@ -68,10 +68,13 @@ class AuditPool:
         self._last_up = -math.inf
         self._progress = clock()                 # the last result, or the last time nothing waited
         self._alerted = -math.inf
+        self._cold_until: float | None = None    # started without a state: the cards seen until then are kept
 
     # ---- what the coordinator reports ------------------------------------------------------------------------
     def seen(self, executor: str) -> None:
         now = self.clock()
+        if self._cold_until == math.inf:
+            self._cold_until = now + SILENT_S
         card = self._cards.setdefault(executor, {"first": now, "last": now, "rate": None})
         card["last"] = now
 
@@ -95,9 +98,12 @@ class AuditPool:
                 "draining": sorted(self._draining)}
 
     def restore(self, state: Mapping | None) -> None:
-        """The state saved before a restart; its cards have ``SILENT_S`` to claim again."""
+        """The state saved before a restart; its cards have ``SILENT_S`` from the first update to claim again.
+        Without one (none, or too old), the target starts at the cards that claim in the first ``SILENT_S``: from the
+        floor, the platform would end the ones above it whatever they hold. ``_shrink`` then lets the surplus go."""
         now = self.clock()
         if not state or not 0 <= now - float(state.get("at", 0.0)) <= RESTORE_MAX_AGE_S:
+            self._cold_until = math.inf
             return
         self.target = min(int(state["target"]), MAX_CARDS)
         self._ema, self._speed = float(state["ema"]), state.get("speed")
@@ -118,6 +124,9 @@ class AuditPool:
 
     def _measure(self, now: float, backlog_units: float, busy: set[str]) -> None:
         """The arrivals and the cards' occupancy since the last update."""
+        if self._last_update is None:            # restored: the market may take minutes to answer its first claim
+            for c in self._cards.values():
+                c["last"] = now
         for e in busy & set(self._cards):        # a card at work on a long lease does not heartbeat
             self._cards[e]["last"] = now
         for e in [e for e, c in self._cards.items() if now - c["last"] > SILENT_S]:      # released or dead
@@ -144,6 +153,10 @@ class AuditPool:
         demand = (self._ema if self._ema > IDLE_UTIL * speed else 0.0) + backlog_units / CLEAR_S
         need = min(max(floor, math.ceil(demand * MARGIN / speed - 1e-9)), max(MAX_CARDS, floor))
         self.target = max(self.target, floor)
+        live = len(self.live())
+        # One card past a floor of 0 is the platform's (an adapter's load test).
+        if self._cold_until is not None and now <= self._cold_until and live > max(floor, 1):
+            self.target = max(self.target, min(live, MAX_CARDS))
         self._grow(now, need, late=oldest_s > LATE_S)
         self._shrink(now, max(floor, math.ceil(demand / (speed * DOWN_UTIL) - 1e-9)))
         stalled = max(0.0, now - self._progress)
