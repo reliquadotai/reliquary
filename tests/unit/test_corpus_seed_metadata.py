@@ -41,6 +41,17 @@ def test_text_that_spells_the_keys_never_counts():
     assert meta["hotkey"] == "5HkAlice"
 
 
+def test_a_market_episodes_metadata_names_its_slot():
+    """``base_market.episodes``: its record's ``market`` names the episode and the slot it played."""
+    market = {"episode_id": "e1", "index": 2, "nonce": "n", "draw": {"kind": "d", "t": 1.0}, "adapter_sha256": None}
+    said = [{"tokens": [1], "text": '"episode_id":"e9","index":9'}]
+    assert record_store.submission_meta(_record(market=market, completions=said)[-4096:])["episode_slot"] == (10, 2)
+    shown = {**market, "image_pad": 7, "images": ["data:image/png;base64,iVBORw0KGgo="]}    # its boxes showed images
+    assert record_store.submission_meta(_record(market=shown)[-4096:])["episode_slot"] == (10, 2)
+    one_turn = {"job_id": "j", "index": 2, "sequence": 0, "nonce": "n"}      # a single-turn market record
+    assert "episode_slot" not in record_store.submission_meta(_record(market=one_turn)[-4096:])
+
+
 def test_a_tail_that_does_not_reach_the_keys_asks_for_the_whole_record():
     body = _record(rendered_prompt="q" * 20_000)
     assert record_store.submission_meta(body[-4096:]) is None
@@ -96,6 +107,8 @@ def test_the_store_reads_a_tail_and_falls_back_to_the_whole_record(monkeypatch, 
     assert meta == {"hotkey": "5HkAlice", "received_at": 1790000123.25, "token_count": 4200}
     assert client.ranges == ranges
     assert asyncio.run(store.read_submission_meta("math-v1", "cd" * 32)) is None
+    client.objects[key] = _record(rendered_prompt=prompt, market={"episode_id": "e1", "index": 2, "nonce": "n"})
+    assert asyncio.run(store.read_submission_meta("math-v1", SID))["episode_slot"] == (10, 2)
 
 
 # -- a 120k backlog: the first verdicts within minutes ------------------------------

@@ -114,7 +114,8 @@ class _GradeRecords:
         if record is None:
             return None
         return {"hotkey": record["hotkey"], "received_at": 1.0, "token_count": 7,
-                "prompt_index": record["prompt_index"]}
+                "prompt_index": record["prompt_index"],
+                **({"episode_slot": (record["prompt_index"], record["slot"])} if "slot" in record else {})}
 
     async def read_settlement(self, job_id):
         return {"settled": list(self.settled), "pending": None}, None
@@ -433,6 +434,47 @@ def test_a_market_episodes_turn_pay_documents_are_not_rows(tmp_path, monkeypatch
     manifest = _grade_job(tmp_path, job, records, subnet)
     assert manifest["complete"] is True and manifest["rows"] == 4
     assert _report(tmp_path)["provenance"]["miner_hotkeys"] == 2
+
+
+def _play(records, sid, prompt, slot, *, reward=1.0, at=1.0):
+    """A passed episode of a per-base market: its verdict counts no token (each turn is paid apart)."""
+    records.submit(sid, prompt, reward=reward, tokens=0)
+    records.subs[sid]["slot"] = slot
+    records.verdicts[sid] |= {"turns": [{"job_id": "j", "miner": "5Miner", "passed": True}], "received_at": at}
+
+
+def test_a_slot_a_market_played_twice_is_one_sample(tmp_path, monkeypatch):
+    """A market killed before it saved a delivered episode plays its slot again: the first play counts, whatever
+    the order of the submission ids, and it never takes the place of the prompt's other sample."""
+    job, rows, subnet = _publish(tmp_path, monkeypatch, "swe")
+    records = _GradeRecords(job, submissions_readable=False)
+    _play(records, "a" * 64, 0, 0, reward=0.0, at=5.0)         # slot 0 again, after the restart
+    _play(records, "b" * 64, 0, 0, reward=1.0, at=2.0)
+    _play(records, "c" * 64, 0, 1, reward=1.0, at=3.0)
+    _play(records, "d" * 64, 1, 0, reward=0.0, at=4.0)
+    _play(records, "e" * 64, 1, 1, reward=0.0, at=4.0)
+    manifest = _grade_job(tmp_path, job, records, subnet)
+    assert manifest["complete"] is True and manifest["rows"] == 4
+    [env] = _report(tmp_path)["envs"].values()
+    assert (env["graded_rows"], env["out_of_range_rows"]) == (4, 0)
+    assert env["pass@1"]["value"] == pytest.approx(0.5)
+    assert _report(tmp_path)["billing"]["completion_tokens"] == 4 * 7
+
+
+def test_two_plays_of_one_slot_do_not_complete_a_prompt(tmp_path, monkeypatch):
+    from reliquary.eval.grading import EpisodeJobRows
+    from reliquary.infrastructure.corpus_record_store import without_turn_pay
+
+    job, rows, _ = _publish(tmp_path, monkeypatch)
+    records = _GradeRecords(job, submissions_readable=False)
+    _play(records, _sid(0, 0), 0, 1, at=2.0)
+    _play(records, _sid(0, 1), 0, 1, at=1.0)
+    _play(records, _sid(1, 0), 1, 0)
+    records.submit(_sid(1, 1), 1, reward=1.0)
+    records.voided.add(_sid(1, 1))                             # quarantined: still left out
+    collected = asyncio.run(EpisodeJobRows.collect(job, without_turn_pay(records), allow_incomplete=False))
+    assert collected.samples_by_prompt == {0: 1, 1: 1}
+    assert [sid for sid, *_ in collected._passing] == [_sid(0, 1), _sid(1, 0)]
 
 
 def test_turn_pay_documents_read_as_absent_verdicts():
