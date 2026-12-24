@@ -490,3 +490,15 @@ def test_a_poller_with_only_reserved_jobs_free_does_not_spin():
     reply = client.post("/rl/tinker/lease", json=_miner(max_jobs=1, wait_s=3)).json()
     assert reply["jobs"] == [] and 2.5 <= time.monotonic() - t0 < 4.5
     assert len(calls) <= 5
+
+
+def test_a_gateway_image_job_reaches_only_a_miner_that_reads_images():
+    client, board, _ = _client()
+    uri = "data:image/png;base64,AAAA"
+    assert client.post("/rl/trainer/tinker/jobs", json=_job() | {"images": [uri]}, headers=AUTH).json() == {"ok": True}
+    assert board.lease("m1", max_jobs=4) == []
+    [leased] = board.lease("m2", max_jobs=4, max_images=1)
+    assert leased["images"] == [uri]
+    for bad in (["https://x/a.png"], "data:image/png;base64,AAAA", [uri] * 65):
+        assert client.post("/rl/trainer/tinker/jobs", json=_job("j9") | {"images": bad},
+                           headers=AUTH).status_code == 400

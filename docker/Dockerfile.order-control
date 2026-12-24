@@ -37,7 +37,7 @@ RUN --mount=type=bind,from=envs,target=/tmp/envs \
 # with its verifiers bridge at SANDBOX_COMMIT, and the env packages at the commit the
 # agentic eval sets pin (record 0's env_package). reliquary-harness comes with the base.
 ARG ENVS=15ad131b473f59f46b62d363bfacf430f4931f39
-ARG SBX=60488cfbb056e14e637395f44cda9adc0c78778d
+ARG SBX=492a0b3a7899ac76cd9d52a65fe17ff941c6e8ad
 ARG SWE_ENV_PACKAGE=reliquary-swe==0.3.0+ge8e1f1ed62a639ae.vfb2
 ARG TERMINAL_ENV_PACKAGE=reliquary-terminal==0.3.1+gcd4df2dcc1aaf175.vfb2
 # Terminal-Bench 2.1 (reliquary-terminal-bench): its own commit of the envs repository.

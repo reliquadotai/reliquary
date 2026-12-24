@@ -24,6 +24,7 @@ from reliquary.models.spec import MarketFactors
 from reliquary.tinker_market.jobs import Adapter, JobResult
 from reliquary.tinker_market.ledger import TinkerLedger
 from reliquary.validator.corpus_audit_protocol import (
+    AUDIT_IMAGES,
     AUDIT_PROTOCOL_V3,
     AUDIT_SPAN_DRAWS,
     AuditLease,
@@ -1374,3 +1375,63 @@ def test_an_items_lateness_starts_when_a_card_can_take_it(tmp_path):
     assert b["oldest_s"] >= 400 and b["card_units"] > 0 and b["card_oldest_s"] == 0.0
     env.clock.t += 50
     assert env.coord.backlog()["card_oldest_s"] == 50.0
+
+
+# ---- episodes whose prompts show images: leased only to an executor with the vision tower --------------------------
+PAD = 999
+IMG1, IMG2 = "data:image/png;base64,AAAA", "data:image/png;base64,BBBB"
+
+
+def _image_item(ep):
+    """Two turns; the prompt shows one image, the observation before turn 1 another (one pad run each)."""
+    item = ep.item([("5A", 4), ("5B", 3)])
+    tokens = item["tokens"]
+    tokens[0:2] = [PAD, PAD]                         # the prompt's image
+    first_obs = item["spans"][0]["end"]
+    tokens[first_obs] = PAD                          # the observation's image
+    return {**item, "tokens": tokens, "images": [IMG1, IMG2], "image_pad": PAD}
+
+
+def test_an_episode_with_images_goes_only_to_an_executor_that_reads_them_with_its_prefixes_images(tmp_path):
+    from reliquary.base_market.audit import image_runs
+
+    env = Env(tmp_path, kind="eval")
+    ep = Episodes(env)
+    item = _image_item(ep)
+    env.coord.deliver_episode(ORDER, "e" * 64, item)
+    env.sweep()
+    assert ep.claim() is None, "no vision tower: never leased"
+    lease = env.claim(protocols=(AUDIT_PROTOCOL_V3, AUDIT_SPAN_DRAWS, AUDIT_IMAGES))
+    assert lease is not None
+    for wire in lease.items:
+        shown = image_runs(wire.tokens, PAD)
+        assert wire.images == [IMG1, IMG2][:shown] and shown >= 1
+    env.coord.save()
+    again = env.make()
+    assert again._items["e" * 64]["images"] == [IMG1, IMG2] and again._items["e" * 64]["image_pad"] == PAD
+    assert "BBBB" not in (tmp_path / "audit.json").read_text(), "images live in the payload store"
+
+
+def test_image_runs_counts_one_per_placeholder_run():
+    from reliquary.base_market.audit import image_runs
+
+    assert image_runs([1, PAD, PAD, 2, PAD, 3], PAD) == 2 and image_runs([PAD], PAD) == 1
+    assert image_runs([1, 2], PAD) == 0
+
+
+def test_a_payload_store_from_before_images_gains_the_column(tmp_path):
+    import sqlite3
+
+    from reliquary.base_market.audit import _Payloads
+
+    path = tmp_path / "p.sqlite3"
+    db = sqlite3.connect(str(path))
+    db.execute("CREATE TABLE payloads (sid TEXT PRIMARY KEY, tokens BLOB NOT NULL, routing TEXT)")
+    db.execute("INSERT INTO payloads VALUES ('old', x'01000000', NULL)")
+    db.commit()
+    db.close()
+    store = _Payloads(path)
+    assert store.load("old") == ([1], None, None)
+    store.put({"sid": "new", "tokens": [1, 2], "images": [IMG1]})
+    store.flush()
+    assert store.load("new") == ([1, 2], None, [IMG1])
