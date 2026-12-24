@@ -76,9 +76,9 @@ that it costs (see [Pay](#pay)): do not stop your GPU right after a burst.
 Your offer is `--usd-per-munits`, in USD per million work units: above 0 and at most the market's ceiling, 0.6 on
 Qwen4-35B-A3B today.
 
-**From 2026-12-26 00:00 UTC, a miner without an offer gets no work**: its leases answer `no_offer`. Until then it is
-paid the ceiling, and no price can refuse it. An offer counts from the moment it is posted, before that date too: a
-miner with one competes, a miner without one does not. Have yours in place by that date.
+**From the cut-off date announced to miners, a miner without an offer gets no work**: its leases answer `no_offer`.
+Until then it is paid the ceiling, and no price can refuse it. An offer counts from the moment it is posted, before
+that date too: a miner with one competes, a miner without one does not. Have yours in place by that date.
 
 The miner posts its offer at start and every 10 minutes. An offer lives an hour, and its price can change once every
 10 minutes. An offer above the ceiling is refused (`over_ceiling`), and so is one in alpha (`--ask-alpha-per-mtoken`,
@@ -104,7 +104,7 @@ to 32,768, 3.06 up to 65,536 and 5.45 beyond, plus 0.076 for each prompt token t
 When no customer job waits, the market gives you the subnet's base task. It has no price: it is paid through the
 chain's weights, from the fixed share of the miners' emission. That share is 10 %, split by verified work: output
 tokens for the base task, work units for customers' jobs. You can get the base task while your offer is not admitted,
-but it needs a live offer too from the date above.
+but it needs a live offer too from the cut-off date.
 
 ## Pay
 
