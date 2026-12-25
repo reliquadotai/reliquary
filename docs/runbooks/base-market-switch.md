@@ -13,7 +13,7 @@ orders keep one market process each, as before. Eval and batch orders on a base 
 | `RELIQUARY_BASE_MARKET_PAY` | `shadow` (default) or `on` |
 | `RELIQUARY_BASE_MARKET_CEILING_USD` | ceiling in USD per million work units; unset: the lowest `max_price_usd_per_mtoken` of the base's orders |
 | `RELIQUARY_ROUTING_STRIKES` | `enforce` (default), or `observe`: routing window failures are logged and counted (`routing_strikes_observed`), not struck |
-| `RELIQUARY_BASE_MARKET_COMPAT_UNTIL` | epoch seconds; before it a miner without a USD offer is served at the ceiling, after it refused with `no_offer` |
+| `RELIQUARY_BASE_MARKET_COMPAT_UNTIL` | epoch seconds; before it a miner without a USD offer is served at the ceiling; after it, only for the customers' demand the live offers do not cover, else refused with `no_offer` |
 
 `usd_per_alpha` and the miners' alpha per period come from the orders' registry params.
 
@@ -28,7 +28,9 @@ orders keep one market process each, as before. Eval and batch orders on a base 
 3. **On.** After miners post USD offers, set `RELIQUARY_BASE_MARKET_PAY=on` and restart the supervisor.
    - Each lease is paid its miner's own offer per work unit, on the collector rail, bounded by the ceiling.
    - Check the first settled archive of each order: `pricing` and `payout_rail: collector`, rewards = units x each lease's price.
-4. **After the compat date** miners without an offer get `no_offer`.
+4. **After the compat date** offers come first. A miner without one gets no base task, and customers' jobs only while
+   the live offers do not cover the demand: orders go on, at a slower pace. Before the date, compare the live offers
+   (`GET /rl/<task>/auction`) with the miners that deliver.
 
 ## Rollback
 

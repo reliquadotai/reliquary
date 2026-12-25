@@ -76,9 +76,10 @@ that it costs (see [Pay](#pay)): do not stop your GPU right after a burst.
 Your offer is `--usd-per-munits`, in USD per million work units: above 0 and at most the market's ceiling, 0.6 on
 Qwen4-35B-A3B today.
 
-**From the cut-off date announced to miners, a miner without an offer gets no work**: its leases answer `no_offer`.
-Until then it is paid the ceiling, and no price can refuse it. An offer counts from the moment it is posted, before
-that date too: a miner with one competes, a miner without one does not. Have yours in place by that date.
+**From the cut-off date announced to miners, offers come first.** A miner without one then gets no base task, and a
+customer's job only while the live offers do not cover the demand; the rest of the time its leases answer `no_offer`.
+Until that date it is paid the ceiling, and no price can refuse it. An offer counts from the moment it is posted,
+before that date too: a miner with one competes, a miner without one does not. Have yours in place by that date.
 
 The miner posts its offer at start and every 10 minutes. An offer lives an hour, and its price can change once every
 10 minutes. An offer above the ceiling is refused (`over_ceiling`), and so is one in alpha (`--ask-alpha-per-mtoken`,

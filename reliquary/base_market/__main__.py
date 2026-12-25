@@ -3,7 +3,8 @@
 Base parameters (no base entry in the registry yet): ``RELIQUARY_BASE_MARKET_CEILING_USD`` (else the lowest USD
 ceiling of its orders), ``RELIQUARY_BASE_MARKET_PAY`` (``shadow`` default, or ``on`` when the orders give a ceiling
 and rates), ``RELIQUARY_BASE_MARKET_COMPAT_UNTIL`` (epoch: miners without a USD offer are served at the ceiling until
-then); ``usd_per_alpha`` and the miners' alpha per period come from the orders (``base_params``);
+then, after it only for what the offers do not cover); ``usd_per_alpha`` and the miners' alpha per period come from
+the orders (``base_params``);
 ``RELIQUARY_BASE_MARKET_MAX_CONTEXT``: the base's context in tokens (else the family's largest RL fit).
 
 Agentic (signed-sandbox) orders of the base are played here by the orchestrator (``episodes.EpisodeSource``): its

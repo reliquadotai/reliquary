@@ -92,11 +92,12 @@ def _verdict(job_id):
 
 def test_market_per_base_end_to_end(tmp_path):
     m, c, pays, clock = _setup(tmp_path, "on")
-    m.compat_until = clock.t - 1                        # past the release: no offer, no work
+    m.compat_until = clock.t - 1                        # past the date: no offer, no work the offers cover
     for hk, usd in (("5A", 0.20), ("5B", 0.30)):
         assert c.post("/rl/tinker/ask", json=_m(hk, micro_usd_per_munits=int(usd * 1e6))).json()["accepted"]
     assert c.post("/rl/tinker/ask", json=_m("5C", micro_usd_per_munits=600_000)).status_code == 400   # over ceiling
     m._served["o2"] = deque([(clock.t, 1e9)])           # o2 far ahead of its floor, o1 behind
+    m._rates["5B"] = deque([(clock.t, 1e12)])          # with 5B, the offers cover the demand
     for order in ("o2", "o1"):
         c.post("/rl/trainer/tinker/jobs", json=_job(f"{order}-1"), headers=_gw(order))
     m.tick()

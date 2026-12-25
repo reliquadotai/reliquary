@@ -183,6 +183,19 @@ def test_a_miner_on_the_market_but_not_admitted_takes_background_within_its_trus
     m.close()
 
 
+def test_past_the_date_only_a_customers_job_goes_without_an_offer(tmp_path):
+    m = _market(tmp_path, Records(), clock=Clock(), mode="on", client_prompts=2)
+    m.compat_until = 0.0
+    asyncio.run(m.upkeep_once())
+    m.tick()                                               # nobody has an offer: the client's demand is not covered
+    leased = m.board.lease("5NoOffer", max_jobs=10, free_tokens=100_000)
+    assert len(leased) == 2 and {m.board._jobs[j["job_id"]].order_id for j in leased} == {CLIENT}
+    assert any(j.job_class == "background" and j.leased_by is None for j in m.board._jobs.values())
+    assert m.board.lease("5NoOffer", max_jobs=10, free_tokens=100_000) == [], "the base task needs an offer"
+    assert m.board.refusal == "no_offer"
+    m.close()
+
+
 def test_background_in_flight_never_holds_back_a_client_job(tmp_path):
     clock, active = Clock(), {"base": True, "client": False}
     m = _market(tmp_path, Records(), clock=clock, mode="on", client_prompts=2, active=active)

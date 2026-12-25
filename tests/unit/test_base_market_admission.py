@@ -52,6 +52,23 @@ def test_all_admitted_when_demand_exceeds_supply():
     assert a.allowance("a") > 0 and a.allowance("b") > 0
 
 
+def test_uncovered_says_when_the_live_offers_fall_short_of_the_demand():
+    a, _ = _adm()
+    rates = {"a": 60.0, "b": 60.0}
+    a.tick(demand_units_s=100.0, measured_units_s={}, inflight={})
+    assert a.uncovered, "no offer at all"
+    for hk, p in (("a", 0.10), ("b", 0.20)):
+        a.post(hk, p)
+    a.tick(demand_units_s=100.0, measured_units_s=rates, inflight={})
+    assert not a.uncovered, "120 for 100 and its margin"
+    a.tick(demand_units_s=110.0, measured_units_s=rates, inflight={})
+    assert a.uncovered, "120 for 110 and its margin"
+    a.tick(demand_units_s=100.0, measured_units_s=rates, inflight={}, silent=lambda hk: hk == "b")
+    assert a.uncovered, "a miner that is down covers nothing"
+    a.tick(demand_units_s=0.0, measured_units_s={}, inflight={})
+    assert not a.uncovered, "nothing is asked for"
+
+
 def test_last_admitted_kept_by_hysteresis():
     a, _ = _adm()
     for hk, p in (("a", 0.10), ("b", 0.20)):

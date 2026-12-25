@@ -46,6 +46,7 @@ class Admission:
         self._admitted: set[str] = set()
         self._allow: dict[str, list[float | None]] = {}   # hk -> [current, moved_at]
         self._cutoff: float | None = None
+        self.uncovered = False      # the live offers did not cover the demand of the last tick
 
     # ---- offers ----------------------------------------------------------------------------------------------
     def post(self, hotkey: str, usd_per_munits: float) -> str | None:
@@ -110,6 +111,7 @@ class Admission:
                 covered += rate(o.hotkey)
         self._admitted = {o.hotkey for o in admitted}
         self._cutoff = admitted[-1].usd_per_munits if admitted else None
+        self.uncovered = covered < admit_to
         for o in live:
             raw = self.trust.allowance(o.hotkey, inflight.get(o.hotkey, 0.0)) if o.hotkey in self._admitted else 0.0
             self._move(o.hotkey, raw, now)

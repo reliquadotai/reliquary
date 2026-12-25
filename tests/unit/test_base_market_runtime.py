@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import deque
 
 import pytest
 from fastapi.testclient import TestClient
@@ -228,6 +229,37 @@ def test_old_miner_compat_then_no_offer(tmp_path):
     clock.t += 101
     reply = c.post("/rl/tinker/lease", json=_miner("5Old", max_jobs=1, wait_s=0)).json()
     assert reply["jobs"] == [] and reply["reason"] == "no_offer"
+
+
+def test_past_the_date_a_miner_without_an_offer_takes_what_the_offers_leave(tmp_path):
+    from reliquary.base_market.runtime import RATE_WINDOW_S
+
+    clock = Clock()
+    m = _market(tmp_path, {"o1": _task("o1")}, clock=clock, mode="on")
+    m.compat_until = clock.t - 1
+    c = _client(m)
+
+    def put(*names):
+        for name in names:
+            c.post("/rl/trainer/tinker/jobs", json=_job(name), headers=_gw("o1"))
+        m.tick()
+
+    def ask(hk):
+        return c.post("/rl/tinker/lease", json=_miner(hk, max_jobs=1, wait_s=0, free_tokens=100)).json()
+
+    put("a", "b", "c", "d")
+    [job] = ask("5Old")["jobs"]                       # nobody has an offer: the order does not wait for one
+    assert m.board._jobs[job["job_id"]].price == pytest.approx(
+        m.admission.ceiling_usd / 1e6 / m.usd_per_alpha / m.miner_alpha_per_period), "at the ceiling, as before"
+    m.admission.post("5New", 0.10)
+    m._rates["5New"] = deque([(clock.t, 1e12)])       # an offer that covers the demand
+    m.tick()
+    assert ask("5Old")["reason"] == "no_offer", "offers come first"
+    assert len(ask("5New")["jobs"]) == 1
+    clock.t += RATE_WINDOW_S + 1                      # it no longer delivers: its trust stands for its rate
+    m.admission.trust.allowance = lambda hk, held: 1e-3
+    m.tick()
+    assert len(ask("5Old")["jobs"]) == 1, "what the offers do not cover is open again"
 
 
 # ---- final review fixes ---------------------------------------------------------------------------------------

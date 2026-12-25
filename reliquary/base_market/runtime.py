@@ -246,7 +246,8 @@ class BaseBoard(JobBoard):
 class BasePricing:
     """The board's pricing hook (``JobBoard.pricing``) backed by ``Admission``. ``shadow``: everyone served at the
     ceiling, nothing refused; ``on``: a hotkey leases while its units in flight are under its allowance, each lease
-    at its own offer (a hotkey without one, at the ceiling until ``compat_until``)."""
+    at its own offer (a hotkey without one, at the ceiling: any customer's job until ``compat_until``, then only while
+    the live offers do not cover the customers' demand)."""
 
     def __init__(self, market: "BaseMarket", mode: str) -> None:
         if mode not in ("shadow", "on"):
@@ -264,7 +265,8 @@ class BasePricing:
         kw = {"usd_per_alpha": m.usd_per_alpha, "miner_alpha_per_period": m.miner_alpha_per_period}
         if self.mode == "shadow":
             return Grant(usd_to_share(m.admission.ceiling_usd, **kw), m.admission.ceiling_usd)
-        compat = m.clock() < m.compat_until
+        # Past the date too, for what the offers leave uncovered: no order stands still for want of offers.
+        compat = m.clock() < m.compat_until or m.admission.uncovered
         terms = lease_terms(m.admission, hotkey, compat=compat, **kw)
         if terms is None:
             return "no_offer"
