@@ -39,6 +39,7 @@ class TrustRamp:
         self.max_over_measured = max_over_measured
         self._level: dict[str, float] = {}
         self._work: dict[str, Work] = {}
+        self._failed: set[str] = set()       # a confirmed failure, and no verified work since
 
     def allowance(self, hk: str, measured_inflight: float) -> float:
         cap = max(self.start_units, self.max_over_measured * measured_inflight)
@@ -46,12 +47,13 @@ class TrustRamp:
 
     def verified(self, hk: str) -> None:
         self._level[hk] = min(self._level.get(hk, self.start_units) * self.growth, 1e15)
+        self._failed.discard(hk)
 
     def failed(self, hk: str) -> None:
         self._level.pop(hk, None)            # back to the start, whatever start a later run is given
-        work = self._work.setdefault(hk, Work(at=0.0))    # known from now on: no longer ``new``
-        # its deliveries make up for what it let go, no more
-        work.delivered, work.since = min(work.delivered, work.let_go), 0.0
+        self._failed.add(hk)
+        if (work := self._work.get(hk)) is not None:      # its deliveries make up for what it let go, no more
+            work.delivered, work.since = min(work.delivered, work.let_go), 0.0
 
     def proven(self, hk: str) -> bool:
         """Verified work since its last failure."""
@@ -98,10 +100,11 @@ class TrustRamp:
         return work is not None and work.times > 0 and self.proven(hk) and held <= work.since
 
     def new(self, hk: str) -> bool:
-        """It has delivered no customer's job yet, or none of its work is verified yet; it let none go and has no
-        confirmed failure."""
+        """It has delivered no customer's job yet, or none of its work is verified yet; it let none go, and has no
+        confirmed failure since its last verified work."""
         work = self._work.get(hk)
-        return work is None or (not self.proven(hk) and work.let_go == 0 and work.delivered > 0)
+        return hk not in self._failed and (
+            work is None or (not self.proven(hk) and work.let_go == 0 and work.delivered > 0))
 
     def gave(self, hk: str) -> float:
         """When it last delivered a customer's job."""
@@ -128,6 +131,12 @@ class TrustRamp:
 
     def work_snapshot(self) -> dict:
         return {hk: astuple(work) for hk, work in self._work.items()}
+
+    def failed_snapshot(self) -> list:
+        return sorted(self._failed)
+
+    def restore_failed(self, hks) -> None:
+        self._failed = {str(hk) for hk in hks}
 
     def restore_work(self, d: dict) -> None:
         self._work = {hk: Work(*v) for hk, v in d.items()}

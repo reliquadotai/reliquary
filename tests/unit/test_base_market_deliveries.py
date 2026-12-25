@@ -301,6 +301,11 @@ def test_a_new_miner_gets_one_customers_job_at_a_time_until_its_first_verified_w
     f.m.admission.trust.failed("5First")
     _new_jobs(f)
     assert f.ask("5First", 8) == [], "after a confirmed failure, it comes after the others"
+    f.wait(61, "5First")
+    f.deliver("5First", f.ask("5First", 1))
+    f.wait(1, "5Works", "5First")
+    _new_jobs(f)
+    assert f.ask("5First", 8) == [], "and goes on so until its next verified work"
 
 
 @pytest.mark.parametrize("delivered", [False, True])

@@ -113,6 +113,10 @@ def test_a_hotkey_is_new_until_it_delivers_or_lets_go_of_a_customers_job():
     assert not t.new("a") and not t.new("b")
     t.failed("a")
     assert not t.new("a")
+    t.failed("c")
+    assert not t.new("c"), "on the base task too"
+    t.verified("c")
+    assert t.new("c")
 
 
 def test_after_a_confirmed_failure_a_hotkey_makes_up_again_from_one_job():
