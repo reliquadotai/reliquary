@@ -63,8 +63,37 @@ oldest, within the space your GPU has left. The draw is keyed by the job's nonce
 same tokens.
 
 A lease lasts 60 s, plus the job's prompt at 2,000 tokens per second and its `max_tokens` at 8 tokens per second (a
-4096-token job: about 9.5 min). A lease not submitted in time goes back to the queue and is not offered to you again;
-there is no other penalty. A miner silent for a minute is taken for down, and its leases go back at once.
+4096-token job: about 9.5 min). A lease not submitted in time goes back to the queue and is not offered to you again.
+A miner silent for a minute is taken for down, and its leases go back at once.
+
+**Lease what you can finish: your record says how much of the customers' work you are counted on for.** It is the work
+you delivered, less the work you let go: jobs whose lease ended without you and that another miner then delivered. Your
+first verified work adds 500,000 work units. A job that nobody delivers counts against nobody, the base task does not
+count, and what is a day old counts half as much.
+
+- **Within your record**, customers' jobs come to you as to any miner. The jobs you hold count in it, and those you let
+  go until another miner delivers them.
+- **Beyond it**, a job is first kept a minute (or a twentieth of its lease, if that is longer) for the miners that have
+  more of their record left than you, and room for the job now or soon. If you have no record yet, that is every miner
+  that has one. After that you can take it. Nothing tells you: your lease comes back with fewer jobs, or with the base
+  task. You keep the jobs you hold beyond your record, and the miners that have delivered are given more of the same
+  orders meanwhile.
+- **A job that came back** has waited a lease already: it is kept up to a quarter of its lease, for the miners that have
+  delivered customers' jobs since it was first leased. The first 500,000 units do not count for it. An agent's turn that
+  came back is kept for nobody: its episode does not wait that long.
+- **You are quiet** when you hold jobs, the base task's included, and deliver none for a minute, for three times your
+  longest recent wait between two deliveries, and for the time your leases give you to finish four of them. You are then
+  counted on for nothing until your next delivery: customers' jobs come to you after the others. An engine that has just
+  started again may be quiet until its first delivery; the base task goes on coming.
+- **A job is late** once you have held it for two thirds of its lease, and 15 minutes at least. With a late job and no
+  delivery for 15 minutes, you are counted on for nothing until your next delivery.
+- **Letting your jobs go once does no more than that**, whatever your engine held. With verified work, you make up for
+  it at the pace you deliver: even beyond your record, new jobs are not kept from you while you hold no more than you
+  have delivered since, one job to start with. If you then let go of more work than you have delivered since, you pause:
+  for 10 minutes from the end of the first of those leases, you get no customer's job that a miner counted on should
+  have room for in the next ten (an agent's turn is kept a minute only). Each further time in a row doubles that, up to
+  a day; you then start again with one job, plus as much as you deliver. It is over once you have delivered as much as
+  you let go in all.
 
 **Leave the miner running after its last delivery.** The audit or the training run can ask for the routing of a
 sequence you delivered (which experts of the model computed it), up to 4 hours later. One not answered within
@@ -79,8 +108,9 @@ Qwen4-35B-A3B today.
 **From the cut-off date announced to miners, offers come first.** A question of an evaluation or a batch goes to the
 cheapest offers that cover the demand, from miners with verified work. What they leave for 5 seconds is open to every
 miner, paid its own offer, or the ceiling without one. An agent's turns and a training run's jobs are open to all at
-once, since somebody waits for them; an episode's next turn goes first to the miner that played the one before. Until
-that date all miners are served alike: have your offer in place by then.
+once, since somebody waits for them. Until that date an offer changes nothing in who is served: have yours in place by
+then. At any date, your record counts too (see [Leases](#leases)), and an episode's next turn goes first to the miner
+that played the one before.
 
 The miner posts its offer at start and every 10 minutes. An offer lives an hour, and its price can change once every
 10 minutes. An offer above the ceiling is refused (`over_ceiling`), and so is one in alpha (`--ask-alpha-per-mtoken`,

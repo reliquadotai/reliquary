@@ -1,0 +1,900 @@
+"""Per-base market: a miner is counted on for as many customers' jobs as it has delivered beyond those it let go. Any
+more are kept a while for the miners that have room and are counted on for them; held, they leave their places in the
+order's window."""
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from itertools import count
+from types import SimpleNamespace
+
+import pytest
+
+from reliquary.base_market import trust
+from reliquary.base_market.runtime import CALLS_S, BaseMarket, OrderRuntime
+from reliquary.base_market.trust import LATE_S
+from reliquary.tinker_market.jobs import SampleJob
+from tests.unit.test_base_market_runtime import MODEL, REV, SEQ, Clock, F, _auth, _task
+
+
+def _job(job_id, **kw):
+    return SampleJob(job_id, (1, 2), 1, 4, 1.0, (), None, "ab" * 8, **kw)
+
+
+class Fleet:
+    """Orders with endless jobs of 4.2 units (6 tokens of an engine's space, a lease of 60.5 s), ``window`` of each on
+    the board, and miners served without an offer. ``5Works`` has delivered 32 jobs; its engine is full, and it stays
+    in contact."""
+
+    def __init__(self, tmp_path, window=4, orders=("o1",)):
+        self.clock, self.dir, self.orders, ids = Clock(), tmp_path, orders, count()
+        self.source = SimpleNamespace(
+            window_jobs=window, deadline_at=self.clock.t + 3600.0, drained=lambda: False, snapshot=lambda: {},
+            progress=lambda: {"remaining_units": 1e6}, on_delivered=lambda job, result: [],
+            on_job_failed=lambda job, reason: None, pending_jobs=lambda n: [_job(f"j{next(ids)}") for _ in range(n)])
+        self.m = self.market()
+        self.m.refill_once()
+        for _ in range(32 // window):
+            self.deliver("5Works", self.ask("5Works", window))
+        self.ended(0)
+        self.ask("5Works", 0)
+
+    def market(self):
+        async def read():
+            return {o: _task(o) for o in self.orders}
+
+        m = BaseMarket(MODEL, REV, state_dir=self.dir, read_tasks=read, factors=F, vocab_size=100, ceiling_usd=0.50,
+                       usd_per_alpha=1.0, miner_alpha_per_period=100.0, pay_mode="on", family=None, clock=self.clock,
+                       make_order=lambda task: OrderRuntime(task, _auth("x"), kind="order", source=self.source))
+        asyncio.run(m.refresh())
+        return m
+
+    def ask(self, hk, n, free_tokens=1000, **engine):
+        return [j["job_id"] for j in self.m.board.lease(hk, max_jobs=n, free_tokens=free_tokens, **engine)]
+
+    def deliver(self, hk, job_ids):
+        for job_id in job_ids:
+            self.m.board.submit_result(hk, job_id, SEQ)
+        self.m.refill_once()
+
+    def wait(self, seconds, *hks):
+        """``5Works`` and ``hks`` call meanwhile, their engines full."""
+        while seconds > 0:
+            self.clock.t += min(50, seconds)
+            seconds -= 50
+            for hk in ("5Works", *hks):
+                self.ask(hk, 0)
+        self.m.refill_once()
+
+    def ended(self, n):
+        """``5Works`` ended ``n`` jobs of one sequence in the last five minutes."""
+        self.m._rates["5Works"] = deque([(self.clock.t, 0.0, 1, 1)] * n)
+
+    def board(self):
+        return len(self.m.board._jobs)
+
+
+# ---- the jobs a miner cannot be counted on for are kept a while for the others -----------------------------------
+
+def test_a_customers_job_goes_first_to_a_miner_that_can_be_counted_on_and_has_room(tmp_path):
+    f = Fleet(tmp_path)
+    f.deliver("5Works", f.ask("5Works", 8))               # room for four more, and four more come
+    assert f.ask("5New", 8) == [] and f.m.board.refusal is None, "told why, it would stay away for a while"
+    assert len(f.ask("5Works", 8)) == 4
+
+
+@pytest.mark.parametrize("room", [{"n": 6}, {"n": 8, "free_tokens": 36}])
+def test_no_more_jobs_are_kept_than_it_has_room_for(tmp_path, room):
+    f = Fleet(tmp_path)
+    f.deliver("5Works", f.ask("5Works", **room))          # four, and room for two more
+    assert len(f.ask("5New", 8)) == 2 and f.ask("5Newer", 8) == []
+
+
+def _two_with_the_same_record(f, units):
+    for hk in ("5A", "5B"):
+        f.m.admission.trust._work[hk] = trust.Work(delivered=units, at=f.clock.t)
+        f.ask(hk, 0)
+        f.m.rooms[hk].jobs = 8
+
+
+def test_two_miners_with_the_same_record_share_the_jobs_beyond_it(tmp_path):
+    f = Fleet(tmp_path, window=8)
+    _two_with_the_same_record(f, 9.0)                     # two jobs
+    assert f.ask("5New", 8) == [], "whatever they are counted on for, it is more than for this one"
+    assert len(f.ask("5A", 8)) == 4 and len(f.ask("5B", 8)) == 4
+
+
+def test_two_miners_with_the_same_record_do_not_wait_for_each_other(tmp_path):
+    f = Fleet(tmp_path, window=1)
+    _two_with_the_same_record(f, 1.0)                     # not even one job
+    assert len(f.ask("5A", 8)) == 1
+
+
+@pytest.mark.parametrize("holds, kept", [(None, 1), ("elastic", 0), ("background", 0)])
+def test_only_an_idle_miner_has_room_for_one_job_of_any_size(tmp_path, holds, kept):
+    f = Fleet(tmp_path)
+    f.deliver("5Works", f.ask("5Works", 8, free_tokens=5))
+    f.m._rates.clear()
+    if holds is not None:
+        f.m.board.submit(_job("held"), order="o1", job_class=holds)
+        job = f.m.board.job("held")
+        job.leased_by, job.lease_expires = "5Works", f.clock.t + 60
+    assert len(f.ask("5New", 8)) == 4 - kept
+
+
+def test_the_room_of_every_miner_counted_on_is_seen(tmp_path):
+    f = Fleet(tmp_path)
+    for _ in range(2):
+        f.deliver("5Other", f.ask("5Other", 4))
+    f.deliver("5Other", f.ask("5Other", 6))               # room for two more; 5Works, seen first, has none
+    f.m._rates.clear()
+    assert len(f.ask("5New", 8)) == 2
+
+
+def test_a_miner_that_calls_no_more_has_no_room(tmp_path):
+    f = Fleet(tmp_path)
+    f.deliver("5Works", f.ask("5Works", 8))
+    f.clock.t += CALLS_S
+    assert f.ask("5New", 8) == []
+    f.clock.t += 1
+    assert len(f.ask("5New", 8)) == 4
+
+
+def test_a_job_that_a_miner_with_room_does_not_take_is_kept_no_longer(tmp_path):
+    f = Fleet(tmp_path)
+    f.deliver("5Works", f.ask("5Works", 8))
+    f.clock.t += 61
+    f.m.board.note_contact("5Works")
+    f.m.rooms["5Works"].at = f.clock.t
+    assert len(f.ask("5New", 8)) == 4
+
+
+def test_jobs_too_big_for_the_engine_that_asks_are_checked_once(tmp_path):
+    """On a full board a check of each would take a tenth of a second."""
+    f, checked = Fleet(tmp_path), []
+    assert len(f.ask("5New", 1)) == 1
+    f.m._awaits = lambda job, rooms, **kw: checked.append(job)
+    assert f.ask("5New", 8, free_tokens=5) == [] and len(checked) == 1
+
+
+@pytest.mark.parametrize("ended, kept", [([60], 0), ([10] * 6, 1), ([1] * 60, 4)])      # the sequences of each job
+def test_no_more_jobs_are_kept_for_a_busy_miner_than_it_should_end_in_time(tmp_path, ended, kept):
+    f = Fleet(tmp_path)
+    f.m._rates.clear()
+    assert len(f.ask("5Works", 4)) == 4
+    for i, n in enumerate(ended):
+        f.m.board.submit(SampleJob(f"batch{i}", (1, 2), n, 4, 1.0, (), None, "ab" * 8), order="o1", job_class="elastic")
+    batches = f.ask("5Works", len(ended), free_tokens=None)
+    f.ask("5Works", 0)
+    for job_id, n in zip(batches, ended):
+        f.m.board.submit_result("5Works", job_id, SEQ * n)
+    f.source.window_jobs = 8
+    f.m.refill_once()
+    assert len(f.ask("5New", 8)) == 4 - kept
+
+
+@pytest.mark.parametrize("most, kept", [(5, False), (6, True)])
+def test_a_job_is_not_kept_for_a_busy_miner_whose_engine_is_too_small_for_it(tmp_path, most, kept):
+    f = Fleet(tmp_path)
+    f.m.rooms.clear()
+    for free_tokens in (0, most, 0):
+        f.ask("5Works", 0, free_tokens=free_tokens)
+    f.ended(60)
+    assert (f.ask("5New", 8) == []) == kept
+
+
+@pytest.mark.parametrize("lease_s, kept_s", [(60.0, 60), (3990.0, 200)])      # a minute, or a twentieth of the lease
+def test_a_job_waits_for_a_busy_miner_that_should_have_room_in_time(tmp_path, lease_s, kept_s):
+    f = Fleet(tmp_path)
+    f.m.board.lease_s = lease_s
+    f.ended(60)       # over five minutes: a sequence every five seconds
+    assert f.ask("5New", 8) == []
+    f.wait(kept_s - 11)
+    assert len(f.ask("5New", 8)) == 2, "it should end two more sequences by then"
+    f.wait(11)
+    assert len(f.ask("5New", 8)) == 2
+
+
+def test_a_job_that_came_back_is_kept_again(tmp_path):
+    f = Fleet(tmp_path, window=1)
+    f.ended(60)
+    [job] = f.ask("5Works", 1)
+    f.m.board.job(job).leased_by = "5Lost"
+    f.wait(65)
+    assert f.m.board.job(job).leased_by is None and f.ask("5New", 1) == []
+    f.wait(60)
+    assert f.ask("5New", 1) == [job]
+
+
+@pytest.mark.parametrize("waited_s, kept", [(980, True), (1010, False)])
+def test_a_job_that_came_back_is_kept_for_a_quarter_of_its_lease(tmp_path, waited_s, kept):
+    f = Fleet(tmp_path, window=1)
+    [job] = f.ask("5Lost", 1)
+    f.wait(65)
+    f.m.board.lease_s = 3990.0
+    f.wait(waited_s)
+    f.ended(6000)     # it should have room at any moment
+    assert f.ask("5New", 1) == ([] if kept else [job])
+
+
+@pytest.mark.parametrize("has_room, kept", [("5Works", True), ("5Other", False)])
+def test_a_job_that_came_back_goes_first_to_a_miner_that_has_delivered_some(tmp_path, has_room, kept):
+    f = Fleet(tmp_path, window=1)
+    for hk in ("5Verified", "5Other"):                    # counted on for any other job
+        f.m.admission.trust.verified(hk)
+    [job] = f.ask("5Lost", 1)
+    f.wait(65, "5Other")
+    f.m.rooms[has_room].jobs = 1
+    assert f.ask("5Verified", 1) == ([] if kept else [job])
+
+
+@pytest.mark.parametrize("mine, others, holds, kept", [(1.0, 2.0, 0, True), (2.0, 1.0, 0, False), (0.0, 1.0, 1, True)])
+def test_a_job_that_came_back_goes_to_the_one_with_more_deliveries(tmp_path, mine, others, holds, kept):
+    """Their first verified work counts for neither."""
+    f = Fleet(tmp_path, window=1 + holds)
+    f.m.board.lease_s = 3990.0
+    assert len(f.ask("5Other", holds)) == holds
+    f.m.board.lease_s = 60.0
+    [job] = f.ask("5Lost", 1)
+    f.wait(65, "5Other")
+    for hk, units in (("5New", mine), ("5Other", others)):
+        f.m.admission.trust.verified(hk)
+        f.m.admission.trust.delivered(hk, units, f.clock.t)
+    f.m.rooms["5Other"].jobs = 8
+    assert (job not in f.ask("5New", 8)) == kept
+
+
+@pytest.mark.parametrize("delivers, leases, kept", [(True, 1, True), (True, 2, True), (False, 1, False)])
+def test_a_job_that_came_back_goes_first_to_a_miner_that_has_delivered_since(tmp_path, delivers, leases, kept):
+    """Since its first lease: what was delivered before does not count, however much it was."""
+    f = Fleet(tmp_path, window=1)
+    f.m.admission.trust.delivered("5Before", 1e6, f.clock.t)
+    f.wait(50, "5Before")
+    for i in range(leases):
+        [job] = f.ask(f"5Lost{i}", 1)
+        if delivers and i == 0:
+            f.m.admission.trust.delivered("5Works", 1.0, f.clock.t)
+        f.wait(65, "5Before")
+    f.m.rooms["5Works"].jobs = 1
+    assert (f.ask("5Before", 1) != [job]) == kept
+
+
+def test_a_miner_first_takes_as_many_jobs_as_it_has_delivered(tmp_path):
+    f = Fleet(tmp_path, window=8)
+    f.deliver("5Once", f.ask("5Once", 3))                 # nobody else had room
+    f.ask("5Works", 0)
+    f.ended(60)
+    assert len(f.ask("5Once", 8)) == 3 and f.ask("5Once", 8) == [] and f.ask("5New", 8) == []
+
+
+def test_a_miner_alone_takes_more_jobs_than_it_has_delivered(tmp_path):
+    f = Fleet(tmp_path, window=3)
+    f.deliver("5Once", f.ask("5Once", 8))                 # its own room keeps nothing from it
+    f.source.window_jobs = 8
+    f.m.refill_once()
+    assert len(f.ask("5Once", 8)) == 8
+
+
+def test_a_miner_with_verified_work_first_takes_a_few_jobs(tmp_path, monkeypatch):
+    monkeypatch.setattr(trust, "CREDIT_UNITS", 9.0)       # two jobs
+    f = Fleet(tmp_path)
+    f.deliver("5Works", f.ask("5Works", 8))
+    f.m.admission.trust.verified("5New")
+    assert len(f.ask("5New", 8)) == 2
+
+
+def test_the_next_turn_goes_to_the_miner_that_holds_its_context(tmp_path):
+    f = Fleet(tmp_path)
+    f.deliver("5Works", f.ask("5Works", 8))
+    f.m.board.submit(_job("turn", episode_id="e1", turn=1, prev_miner="5New"), order="o1", job_class="pressed")
+    assert f.ask("5New", 8) == ["turn"]
+
+
+def test_a_turn_that_came_back_is_kept_for_nobody(tmp_path):
+    """``submit_and_wait`` gives up on it a second after its lease."""
+    f = Fleet(tmp_path, window=1)
+    f.source.window_jobs = 0
+    f.deliver("5Works", f.ask("5Works", 1))
+
+    async def go():
+        turn = _job("turn", episode_id="e1", turn=0, order_id="o1", job_class="pressed")
+        wait = asyncio.create_task(f.m.submit_and_wait("o1", turn, 0.05))
+        await asyncio.sleep(0.01)
+        assert f.ask("5Slow", 1) == ["turn"]
+        f.m.board.job("turn").lease_expires = f.clock.t
+        await asyncio.sleep(0.1)                          # past the timeout: it is awaited to the end of its lease
+        f.clock.t += 1
+        f.m.admission.trust.delivered("5Works", 1.0, f.clock.t)
+        f.ended(60)                                       # it should have room for the turn in time
+        f.ask("5Works", 0)
+        assert f.ask("5New", 1) == ["turn"]
+        f.m.board.submit_result("5New", "turn", SEQ)
+        return await wait
+
+    assert asyncio.run(go()).miner == "5New"
+
+
+def test_the_base_tasks_jobs_are_kept_for_nobody(tmp_path):
+    f = Fleet(tmp_path)
+    f.deliver("5Works", f.ask("5Works", 16))              # room for twelve more
+    f.m.board.submit(_job("base"), order="o1", job_class="background")
+    assert f.ask("5New", 8) == ["base"]
+
+
+def test_no_job_is_kept_for_a_miner_without_a_record(tmp_path):
+    f = Fleet(tmp_path)
+    f.source.window_jobs = 0
+    f.deliver("5Works", f.ask("5Works", 4))
+    assert f.ask("5New", 8) == [], "nothing to lease, and room for eight"
+    f.source.window_jobs = 4
+    f.m.refill_once()
+    assert len(f.ask("5Newer", 8)) == 4
+
+
+@pytest.mark.parametrize("engine, kept", [({}, False), ({"max_context": 6, "max_images": 1}, True),
+                                          ({"max_context": 5, "max_images": 1}, False), ({"max_context": 6}, False)])
+def test_a_job_is_kept_for_an_engine_that_can_take_it(tmp_path, engine, kept):
+    f = Fleet(tmp_path, window=1)
+    f.deliver("5Works", f.ask("5Works", 1))
+    for job in f.m.board._jobs.values():
+        job.images = ("an image",)
+    f.ended(60)
+    f.ask("5Works", 0, **engine)
+    assert len(f.ask("5New", 1, max_images=1)) == (0 if kept else 1)
+
+
+def test_a_job_is_not_kept_for_the_miner_that_let_it_go(tmp_path):
+    f = Fleet(tmp_path, window=1)
+    [job] = f.ask("5Works", 1)
+    f.wait(65)
+    f.ended(60)
+    assert f.ask("5New", 1) == [job]
+
+
+def _gone(f):
+    f.clock.t += 61
+
+
+def _full(f):
+    f.m.admission.trust.start_units = 4.0
+    assert len(f.ask("5Works", 1)) == 1
+
+
+def _pauses(f):
+    for k in range(2):
+        f.m.admission.trust.let_go("5Works", 1000.0, f.clock.t + k, f.clock.t + k, f.clock.t)
+    f.m.admission.trust._work["5Works"].let_go = 0.0      # but for that it could be counted on
+
+
+def _in_doubt(f):
+    f.m.admission.trust.let_go("5Works", 1000.0, f.clock.t, f.clock.t, f.clock.t)
+
+
+@pytest.mark.parametrize("why", [_gone, _full, _pauses, _in_doubt])
+def test_a_job_is_kept_for_nobody_that_gets_no_more(tmp_path, why):
+    f = Fleet(tmp_path)
+    f.m.board.lease_s = 3990.0                            # kept for 200 s
+    f.ended(60)
+    assert f.ask("5New", 8) == []
+    why(f)
+    assert len(f.ask("5New", 8)) >= 1
+
+
+# ---- jobs held by miners in doubt leave their places in an order's window -------------------------------------------
+
+def test_jobs_held_by_a_miner_in_doubt_leave_as_many_places_as_the_others_have_room_for(tmp_path):
+    f = Fleet(tmp_path)
+    assert len(f.ask("5New", 3)) == 3
+    f.m.refill_once()
+    assert f.board() == 4, "nobody else has room"
+    assert len(f.ask("5Works", 3)) == 1                   # and room for two more
+    f.m.refill_once()
+    assert f.board() == 6
+    assert len(f.ask("5Works", 9)) == 2
+    f.m.refill_once()
+    assert f.board() == 7, "as many as 5New holds"
+
+
+def test_jobs_held_within_the_record_keep_their_places(tmp_path, monkeypatch):
+    monkeypatch.setattr(trust, "CREDIT_UNITS", 8.5)       # two jobs
+    f = Fleet(tmp_path)
+    f.m.admission.trust.verified("5Verified")
+    assert len(f.ask("5Verified", 2)) == 2 and len(f.ask("5Works", 9)) == 2
+    f.m.refill_once()
+    assert f.board() == 4
+
+
+def test_the_places_left_are_filled_again_each_time_the_others_have_room(tmp_path):
+    f, held = Fleet(tmp_path), []
+    assert len(f.ask("5New", 4)) == 4
+    for _ in range(4):
+        f.ask("5Works", 2 - len(held))                    # an engine of two jobs
+        f.m.refill_once()
+        held += f.ask("5Works", 2 - len(held))
+        assert len(held) == 2
+        f.deliver("5Works", [held.pop()])
+        f.m._rates.clear()
+
+
+def test_a_queued_job_takes_the_room_of_the_others_first(tmp_path):
+    f = Fleet(tmp_path)
+    assert len(f.ask("5New", 3)) == 3                     # the fourth is still queued
+    f.m.rooms["5Works"].jobs = 2
+    f.m.refill_once()
+    assert f.board() == 5
+
+
+def test_a_job_refused_by_the_one_with_room_leaves_it_to_the_other_queued_ones(tmp_path):
+    f = Fleet(tmp_path)
+    f.m.board.lease_s = 3990.0
+    assert len(f.ask("5New", 2)) == 2
+    f.m.board.lease_s = 60.0
+    assert len(f.ask("5Works", 1)) == 1
+    f.wait(65, "5New")                                    # it lets that one go: two are queued
+    f.m.rooms["5Works"].jobs = 1
+    f.m.refill_once()
+    assert f.board() == 4
+
+
+def test_a_big_job_queued_first_leaves_the_room_to_the_smaller_ones(tmp_path):
+    f = Fleet(tmp_path, window=2)
+    assert len(f.ask("5New", 1)) == len(f.ask("5Works", 1)) == 1
+    f.source.window_jobs, small = 4, f.source.pending_jobs
+    f.source.pending_jobs = lambda n: [SampleJob("big", (1, 2), 1, 5, 1.0, (), None, "ab" * 8), *small(n - 1)]
+    f.m.refill_once()
+    f.source.pending_jobs = small
+    f.m.rooms["5Works"].jobs, f.m.rooms["5Works"].tokens = 8, 6
+    f.m.refill_once()
+    assert f.board() == 4, "room for one job, and a small one is queued"
+
+
+def test_queued_jobs_are_checked_until_one_finds_no_room(tmp_path):
+    """On a full board a check of each, at every refill, would take a third of a second."""
+    f, checked = Fleet(tmp_path, window=8), []
+    assert len(f.ask("5New", 2)) == 2
+    awaits = f.m._awaits
+    f.m._awaits = lambda job, rooms, **kw: checked.append(job) or awaits(job, rooms, **kw)
+    f.m.refill_once()
+    assert len(checked) == 2, "the first of the six, and one more like those that 5New holds"
+
+
+def test_a_miner_counted_on_has_all_the_room_it_says(tmp_path):
+    f = Fleet(tmp_path)
+    f.m.admission.trust._work["5Works"].delivered = 1.0   # not even one job
+    assert len(f.ask("5New", 4)) == 4 and f.ask("5Works", 9) == []
+    f.m.refill_once()
+    assert f.board() == 8
+
+
+def test_the_place_of_a_job_that_came_back_is_left_as_any_other(tmp_path):
+    f = Fleet(tmp_path, window=1)
+    f.wait(50)
+    [job] = f.ask("5Works", 1)
+    f.wait(65)
+    assert f.ask("5New", 1) == [job] and f.ask("5Works", 8) == []
+    f.m.refill_once()
+    assert f.board() == 2, "the one that let it go can take another"
+
+
+def test_places_are_left_for_miners_that_have_delivered_customers_jobs(tmp_path):
+    f = Fleet(tmp_path)
+    f.m.admission.trust.verified("5Idle")
+    assert len(f.ask("5New", 4)) == 4 and f.ask("5Idle", 2) == []
+    f.m.refill_once()
+    assert f.board() == 4
+    f.m.admission.trust.delivered("5Idle", 1.0, f.clock.t)
+    f.m.refill_once()
+    assert f.board() == 6
+
+
+@pytest.mark.parametrize("ended, sequences, places", [(10, 1, 2), (1, 2, 1)])      # sequences of each job: ended, new
+def test_places_are_left_for_half_of_what_the_others_should_end_in_time(tmp_path, ended, sequences, places):
+    f, more = Fleet(tmp_path, window=8), count()
+    f.source.pending_jobs = lambda n: [
+        SampleJob(f"j-{next(more)}", (1, 2), sequences, 4, 1.0, (), None, "ab" * 8) for _ in range(n)]
+    f.deliver("5Works", f.ask("5Works", 8))
+    f.ask("5Works", 0)
+    f.m._rates.clear()
+    assert len(f.ask("5New", 8)) == 8
+    f.m._rates["5Works"] = deque([(f.clock.t, 0.0, ended, 1)] * 20)      # four jobs a minute
+    f.m.refill_once()
+    assert f.board() == 8 + places
+
+
+@pytest.mark.parametrize("credit, places", [(12.7, 1), (12.5, 4)])      # three jobs, or not quite
+def test_a_miner_served_first_leaves_a_window_of_places_once_it_is_counted_on_for_no_more(tmp_path, monkeypatch,
+                                                                                         credit, places):
+    """It leaves none for what it holds, which is counted beside the window already."""
+    monkeypatch.setattr(trust, "CREDIT_UNITS", credit)
+    f = Fleet(tmp_path)
+    f.m.compat_until = 0.0
+    f.m.admission.trust.verified("5First")
+    f.m.pricing.post_usd("5First", 0.10)
+    f.m.tick()
+    assert len(f.ask("5First", 2)) == 2
+    f.clock.t += 6
+    assert len(f.ask("5New", 1)) == 1 and len(f.ask("5Works", 9)) == 1      # 5New leaves one
+    f.m.refill_once()
+    assert f.board() == 4 + 2 + places
+
+
+def test_an_order_never_has_more_than_two_windows_of_jobs(tmp_path):
+    f = Fleet(tmp_path)
+    for hk in ("5New", "5Newer", "5Newest"):
+        f.ask(hk, 8)
+        assert f.ask("5Works", 40) == []
+        f.ended(600)
+        f.m.refill_once()
+        f.ask("5Works", 0)
+        f.m._rates.clear()
+    assert f.board() == 8
+
+
+@pytest.mark.parametrize("left", [None, 2, 0])            # of the first order's jobs
+def test_two_orders_share_the_room_of_the_others(tmp_path, left):
+    f = Fleet(tmp_path, orders=("o1", "o2"))
+    assert len(f.ask("5New", 8)) == 8 and f.ask("5Works", 3) == []
+    if left is not None:
+        more = f.source.pending_jobs
+        f.m.orders["o1"].source = SimpleNamespace(**{**vars(f.source), "pending_jobs": lambda n: more(min(n, left))})
+    f.m.refill_once()
+    assert f.board() == 11
+
+
+@pytest.mark.parametrize("lease_s, late_s", [(1000.0, 900), (2999.0, 2000)])      # two thirds of the lease, or more
+def test_jobs_a_recorded_miner_holds_for_long_leave_their_places_once_it_delivers_none(tmp_path, lease_s, late_s):
+    f = Fleet(tmp_path, window=5)
+    for _ in range(2):
+        f.deliver("5Slow", f.ask("5Slow", 5))
+    f.wait(400)
+    f.m.board.lease_s = lease_s
+    assert len(f.ask("5Slow", 4)) == 4
+    f.wait(late_s - 50, "5Slow")
+    assert len(f.ask("5Slow", 1)) == 1                    # not late, that one
+    f.ask("5Works", 8)
+    f.m.refill_once()
+    assert f.board() == 5
+    f.wait(50, "5Slow")
+    f.ask("5Works", 8)
+    f.m.refill_once()
+    assert f.board() == 10
+
+
+# ---- a miner that goes quiet: its engine may have lost the jobs it holds -----------------------------------------
+
+def _holding(f, n, lease_s, hk="5Quiet"):
+    """``hk`` has delivered 16 jobs, and holds ``n`` more on leases of ``lease_s``."""
+    for _ in range(2):
+        f.deliver(hk, f.ask(hk, 8))
+    f.m.board.lease_s = lease_s - 0.5
+    held = f.ask(hk, n)
+    assert len(held) == n
+    return held
+
+
+def _quiet(f):
+    return f.m._record("5Quiet", f.m._in_hand()) < 0
+
+
+def test_a_quiet_miner_leaves_its_places_and_comes_after_the_others_until_it_delivers(tmp_path):
+    f = Fleet(tmp_path, window=8)
+    held = _holding(f, 8, 100)
+    f.wait(60, "5Quiet")
+    f.ended(80)                                           # 5Works should have room for eight at half its pace
+    f.m.refill_once()
+    assert f.board() == 8
+    f.wait(1, "5Quiet")
+    f.ended(80)
+    f.m.refill_once()
+    assert f.board() == 16 and f.ask("5Quiet", 8) == [] and f.m.board.refusal is None
+    f.m.board.submit_result("5Quiet", held[0], SEQ)
+    assert len(f.ask("5Quiet", 8)) == 8
+
+
+def test_a_quiet_miner_gets_what_the_others_have_no_room_for(tmp_path):
+    f = Fleet(tmp_path, window=8)
+    _holding(f, 6, 100)
+    f.wait(99, "5Quiet")
+    assert _quiet(f) and len(f.ask("5Quiet", 8)) == 2
+    assert _quiet(f), "it still holds the others"
+
+
+@pytest.mark.parametrize("jobs, lease_s, quiet_s", [(8, 100, 60), (8, 1000, 500), (5, 1000, 800)])
+def test_a_miner_is_quiet_after_a_minute_and_the_time_its_leases_give_it_for_four_jobs(tmp_path, jobs, lease_s, quiet_s):
+    f = Fleet(tmp_path, window=8)
+    _holding(f, jobs, lease_s)
+    f.wait(quiet_s, "5Quiet")
+    assert not _quiet(f)
+    f.wait(1, "5Quiet")
+    assert _quiet(f)
+
+
+@pytest.mark.parametrize("later, quiet_s", [(0, 360), (600, 180)])      # a wait counts half as much ten minutes later
+def test_a_miner_is_quiet_after_three_times_its_longest_recent_wait(tmp_path, later, quiet_s):
+    f = Fleet(tmp_path, window=40)
+    held = _holding(f, 40, 1200)                          # the time of four leases, for one job more or less: two minutes
+    f.wait(120, "5Quiet")
+    f.deliver("5Quiet", held[:1])
+    for job_id in held[1:1 + later // 50]:                # one every 50 seconds
+        f.wait(50, "5Quiet")
+        f.deliver("5Quiet", [job_id])
+    f.wait(quiet_s, "5Quiet")
+    assert not _quiet(f)
+    f.wait(1, "5Quiet")
+    assert _quiet(f)
+
+
+def test_the_time_before_its_last_delivery_does_not_make_a_miner_quiet(tmp_path):
+    f = Fleet(tmp_path, window=18)
+    for job_id in _holding(f, 18, 1000)[:8]:
+        f.wait(50, "5Quiet")
+        f.deliver("5Quiet", [job_id])
+    f.wait(390, "5Quiet")                                 # ten jobs, 39 % of a lease each since
+    assert not _quiet(f)
+    f.wait(20, "5Quiet")
+    assert _quiet(f)
+
+
+def test_the_jobs_of_the_others_do_not_make_a_miner_quiet(tmp_path):
+    f = Fleet(tmp_path, window=8)
+    _holding(f, 1, 100)
+    assert len(f.ask("5Works", 7)) == 7
+    f.wait(99, "5Quiet")
+    assert not _quiet(f)
+
+
+def test_the_base_task_counts_for_a_quiet_miner_as_customers_jobs_do(tmp_path):
+    f = Fleet(tmp_path, window=8)
+    held = _holding(f, 8, 100)
+    for job_id in held:
+        f.m.board.job(job_id).job_class = "background"
+    f.wait(61, "5Quiet")
+    assert _quiet(f)
+    f.m.board.submit_result("5Quiet", held[0], SEQ)
+    assert not _quiet(f)
+
+
+def test_a_miner_that_had_nothing_to_do_is_not_quiet_and_that_time_is_no_wait(tmp_path):
+    f = Fleet(tmp_path, window=8)
+    f.deliver("5Quiet", _holding(f, 8, 1000))
+    f.wait(2000, "5Quiet")
+    assert not _quiet(f)
+    held = f.ask("5Quiet", 8)
+    f.wait(60, "5Quiet")
+    assert len(held) == 8 and not _quiet(f)
+    f.deliver("5Quiet", held[:1])
+    f.wait(600, "5Quiet")
+    assert _quiet(f)
+
+
+def test_a_miner_that_comes_back_to_work_has_a_minute_first(tmp_path):
+    f = Fleet(tmp_path, window=8)
+    f.deliver("5Quiet", _holding(f, 8, 100))
+    f.wait(2000, "5Quiet")
+    assert len(f.ask("5Quiet", 8)) == 8
+    f.wait(60, "5Quiet")                                  # more than half of eight leases
+    assert not _quiet(f)
+    f.wait(1, "5Quiet")
+    assert _quiet(f)
+
+
+def test_no_miner_is_quiet_for_the_time_the_market_was_down(tmp_path):
+    f = Fleet(tmp_path, window=8)
+    _holding(f, 8, 100)
+    f.m.save()
+    f.clock.t += 61
+    f.m = f.market()
+    f.ask("5Quiet", 0)
+    assert len(f.m._in_hand()["5Quiet"].jobs["o1"]) == 8 and not _quiet(f)
+
+
+@pytest.mark.parametrize("lease_s, counted_on", [(60.0, True), (1000.0, False)])
+def test_a_job_let_go_was_late_only_if_the_miner_held_it_for_long(tmp_path, lease_s, counted_on):
+    f = Fleet(tmp_path, window=1)
+    f.m.board.lease_s = lease_s
+    assert len(f.ask("5Works", 1)) == 1
+    f.wait(2000)                                          # nobody has delivered it since
+    assert (f.m._record("5Works", f.m._in_hand()) > 0) == counted_on
+
+
+def test_a_restart_of_the_market_gives_every_job_its_time_again(tmp_path):
+    f = Fleet(tmp_path)
+    for _ in range(2):
+        f.deliver("5Slow", f.ask("5Slow", 4))
+    f.m.board.lease_s = 1000.0
+    assert len(f.ask("5Slow", 4)) == 4
+    f.wait(850, "5Slow")
+    f.m.save()
+    f.m.close()
+    f.clock.t += 100
+    f.m = f.market()
+    f.m.board.lease_s = 1000.0
+    assert f.m._record("5Slow", f.m._in_hand()) > 0 and f.board() == 4
+    f.clock.t += LATE_S
+    assert f.m._record("5Slow", f.m._in_hand()) < 0
+
+
+# ---- the record -----------------------------------------------------------------------------------------------------
+
+def _counted_on(f, hk):
+    return f.m.admission.trust.counted_on(hk, f.clock.t)
+
+
+def test_a_job_let_go_counts_as_held_until_another_miner_delivers_it(tmp_path):
+    f = Fleet(tmp_path, window=1)
+    [job] = f.ask("5Lost", 1)
+    f.wait(65)
+    assert f.m._in_hand()["5Lost"].units == pytest.approx(4.2) and _counted_on(f, "5Lost") == 0.0
+    f.deliver("5Works", f.ask("5Works", 1))
+    assert f.m._in_hand()["5Lost"].units == 0.0 and _counted_on(f, "5Lost") == pytest.approx(-4.2)
+
+
+def test_a_job_delivered_in_the_end_counts_against_all_who_let_it_go(tmp_path):
+    f = Fleet(tmp_path, window=1)
+    for hk in ("5A", "5B"):
+        assert len(f.ask(hk, 1)) == 1
+        f.wait(125)
+    f.deliver("5Works", f.ask("5Works", 1))
+    assert _counted_on(f, "5A") == _counted_on(f, "5B") == pytest.approx(-4.2)
+
+
+def test_a_job_nobody_delivers_counts_against_nobody(tmp_path):
+    f = Fleet(tmp_path, window=1)
+    [job] = f.ask("5A", 1)
+    for hk in ("5B", "5C", "5D", "5E"):
+        f.wait(125)
+        assert f.ask(hk, 1) == [job]
+    f.wait(125)
+    assert f.m.board.job(job) is None and all(_counted_on(f, hk) == 0.0 for hk in ("5A", "5B", "5C", "5D", "5E"))
+
+
+def test_the_base_task_is_no_part_of_the_record(tmp_path):
+    f = Fleet(tmp_path, window=1)
+    f.source.window_jobs = 0
+    f.deliver("5Works", f.ask("5Works", 1))
+    f.m.board.submit(_job("base"), order="o1", job_class="background")
+    assert f.ask("5Lost", 1) == ["base"] and f.m._in_hand()["5Lost"].units == 0.0
+    f.wait(65)
+    assert f.ask("5New", 1) == ["base"]
+    f.deliver("5New", ["base"])
+    assert _counted_on(f, "5Lost") == _counted_on(f, "5New") == 0.0
+
+
+def _lets_go_twice(f, **engine):
+    for _ in range(2):
+        assert len(f.ask("5Lost", 3)) == 3
+        f.wait(65)
+        f.deliver("5Works", f.ask("5Works", 4))
+        f.ask("5Works", 0, **engine)
+        f.ended(0)
+
+
+def test_a_miner_that_lets_its_jobs_go_twice_in_a_row_gets_none_for_a_while(tmp_path):
+    f = Fleet(tmp_path)
+    _lets_go_twice(f)
+    f.wait(100)
+    f.ended(2)
+    assert f.ask("5Lost", 8) == [] and f.m.board.refusal is None
+    assert len(f.ask("5New", 1)) == 1, "for the others a minute is enough"
+    f.wait(500)
+    f.ended(2)
+    assert len(f.ask("5Lost", 8)) == 4, "the pause is over"
+
+
+def test_a_turn_is_kept_no_longer_in_a_pause(tmp_path):
+    f = Fleet(tmp_path)
+    _lets_go_twice(f)
+    f.m.board.submit(_job("turn", episode_id="e1", turn=1), order="o1", job_class="pressed")
+    f.ended(60)
+    assert f.ask("5Lost", 8) == []
+    f.wait(60)
+    f.ended(60)
+    assert f.ask("5Lost", 8) == ["turn"]
+
+
+@pytest.mark.parametrize("verified, came_back, got", [(True, False, 1), (False, False, 0), (True, True, 0)])
+def test_after_one_failure_a_miner_with_verified_work_starts_again_with_one_job(tmp_path, verified, came_back, got):
+    f = Fleet(tmp_path)
+    if verified:
+        f.m.admission.trust.verified("5Once")
+    f.m.admission.trust.let_go("5Once", 1e6, f.clock.t, f.clock.t, f.clock.t)
+    for job in f.m.board._jobs.values():
+        job.let_go = [["5Other", f.clock.t, f.clock.t]] if came_back else []
+    f.ended(60)                                           # 5Works should have room for all of them in time
+    jobs = f.ask("5Once", 8)
+    assert len(jobs) == got and f.ask("5Once", 8) == []
+    if got:
+        f.deliver("5Once", jobs)
+        f.ended(60)
+        assert len(f.ask("5Once", 8)) == 2, "one more than it has delivered since"
+
+
+def test_after_three_times_a_miner_starts_again_with_one_job(tmp_path):
+    f = Fleet(tmp_path)
+    f.m.admission.trust.verified("5Lost")                 # counted on for many, but for that
+    for k in range(3):
+        f.m.admission.trust.let_go("5Lost", 10.0, f.clock.t + k, f.clock.t + k, f.clock.t)
+    f.wait(1300)
+    f.ended(2)
+    got = f.ask("5Lost", 8)
+    assert len(got) == 1 and f.ask("5Lost", 8) == []
+    f.deliver("5Lost", got)
+    assert len(f.ask("5Lost", 8)) == 2
+
+
+def test_a_quiet_miner_that_let_jobs_go_makes_up_for_none(tmp_path):
+    f = Fleet(tmp_path)
+    f.m.admission.trust.verified("5Once")
+    f.m.admission.trust.let_go("5Once", 1e6, f.clock.t, f.clock.t, f.clock.t)
+    f.m.admission.trust.delivered("5Once", 1e3, f.clock.t)
+    f.ended(60)
+    f.m._quiet = lambda miner: miner == "5Once"
+    assert f.ask("5Once", 8) == []
+    del f.m._quiet
+    assert len(f.ask("5Once", 8)) == 4
+
+
+def test_no_job_is_kept_for_a_miner_that_starts_again_and_has_one(tmp_path):
+    f = Fleet(tmp_path)
+    f.m.admission.trust.verified("5Lost")
+    for k in range(3):
+        f.m.admission.trust.let_go("5Lost", 10.0, f.clock.t + k, f.clock.t + k, f.clock.t)
+    f.wait(1300)
+    f.ended(2)
+    assert len(f.ask("5Lost", 8)) == 1
+    f.m._rates.clear()
+    f.m.rooms["5Lost"].jobs = 8
+    for job in f.m.board._jobs.values():
+        job.created = f.clock.t
+    assert len(f.ask("5New", 8)) == 3
+
+
+def test_a_job_nobody_else_can_take_does_not_hold_it_back_then(tmp_path):
+    f = Fleet(tmp_path)
+    [job] = f.ask("5Lost", 1)
+    for k in range(3):
+        f.m.admission.trust.let_go("5Lost", 10.0, f.clock.t + k, f.clock.t + k, f.clock.t)
+    f.wait(1300)
+    assert f.m.board.job(job).leased_by is None
+    f.m.admission.trust.verified("5Lost")
+    f.ended(2)
+    assert len(f.ask("5Lost", 8)) == 1
+
+
+@pytest.mark.parametrize("ended, got", [(2, 0), (1, 2), (0, 4)])
+def test_a_pause_leaves_the_others_no_more_than_they_should_have_room_for(tmp_path, ended, got):
+    """An outage of the market's own can make every miner let its jobs go twice: the orders go on."""
+    f = Fleet(tmp_path)
+    _lets_go_twice(f)
+    f.ended(ended)
+    assert len(f.ask("5Lost", 8)) == got
+
+
+def test_a_pause_leaves_the_others_no_job_that_they_cannot_take(tmp_path):
+    f = Fleet(tmp_path)
+    _lets_go_twice(f, max_context=6)
+    f.source.window_jobs = 5
+    f.source.pending_jobs = lambda n: [SampleJob("long", (1, 2), 1, 5, 1.0, (), None, "ab" * 8)]
+    f.m.refill_once()
+    f.ended(60)
+    assert f.ask("5Lost", 8) == ["long"], "5Works cannot take it"
+    f.clock.t += 61
+    assert len(f.ask("5Lost", 8)) == 4, "5Works is gone"
+
+
+def test_one_engine_failure_refuses_a_miner_no_work(tmp_path):
+    f = Fleet(tmp_path, window=8)
+    assert len(f.ask("5Failed", 4)) == 4
+    assert len(f.ask("5Failed", 4)) == 4, "its engine is back; the jobs it lost still count as held"
+    f.wait(65)
+    f.deliver("5Works", f.ask("5Works", 8))
+    f.ask("5Works", 0)
+    f.m._rates.clear()
+    assert len(f.ask("5Failed", 8)) == 8
+
+
+def test_the_state_written_before_the_record_is_read(tmp_path):
+    f = Fleet(tmp_path)
+    old = {k: v for k, v in f.m.admission.snapshot().items() if k != "work"}
+    f.m.admission.restore(old)
+    assert _counted_on(f, "5Works") == 0.0

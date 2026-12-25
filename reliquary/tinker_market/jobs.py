@@ -66,7 +66,7 @@ class Adapter:
 REREAD_S = 300.0      # a gateway's lost reply is asked again within its request timeout and its backoff
 
 
-@dataclass
+@dataclass(slots=True)      # past 29 fields a plain instance costs every pass over the board twice as much
 class SampleJob:
     job_id: str
     prompt_tokens: tuple[int, ...]
@@ -81,6 +81,7 @@ class SampleJob:
     leased_at: float = 0.0
     lease_expires: float = 0.0
     refused_by: set[str] = field(default_factory=set)
+    let_go: list = field(default_factory=list)     # leases that ended without it: [miner, leased at, ended at]
     attempts: int = 0
     free_expiry: bool = False      # its lease lived through our downtime: an expiry is not its miner's
     price: float | None = None     # its lease's price and its holder's offer (pool share per token; pricing.py)
@@ -167,10 +168,12 @@ class JobBoard:
                  max_queued: int = 100_000, max_attempts: int = 5,
                  clock: Callable[[], float] = time.time, store=None,
                  routing_shape: RoutingShape | None = None, commitment_ttl_s: float = 14400.0,
-                 factors=None, rank: Callable[..., list] | None = None) -> None:
+                 factors=None, rank: Callable[..., Iterable] | None = None) -> None:
         self.vocab_size = vocab_size
         self.factors = factors                # models.spec.MarketFactors: expected units per job
-        self.rank = rank                      # (free, miner, held adapters, free tokens) -> ordered free jobs
+        # (free, miner, held adapters, free tokens) -> ordered free jobs, each asked for once the one before is leased
+        # or passed over
+        self.rank = rank
         self._contact: dict[str, float] = {}  # heartbeating miners' last contact
         self.routing_shape = routing_shape
         self.commitment_ttl_s = commitment_ttl_s
@@ -287,6 +290,9 @@ class JobBoard:
             return False
         now = self._clock() if now is None else now
         return now - self._gateway_seen > GATEWAY_QUIET_S
+
+    def lease_seconds(self, job: SampleJob) -> float:
+        return self.lease_s + len(job.prompt_tokens) / PREFILL_FLOOR_TOK_S + job.max_tokens / LEASE_TOKENS_PER_S
 
     # ---- gateway side ---------------------------------------------------------------------------------------
     def submit(self, job: SampleJob) -> None:
@@ -415,8 +421,7 @@ class JobBoard:
             samples += job.num_samples
             if room is not None:
                 room = max(0, room - (len(job.prompt_tokens) + job.max_tokens * job.num_samples))
-            default = (self.lease_s + len(job.prompt_tokens) / PREFILL_FLOOR_TOK_S
-                       + job.max_tokens / LEASE_TOKENS_PER_S)
+            default = self.lease_seconds(job)
             seconds = default if pricing is None else pricing.lease_seconds(miner, default, held_now + len(leased))
             job.leased_by, job.leased_at = miner, now
             job.lease_expires = now + seconds
@@ -520,6 +525,7 @@ class JobBoard:
                     job.attempts = max(0, job.attempts - 1)
                 else:
                     job.refused_by.add(job.leased_by)
+                    job.let_go.append([job.leased_by, job.leased_at, job.lease_expires])
                     if self.pricing is not None and not self.outage(now):
                         self.pricing.lapsed(job.leased_by, job.price)
                 job.leased_by, job.free_expiry = None, False
