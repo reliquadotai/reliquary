@@ -44,7 +44,9 @@ def test_bittensors_default_logging_mutes_what_was_imported_before_it():
 
 def test_the_rl_supervisor_logs_a_bill_still_open_a_day_after_though_a_registry_read_loads_bittensor(tmp_path):
     """The command in its own process, with its own supervisor: bittensor's import, at the first registry read,
-    muted every line, and an alert that is not given the retirement time says nothing either."""
+    muted every line, and an alert that is not given the retirement time says nothing either. The bill it saw final is
+    kept in its state directory."""
+    import json
     import subprocess
     import sys
 
@@ -56,12 +58,13 @@ from reliquary.cli import main as cli
 from reliquary.infrastructure import drand
 from reliquary.validator import rl_supervisor
 
-order = SimpleNamespace(task_id="order-a", status="retired", params={"training_order": {}}, retired_at=1)
+orders = {t: SimpleNamespace(task_id=t, status="retired", params={"training_order": {}}, retired_at=1)
+          for t in ("order-a", "order-b")}
 
 
 def read_registry():
     import bittensor
-    return {"order-a": order}
+    return orders
 
 
 def one_tick(seconds):
@@ -69,10 +72,11 @@ def one_tick(seconds):
 
 
 drand.get_current_chain = lambda: {"genesis_time": time.time() - 30 * 3600, "period": 3}
-rl_supervisor.read_registry_entries, rl_supervisor.admin_final = read_registry, lambda entry: False
+rl_supervisor.read_registry_entries, rl_supervisor.admin_final = read_registry, lambda entry: entry is orders["order-b"]
 time.sleep = one_tick
 sys.argv = ["reliquary", "rl", "supervise", "--map", sys.argv[1] + "/map.json", "--state-dir", sys.argv[1]]
 cli.app()
 """
     run = subprocess.run([sys.executable, "-c", script, str(tmp_path)], capture_output=True, text=True, timeout=300)
     assert "order-a retired 30 h ago and its bill is still not final" in run.stderr, run.stderr[-2000:]
+    assert json.loads((tmp_path / "final-bills.json").read_text()) == {"order-b": 1}

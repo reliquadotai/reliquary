@@ -393,6 +393,93 @@ def test_a_new_order_is_routed_before_the_old_retired_ones_are_checked(tmp_path,
     assert set(rig.map()["tasks"]) == {"q4-new", "q4-draining"}
 
 
+class _Checked:
+    """A supervisor on kept state: ``checks`` lists the bills it read, and each read takes a whole tick's budget."""
+
+    def __init__(self, tmp_path, monkeypatch) -> None:
+        from reliquary.validator import rl_supervisor
+
+        self.rig, self.path, self.checks = Rig(tmp_path), tmp_path / "final-bills.json", []
+        self.elapsed = 0.0
+        monkeypatch.setattr(rl_supervisor.time, "monotonic", lambda: self.elapsed)
+        self.restart()
+
+    def restart(self) -> None:
+        self.rig.sup = Supervisor(lambda: self.rig.entries, self.rig.spawn, ports=range(9100, 9103),
+                                  map_path=self.rig.map_path, clock=lambda: self.rig.now, final_of=self.final_of,
+                                  base_market_of=_q4, final_path=self.path)
+        self.checks.clear()
+
+    def final_of(self, entry) -> bool:
+        from reliquary.validator.rl_supervisor import FINAL_CHECKS_S
+
+        self.checks.append(entry.task_id)
+        self.elapsed += FINAL_CHECKS_S
+        if entry.task_id == "q4-unreadable":
+            raise OSError("storage down")
+        return entry.task_id in self.rig.final
+
+    def retire(self, task_id: str, retired_at: int | None, *, final: bool = True) -> None:
+        self.rig.add(task_id, status="retired")
+        self.rig.entries[task_id].retired_at = retired_at
+        (self.rig.final.add if final else self.rig.final.discard)(task_id)
+
+    def ticks(self, n: int) -> list[str]:
+        self.checks.clear()
+        for _ in range(n):
+            self.rig.sup.tick()
+        return list(self.checks)
+
+
+def test_a_restarted_supervisor_reaches_an_open_bill_without_checking_the_final_ones_again(tmp_path, monkeypatch):
+    c = _Checked(tmp_path, monkeypatch)
+    for n in range(4):
+        c.retire(f"q4-old{n}", 100 + n)
+    assert c.ticks(5) == [f"q4-old{n}" for n in range(4)], "one slow check a tick, each made once"
+    c.retire("q4-open", 200, final=False)                  # retired while no supervisor ran
+    c.restart()
+    assert c.ticks(1) == ["q4-open"] and c.rig.map()["tasks"]["q4-open"]["port"] == 9100
+    c.rig.final.add("q4-open")
+    c.ticks(1)
+    c.restart()
+    assert c.ticks(2) == [] and c.rig.map()["tasks"] == {}
+
+
+def test_only_a_bill_seen_final_at_its_retirement_is_kept(tmp_path, monkeypatch):
+    c = _Checked(tmp_path, monkeypatch)
+    c.retire("q4-final", 100)
+    c.retire("q4-open", 101, final=False)
+    c.retire("q4-undated", None)
+    c.retire("q4-unreadable", 102)
+    c.ticks(5)
+    assert json.loads(c.path.read_text()) == {"q4-final": 100}
+    c.retire("q4-final", 300, final=False)                 # active again since, then retired at another round
+    c.restart()
+    assert set(c.ticks(5)) == {"q4-final", "q4-open", "q4-undated", "q4-unreadable"}
+    assert "q4-final" in c.rig.map()["tasks"], "its new bill is open"
+
+
+@pytest.mark.parametrize("body", ["", "[1]", "null", '{"q4-old": "x"}', '{"q4-old": null}'])
+def test_unreadable_kept_bills_are_all_checked_again(tmp_path, monkeypatch, caplog, body):
+    (tmp_path / "final-bills.json").write_text(body)
+    c = _Checked(tmp_path, monkeypatch)
+    assert "every bill is checked again" in caplog.text
+    c.retire("q4-old", 100)
+    assert c.ticks(2) == ["q4-old"]
+    assert json.loads(c.path.read_text()) == {"q4-old": 100}
+
+
+def test_kept_bills_that_cannot_be_written_stop_nothing(tmp_path, monkeypatch):
+    c = _Checked(tmp_path, monkeypatch)
+    c.path.mkdir()                                         # a rename onto a directory fails
+    c.retire("q4-old", 100)
+    c.rig.add("q4-new")
+    assert c.ticks(3) == ["q4-old"] and set(c.rig.map()["tasks"]) == {"q4-new"}
+    c.path.rmdir()
+    c.ticks(1)
+    assert json.loads(c.path.read_text()) == {"q4-old": 100}, "written at the next tick that can"
+
+
 def test_a_retired_order_not_checked_yet_is_not_delivered(tmp_path, monkeypatch):
     from reliquary.validator import rl_supervisor
 
