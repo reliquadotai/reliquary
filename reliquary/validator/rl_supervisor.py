@@ -2,8 +2,9 @@
 reads (``{"default": task | null, "tasks": {task: {"port", "run", "model"?}}}``). ``model`` (``{"id", "revision"}``,
 from the task's generation contract) lets miners keep to tasks their engine can play.
 
-A retired task keeps its controller until its bill is final (its last period settled); then it is stopped
-(SIGTERM, SIGKILL after ``KILL_AFTER_S``). A controller that dies is restarted with a doubling delay.
+A retired task keeps its controller until its bill is final (its last period settled), whether its base is still
+listed or not; then it is stopped (SIGTERM, SIGKILL after ``KILL_AFTER_S``). A controller that dies is restarted
+with a doubling delay.
 
 The default task (bare paths) is ``RELIQUARY_RL_DEFAULT_TASK`` when kept, else the one already chosen while it is
 kept (running or restarting: the front answers 503 meanwhile), else the first task seen (``order_path`` keeps that
@@ -31,8 +32,8 @@ TICK_S = 15.0
 KILL_AFTER_S = 60.0
 BACKOFF_START_S = 30.0
 BACKOFF_MAX_S = 600.0
-NO_SPEND_ALERT_AFTER_S = 24 * 3600.0
-NO_SPEND_ALERT_EVERY_S = 3600.0
+OPEN_BILL_ALERT_AFTER_S = 24 * 3600.0       # a bill turns final about 80 min after its task retires
+OPEN_BILL_ALERT_EVERY_S = 3600.0
 SWEEP_EVERY_S = 3600.0
 # Checking that an old retired order is final lists its whole job; past this, the rest waits for the next tick.
 FINAL_CHECKS_S = 20.0
@@ -50,15 +51,15 @@ class _Running:
 
 class Supervisor:
     """``registry_reader()``: the registry's entries by task id. ``spawn(task_id, port, entry)``: a process handle
-    (``poll``/``terminate``/``kill``). ``final_of(entry)``: whether a retired task's bill is final. ``has_spend(entry)``:
-    whether its controller ever wrote a spend summary (a retired task without one for a day is logged hourly).
+    (``poll``/``terminate``/``kill``). ``final_of(entry)``: whether a retired task's bill is final.
+    ``retired_time(entry)``: when it retired, in seconds (a bill not final a day later is logged hourly; None: off).
     ``deliveries``: copies a finished order's final model for its customer (``rl_orders.pod_delivery``), and
     its ``sweep`` drops expired Tinker deliveries; None: off."""
 
     def __init__(self, registry_reader: Callable[[], Mapping[str, Any]], spawn: Callable[[str, int, Any], Any], *,
                  ports: range, map_path: Path, clock: Callable[[], float] = time.time,
                  final_of: Callable[[Any], bool], default_task: str | None = None,
-                 order_path: Path | None = None, has_spend: Callable[[Any], bool] | None = None,
+                 order_path: Path | None = None, retired_time: Callable[[Any], float] | None = None,
                  deliveries: Any = None, registry_watch: Any = None,
                  base_market_of: Callable[[Any], str | None] = lambda entry: None,
                  standing_bases: tuple[str, ...] = ()) -> None:
@@ -90,9 +91,9 @@ class Supervisor:
         self._chosen: str | None = None                            # the current default
         self._order_path = None if order_path is None else Path(order_path)
         self._order: list[str] = self._load_order()
-        self._has_spend = has_spend
+        self._retired_time = retired_time
         self._deliveries = deliveries
-        self._retired_seen: dict[str, float] = {}
+        self._open_bills: set[str] = set()                         # retired, not final when last looked at
         self._alerted_at: dict[str, float] = {}
         self._swept_at: float | None = None
 
@@ -122,7 +123,7 @@ class Supervisor:
         if entries is not None:
             steps = [*steps[:-1], lambda: self._stop_finished(entries, now), steps[-1],
                      lambda: self._start_missing(entries, now), lambda: self._read_models(entries),
-                     lambda: self._note_order(entries), lambda: self._alert_unbilled(entries, now),
+                     lambda: self._note_order(entries), lambda: self._alert_open_bills(entries, now),
                      lambda: self._deliver_finished(entries), lambda: self._sweep_expired(entries, now)]
         for step in [*steps, lambda: self._choose_default(entries), self._write_map]:
             try:
@@ -198,10 +199,12 @@ class Supervisor:
 
     def _is_final(self, task_id: str, entry: Any) -> bool:
         try:
-            return bool(self._final_of(entry))
+            final = bool(self._final_of(entry))
         except Exception as exc:
             logger.warning("rl supervisor: finality of %s unknown (%r)", task_id, exc)
             return False
+        (self._open_bills.discard if final else self._open_bills.add)(task_id)
+        return final
 
     def _revive_dead(self, now: float) -> None:
         for task_id, run in list(self._running.items()):
@@ -327,30 +330,27 @@ class Supervisor:
             visible = self._visible()
             self._chosen = min(visible, key=lambda t: (rank.get(t, len(rank)), visible[t].started, t), default=None)
 
-    def _alert_unbilled(self, entries: Mapping[str, Any], now: float) -> None:
-        if self._has_spend is None:
+    def _alert_open_bills(self, entries: Mapping[str, Any], now: float) -> None:
+        """Each bill still not final a day after its task retired, logged hourly: until it is, the platform neither
+        charges the customer nor gives the rest back."""
+        if self._retired_time is None:
             return
-        retired = {t for t in self._running if getattr(entries.get(t), "status", None) == "retired"}
-        for task_id in list(self._retired_seen):
-            if task_id not in retired:
-                self._retired_seen.pop(task_id)
-                self._alerted_at.pop(task_id, None)
-        for task_id in retired:
-            seen = self._retired_seen.setdefault(task_id, now)
+        for task_id in sorted(self._open_bills):
+            if task_id not in entries:
+                self._open_bills.discard(task_id)
+                continue
             last = self._alerted_at.get(task_id)
-            if now - seen < NO_SPEND_ALERT_AFTER_S or (last is not None and now - last < NO_SPEND_ALERT_EVERY_S):
+            if last is not None and now - last < OPEN_BILL_ALERT_EVERY_S:
                 continue
             try:
-                billed = bool(self._has_spend(entries[task_id]))
+                age = now - float(self._retired_time(entries[task_id]))
             except Exception as exc:
-                logger.warning("rl supervisor: spend summary of %s unreadable (%r)", task_id, exc)
+                logger.warning("rl supervisor: retirement of %s unknown (%r)", task_id, exc)
                 continue
-            if billed:
-                self._retired_seen[task_id] = float("inf")             # it wrote one: no alert from here on
-                continue
-            self._alerted_at[task_id] = now
-            logger.error("rl supervisor: %s retired %.0f h ago and its controller never wrote a spend summary; "
-                         "its bill cannot turn final", task_id, (now - seen) / 3600)
+            if age >= OPEN_BILL_ALERT_AFTER_S:
+                self._alerted_at[task_id] = now
+                logger.error("rl supervisor: %s retired %.0f h ago and its bill is still not final",
+                             task_id, age / 3600)
 
     def _write_map(self) -> None:
         body = json.dumps({"default": self._chosen,
@@ -438,18 +438,21 @@ BASE_MARKETS_ENV = "RELIQUARY_BASE_MARKETS"     # comma list of base model ids s
 
 def base_market_from_env(env: Mapping[str, str]) -> Callable[[Any], str | None]:
     """The supervisor's ``base_market_of``: a Tinker order, or an eval or batch order intake gave a market
-    (``params.base_market``, its model from its contract), on a listed base runs in its base's market process."""
+    (``params.base_market``, its model from its contract), on a listed base runs in its base's market process.
+    A retired one does on any base: only that market can make its bill final, and its base may have left the list
+    since (the supervisor asks only while the bill is not final)."""
     bases = {b.strip() for b in str(env.get(BASE_MARKETS_ENV, "")).split(",") if b.strip()}
 
     def of(entry: Any) -> str | None:
         from reliquary.tinker_market.task import tinker_model
 
-        model = None
-        if bases:
-            model = tinker_model(entry)
-            if model is None and (getattr(entry, "params", None) or {}).get("base_market") is True:
-                model = task_model(entry)
-        return f"base:{model['id']}@{model['revision']}" if model and model["id"] in bases else None
+        retired = getattr(entry, "status", None) == "retired"
+        if not bases and not retired:
+            return None
+        model = tinker_model(entry)
+        if model is None and (getattr(entry, "params", None) or {}).get("base_market") is True:
+            model = task_model(entry)
+        return f"base:{model['id']}@{model['revision']}" if model and (retired or model["id"] in bases) else None
     return of
 
 
@@ -521,12 +524,5 @@ def admin_final(entry: Any, *, records: Any = None) -> bool:
     return bool(training_spend(entry, summary, retired_time=_round_time(int(entry.retired_at)))["final"])
 
 
-def has_spend(entry: Any) -> bool:
-    """Whether the task's controller ever wrote a spend summary."""
-    from reliquary.validator import rl_spend
-
-    return rl_spend.read_spend(entry.task_id) is not None
-
-
-__all__ = ["DEFAULT_TASK_ENV", "StateLocked", "Supervisor", "TICK_S", "admin_final", "has_spend", "lock_state_dir",
+__all__ = ["DEFAULT_TASK_ENV", "StateLocked", "Supervisor", "TICK_S", "admin_final", "lock_state_dir",
     "read_registry_entries", "subprocess_spawn"]

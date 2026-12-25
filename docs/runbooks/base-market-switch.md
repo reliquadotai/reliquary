@@ -1,7 +1,7 @@
 # Switching a base to its per-base market
 
-One market process serves every Tinker order of a base (`reliquary/base_market`). Until a base is listed, its
-orders keep one market process each, as before. Eval and batch orders on a base market, with uploaded adapters:
+One market process serves every Tinker order of a base (`reliquary/base_market`); nothing serves an active one of
+a base that is not listed. Eval and batch orders on a base market, with uploaded adapters:
 [base-market-eval-batch.md](base-market-eval-batch.md); agentic orders played by its orchestrator:
 [base-market-agentic.md](base-market-agentic.md).
 
@@ -37,8 +37,16 @@ orders keep one market process each, as before. Eval and batch orders on a base 
 - Pay: set `RELIQUARY_BASE_MARKET_PAY=shadow` and restart.
 - Image: one from before the offers-first rule refuses every miner without an offer once the compat date has passed.
   To put it back after that date, set `RELIQUARY_BASE_MARKET_COMPAT_UNTIL` to a later one in the same restart.
-- Process: remove the base from `RELIQUARY_BASE_MARKETS` and restart. Each order gets its own market again (state in
-  `<state_dir>/<task>/`). Jobs leased on the base market at that moment expire and are re-submitted by the gateway.
+
+## Taking a base off the list
+
+1. Stop its new orders on the platform, then wait until none is active: from the next restart on nothing serves an
+   active order of the base (the supervisor logs `is on no base market; not started`).
+2. Remove the base from `RELIQUARY_BASE_MARKETS` and restart the supervisor. The base's market still runs while a
+   retired order's bill is not final, then stops: about 80 min after the last one retired.
+
+The supervisor logs `its bill is still not final` every hour for an order retired more than a day ago. The platform
+charges a training order, and gives the rest back, only once `GET /admin/v1/training/<task>/spend` says `final`.
 
 ## Gate (phase 1)
 

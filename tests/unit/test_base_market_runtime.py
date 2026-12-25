@@ -114,6 +114,24 @@ def test_detached_order_fails_queued_keeps_leased(tmp_path):
     assert c.post("/rl/trainer/tinker/jobs", json=_job("c"), headers=_gw("o1")).status_code == 400   # no new jobs
 
 
+def test_a_job_whose_lease_runs_out_after_its_order_stopped_is_failed_not_queued_for_ever(tmp_path):
+    # Taken before the stop and never delivered, it goes back to a queue no miner may take from: left there, it
+    # counts as open work and the order's bill never turns final.
+    clock = Clock()
+    tasks = {"o1": _task("o1"), "o2": _task("o2")}
+    m = _market(tmp_path, tasks, clock=clock)
+    c = _client(m)
+    c.post("/rl/trainer/tinker/jobs", json=_job("a"), headers=_gw("o1"))
+    [leased] = c.post("/rl/tinker/lease", json=_miner(max_jobs=1)).json()["jobs"]
+    tasks["o1"] = _task("o1", active=False)
+    asyncio.run(m.refresh())
+    assert m.board.job(leased["job_id"]).leased_by == "5Miner", "its miner may still deliver it"
+    clock.t += 3600
+    m.board.sweep()
+    asyncio.run(m.refresh())
+    assert m.board.job(leased["job_id"]) is None
+
+
 def test_restart_keeps_orders_jobs_and_offers(tmp_path):
     tasks = {"o1": _task("o1")}
     m = _market(tmp_path, tasks)

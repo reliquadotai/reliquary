@@ -265,3 +265,64 @@ def test_the_orders_of_a_market_share_one_record_store_and_leave_the_collector_b
     assert steps == ["loaded", "collected", "frozen", "served"]
     assert len(orders) == 3 and len({id(order.pay.records) for order in orders}) == 1
     assert stores == [{"max_pool_connections": main.STORE_CONNECTIONS}]
+
+
+def test_a_market_makes_the_bill_of_a_retired_order_it_never_ran_final_from_the_orders_records(monkeypatch, tmp_path):
+    """The supervisor starts a base's market again for a retired order whose bill is open. It may hold no state of
+    that order: every period must come from the order's records, and nothing may stay pending."""
+    import asyncio
+    import json
+    import time
+
+    import uvicorn
+
+    import reliquary.base_market.__main__ as main
+    from reliquary.admin.training import training_spend
+    from reliquary.base_market import runtime
+    from reliquary.infrastructure import corpus_record_store, storage, task_registry_store
+    from reliquary.rl_orders import pod_delivery
+    from reliquary.tinker_market import __main__ as tinker_main
+    from reliquary.validator import corpus_periods as cp
+    from reliquary.validator.rl_spend import spend_key
+    from tests.unit.test_tinker_market_checkpoints import FakeS3
+    from tests.unit.test_tinker_market_ledger import Records
+
+    order = replace(_entry("order-tinker-a", usd=0.4, status="retired"), retired_at=1)
+    public, records = FakeS3(), Records()
+    records.docs["settlement"] = {"settled": [], "pending": None, "period_paid": {"100": 0.01, "101": 0.02},
+                                  "period_tokens": {"100": 1_000_000, "101": 2_000_000}}
+    bills = []
+
+    def bill():
+        summary = json.loads(public.objects[spend_key("order-tinker-a")][0])
+        return training_spend(order, summary, retired_time=time.time() - 10 * cp.PERIOD_SECONDS)
+
+    def run(market, **kwargs):
+        asyncio.run(market.upkeep_once())
+        asyncio.run(market.settle_once())
+        bills.append(bill())
+        market.orders["order-tinker-a"].spend.clock = lambda: time.time() + 2 * cp.PERIOD_SECONDS
+        asyncio.run(market.settle_once())
+        bills.append(bill())
+        market.close()
+
+    async def read_registry(**kwargs):
+        return {"order-tinker-a": order}, None
+
+    _patch_model(monkeypatch)
+    monkeypatch.setattr(corpus_record_store, "BucketRecordStore", lambda **kwargs: records)
+    monkeypatch.setattr(task_registry_store, "read_registry", read_registry)
+    monkeypatch.setattr(storage, "public_checkpoint_client", lambda: public)
+    monkeypatch.setattr(pod_delivery, "private_client", FakeS3)
+    monkeypatch.setattr(runtime, "build_base_app", lambda market, **kwargs: market)
+    monkeypatch.setattr(tinker_main, "unmute_logs", lambda: None)
+    monkeypatch.setattr(main, "market_audit", lambda market: None)
+    monkeypatch.setattr(uvicorn, "run", run)
+    main.main(["serve", "--model-id", "Qwen/Qwen4-35B-A3B", "--revision", "c93e", "--validator-hotkey", "validator",
+               "--state-dir", str(tmp_path)])
+    first, last = bills
+    assert first["final"] is False, "the period it stopped in has not closed"
+    assert last["final"] is True and last["pending"] == {"open_jobs": 0, "unwritten": 0}
+    assert [(p["period"], p["settled"], p["paid_alpha"]) for p in last["periods"]] == [
+        (100, True, 72.0), (101, True, 144.0)]
+    assert [n for p in last["periods"] for _, n in p["buckets"]["tinker"]] == [1_000_000.0, 2_000_000.0]
