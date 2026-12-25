@@ -33,10 +33,10 @@ market's pinned revision, then serves every open market of that model in the sam
 validator: your requests are signed for it, and with another address every lease is refused (`bad signature`).
 
 **Keep `--max-model-len` at 65536.** It is the longest job you are given, prompt and output together. Its default,
-16384, leaves out the base task (16,384 output tokens on top of its prompt) and agentic work (an episode goes up to
-60,000 tokens), and nothing tells you: your leases come back empty. If vLLM refuses to start because the context does
-not fit your GPU, raise `--gpu-memory-utilization` first, then lower the length: 24576 is enough for the base task
-alone.
+16384, leaves out the base task (16,384 output tokens on top of its prompt), the benchmarks at their default length
+(32,768 output tokens) and agentic work (an episode goes up to 60,000 tokens), and nothing tells you: your leases come
+back empty. If vLLM refuses to start because the context does not fit your GPU, raise `--gpu-memory-utilization`
+first, then lower the length: 24576 is enough for the base task alone.
 
 On Qwen3.5 models the miner rewrites each adapter for vLLM as it arrives: the export's `in_proj_q/k/v` LoRAs of a
 GatedDeltaNet layer become one `in_proj_qkv` LoRA with the same product (rank 3r), so it starts vLLM with
