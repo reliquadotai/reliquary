@@ -13,7 +13,7 @@ orders keep one market process each, as before. Eval and batch orders on a base 
 | `RELIQUARY_BASE_MARKET_PAY` | `shadow` (default) or `on` |
 | `RELIQUARY_BASE_MARKET_CEILING_USD` | ceiling in USD per million work units; unset: the lowest `max_price_usd_per_mtoken` of the base's orders |
 | `RELIQUARY_ROUTING_STRIKES` | `enforce` (default), or `observe`: routing window failures are logged and counted (`routing_strikes_observed`), not struck |
-| `RELIQUARY_BASE_MARKET_COMPAT_UNTIL` | epoch seconds; before it all miners are served alike, at the ceiling without a USD offer; from it, a customer's job is kept 5 s for the cheapest offers with verified work |
+| `RELIQUARY_BASE_MARKET_COMPAT_UNTIL` | epoch seconds; before it all miners are served alike, at the ceiling without a USD offer; from it, an evaluation's or a batch's job is kept 5 s for the cheapest offers with verified work |
 
 `usd_per_alpha` and the miners' alpha per period come from the orders' registry params.
 

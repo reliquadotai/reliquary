@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 CURRENT_ORDER: ContextVar[str | None] = ContextVar("base_market_order", default=None)
 RATE_WINDOW_S = 300.0      # measured units/s: units verified-delivered over this window
 DRAIN_S = 600.0            # queued units are wanted within this
-OFFERS_FIRST_S = 5.0       # from ``compat_until`` a customer's job is kept this long for the miners served first
+OFFERS_FIRST_S = 5.0       # from ``compat_until`` an order's job is kept this long for the miners served first
 UPKEEP_EVERY_S, TICK_EVERY_S, SETTLE_EVERY_S, REFRESH_EVERY_S = 10.0, 30.0, 60.0, 60.0
 # Liveness beats on its own task: a slow upkeep (awaiting the bucket) is not downtime, a blocked loop is.
 ALIVE_EVERY_S = 5.0
@@ -356,6 +356,7 @@ class BaseMarket:
         self.admission = Admission(ceiling_usd=ceiling_usd, reliability=reliability, trust=trust or TrustRamp(),
                                    coldkey_of=coldkey_of, clock=clock)
         self.admission.probation_open = lambda: self._audit_demand()["probation_open"]
+        self._held_back: dict[str, float] = {}      # miner -> since when it gets no base task (``_rank``)
         self._lease_remaining: dict[str, tuple[object, float, float]] = {}     # order -> source, read at, units
         self.scheduler = Scheduler(self._lease_paces, clock=clock, silent=self._miner_silent)
         self.continuations = Continuations(clock=clock)     # the gateway's delivered sequences (prefix continuation)
@@ -503,23 +504,27 @@ class BaseMarket:
         return seen is not None and self.clock() - seen > MINER_SILENT_S
 
     def _kept(self, job, now: float) -> bool:
-        """A queued customer's job that only the miners served first (``Admission.first``) may take for now: from
-        ``compat_until``, for ``OFFERS_FIRST_S``, and while there are any."""
-        return (job.leased_by is None and job.job_class != "background" and now - job.created < OFFERS_FIRST_S
+        """A queued job of an evaluation or a batch that only the miners served first (``Admission.first``) may take for
+        now: from ``compat_until``, for ``OFFERS_FIRST_S``, and while there are any. Not one somebody waits for
+        (``pressed``: a training step's sampling, an agent's next turn), open to all at once."""
+        return (job.leased_by is None and job.job_class == "elastic" and now - job.created < OFFERS_FIRST_S
                 and self.pricing.applied and now >= self.compat_until and self.admission.first_to is not None)
 
     def _rank(self, free: list, miner: str, held_adapters: set[str], free_tokens: float | None) -> list:
-        """The scheduler's order, less the customers' jobs kept for the miners served first (but an episode's next turn
-        goes to the miner that holds its context). Left out without a word: a miner told why it gets nothing stays away
-        for a while, and the job would wait for it. While some are about to open to this miner it gets no base task
-        either, which would take the room they need."""
+        """The scheduler's order, less the jobs kept for the miners served first. Left out without a word: a miner told
+        why it gets nothing stays away for a while, and the job would wait for it. When some are about to open to this
+        miner it gets no base task either, which would take the room they need: for ``OFFERS_FIRST_S`` and no more, since
+        in a steady flow there is always one about to open, and the first miners take most of them before."""
         ranked = self.scheduler(free, miner, held_adapters, free_tokens)
         if self.admission.first(miner):
             return ranked
         now = self.clock()
-        opened = [j for j in ranked if j.prev_miner == miner or not self._kept(j, now)]
+        opened = [j for j in ranked if not self._kept(j, now)]
         if len(opened) == len(ranked):
+            self._held_back.pop(miner, None)
             return ranked
+        if now - self._held_back.setdefault(miner, now) >= OFFERS_FIRST_S:
+            return opened
         return [j for j in opened if j.job_class != "background"]
 
     def _lease_paces(self) -> dict[str, OrderPace]:

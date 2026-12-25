@@ -92,7 +92,7 @@ def _verdict(job_id):
 
 def test_market_per_base_end_to_end(tmp_path):
     m, c, pays, clock = _setup(tmp_path, "on")
-    m.compat_until = clock.t - 1                        # past the date: the admitted offers first
+    m.compat_until = clock.t - 1                        # past the date
     for hk, usd in (("5A", 0.20), ("5B", 0.30)):
         assert c.post("/rl/tinker/ask", json=_m(hk, micro_usd_per_munits=int(usd * 1e6))).json()["accepted"]
         m.admission.trust.verified(hk)
@@ -104,8 +104,9 @@ def test_market_per_base_end_to_end(tmp_path):
     [first] = c.post("/rl/tinker/lease", json=_m("5A", max_jobs=1, free_tokens=10_000)).json()["jobs"]
     assert first["order_id"] == "o1"                    # the order behind its floor first
     [second] = c.post("/rl/tinker/lease", json=_m("5B", max_jobs=1, free_tokens=10_000)).json()["jobs"]
-    c.post("/rl/trainer/tinker/jobs", json=_job("o2-2"), headers=_gw("o2"))     # a free job C could take
-    assert c.post("/rl/tinker/lease", json=_m("5C", max_jobs=1, wait_s=0)).json() == {"jobs": []}
+    c.post("/rl/trainer/tinker/jobs", json=_job("o2-2"), headers=_gw("o2"))
+    [third] = c.post("/rl/tinker/lease", json=_m("5C", max_jobs=1, wait_s=0)).json()["jobs"]
+    assert m.board.job(third["job_id"]).offer == 0.50   # a training step waits for no offer: at the ceiling without one
     for hk, job in (("5A", first), ("5B", second)):
         c.post("/rl/tinker/submit", json=_m(hk, job_id=job["job_id"], sequences=SEQ))
         order = job["order_id"]
