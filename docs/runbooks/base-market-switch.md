@@ -33,13 +33,16 @@ a base that is not listed. Eval and batch orders on a base market, with uploaded
    do not slow the order. An agent's turns, a training run's jobs and the base task are open to all.
 
 At any date, a miner's record of delivered work counts too ([Leases](../mining-tinker.md#leases)). The records are saved
-with the offers. A miner that starts a pause is logged: `let its customers' jobs go N times in a row: it pauses`.
+with the offers. A miner that starts a pause is logged: `let its customers' jobs go N times in a row: it pauses`. The
+pause counts from the end of the first of those leases: a short one may be over when the line is written.
 
 ## Rollback
 
 - Pay: set `RELIQUARY_BASE_MARKET_PAY=shadow` and restart.
 - Image: one from before the offers-first rule refuses every miner without an offer once the compat date has passed.
   To put it back after that date, set `RELIQUARY_BASE_MARKET_COMPAT_UNTIL` to a later one in the same restart.
+- Image: one from before the records of delivered work starts, but drops them the first time it saves its state. The
+  miners then start again from an empty record; offers and verified work stay.
 
 ## Taking a base off the list
 
