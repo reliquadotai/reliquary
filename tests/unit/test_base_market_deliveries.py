@@ -536,6 +536,134 @@ def test_jobs_a_recorded_miner_holds_for_long_leave_their_places_once_it_deliver
     assert f.board() == 10
 
 
+# ---- a miner that goes quiet: its engine may have lost the jobs it holds -----------------------------------------
+
+def _holding(f, n, lease_s, hk="5Quiet"):
+    """``hk`` has delivered 16 jobs, and holds ``n`` more on leases of ``lease_s``."""
+    for _ in range(2):
+        f.deliver(hk, f.ask(hk, 8))
+    f.m.board.lease_s = lease_s - 0.5
+    held = f.ask(hk, n)
+    assert len(held) == n
+    return held
+
+
+def _quiet(f):
+    return f.m._record("5Quiet", f.m._in_hand()) < 0
+
+
+def test_a_quiet_miner_leaves_its_places_and_comes_after_the_others_until_it_delivers(tmp_path):
+    f = Fleet(tmp_path, window=8)
+    held = _holding(f, 8, 100)
+    f.wait(60, "5Quiet")
+    f.ended(80)                                           # 5Works should have room for eight at half its pace
+    f.m.refill_once()
+    assert f.board() == 8
+    f.wait(1, "5Quiet")
+    f.ended(80)
+    f.m.refill_once()
+    assert f.board() == 16 and f.ask("5Quiet", 8) == [] and f.m.board.refusal is None
+    f.m.board.submit_result("5Quiet", held[0], SEQ)
+    assert len(f.ask("5Quiet", 8)) == 8
+
+
+def test_a_quiet_miner_gets_what_the_others_have_no_room_for(tmp_path):
+    f = Fleet(tmp_path, window=8)
+    _holding(f, 6, 100)
+    f.wait(99, "5Quiet")
+    assert _quiet(f) and len(f.ask("5Quiet", 8)) == 2
+    assert _quiet(f), "it still holds the others"
+
+
+@pytest.mark.parametrize("jobs, lease_s, quiet_s", [(8, 100, 60), (8, 1000, 500), (5, 1000, 800)])
+def test_a_miner_is_quiet_after_a_minute_and_the_time_its_leases_give_it_for_four_jobs(tmp_path, jobs, lease_s, quiet_s):
+    f = Fleet(tmp_path, window=8)
+    _holding(f, jobs, lease_s)
+    f.wait(quiet_s, "5Quiet")
+    assert not _quiet(f)
+    f.wait(1, "5Quiet")
+    assert _quiet(f)
+
+
+@pytest.mark.parametrize("later, quiet_s", [(0, 360), (600, 180)])      # a wait counts half as much ten minutes later
+def test_a_miner_is_quiet_after_three_times_its_longest_recent_wait(tmp_path, later, quiet_s):
+    f = Fleet(tmp_path, window=40)
+    held = _holding(f, 40, 1200)                          # the time of four leases, for one job more or less: two minutes
+    f.wait(120, "5Quiet")
+    f.deliver("5Quiet", held[:1])
+    for job_id in held[1:1 + later // 50]:                # one every 50 seconds
+        f.wait(50, "5Quiet")
+        f.deliver("5Quiet", [job_id])
+    f.wait(quiet_s, "5Quiet")
+    assert not _quiet(f)
+    f.wait(1, "5Quiet")
+    assert _quiet(f)
+
+
+def test_the_time_before_its_last_delivery_does_not_make_a_miner_quiet(tmp_path):
+    f = Fleet(tmp_path, window=18)
+    for job_id in _holding(f, 18, 1000)[:8]:
+        f.wait(50, "5Quiet")
+        f.deliver("5Quiet", [job_id])
+    f.wait(390, "5Quiet")                                 # ten jobs, 39 % of a lease each since
+    assert not _quiet(f)
+    f.wait(20, "5Quiet")
+    assert _quiet(f)
+
+
+def test_the_jobs_of_the_others_do_not_make_a_miner_quiet(tmp_path):
+    f = Fleet(tmp_path, window=8)
+    _holding(f, 1, 100)
+    assert len(f.ask("5Works", 7)) == 7
+    f.wait(99, "5Quiet")
+    assert not _quiet(f)
+
+
+def test_the_base_task_counts_for_a_quiet_miner_as_customers_jobs_do(tmp_path):
+    f = Fleet(tmp_path, window=8)
+    held = _holding(f, 8, 100)
+    for job_id in held:
+        f.m.board.job(job_id).job_class = "background"
+    f.wait(61, "5Quiet")
+    assert _quiet(f)
+    f.m.board.submit_result("5Quiet", held[0], SEQ)
+    assert not _quiet(f)
+
+
+def test_a_miner_that_had_nothing_to_do_is_not_quiet_and_that_time_is_no_wait(tmp_path):
+    f = Fleet(tmp_path, window=8)
+    f.deliver("5Quiet", _holding(f, 8, 1000))
+    f.wait(2000, "5Quiet")
+    assert not _quiet(f)
+    held = f.ask("5Quiet", 8)
+    f.wait(60, "5Quiet")
+    assert len(held) == 8 and not _quiet(f)
+    f.deliver("5Quiet", held[:1])
+    f.wait(600, "5Quiet")
+    assert _quiet(f)
+
+
+def test_a_miner_that_comes_back_to_work_has_a_minute_first(tmp_path):
+    f = Fleet(tmp_path, window=8)
+    f.deliver("5Quiet", _holding(f, 8, 100))
+    f.wait(2000, "5Quiet")
+    assert len(f.ask("5Quiet", 8)) == 8
+    f.wait(60, "5Quiet")                                  # more than half of eight leases
+    assert not _quiet(f)
+    f.wait(1, "5Quiet")
+    assert _quiet(f)
+
+
+def test_no_miner_is_quiet_for_the_time_the_market_was_down(tmp_path):
+    f = Fleet(tmp_path, window=8)
+    _holding(f, 8, 100)
+    f.m.save()
+    f.clock.t += 61
+    f.m = f.market()
+    f.ask("5Quiet", 0)
+    assert len(f.m._in_hand()["5Quiet"].jobs["o1"]) == 8 and not _quiet(f)
+
+
 @pytest.mark.parametrize("lease_s, counted_on", [(60.0, True), (1000.0, False)])
 def test_a_job_let_go_was_late_only_if_the_miner_held_it_for_long(tmp_path, lease_s, counted_on):
     f = Fleet(tmp_path, window=1)

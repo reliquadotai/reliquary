@@ -51,6 +51,9 @@ OFFERS_HOLD_MAX = 1024     # what these may hold of an order beside its window (
 KEPT_S, KEPT_SHARE = 60.0, 1 / 20      # at any date, this long or this share of its lease for one counted on for it
 BACK_SHARE = 1 / 4         # the same for a job that came back: it has waited a lease already
 CALLS_S = 20.0             # a miner with room calls at least this often
+QUIET_S, QUIET_TIMES, QUIET_JOBS = 60.0, 3.0, 4.0      # a miner is quiet once it has delivered none for this long, this
+                           # many times its longest recent wait, and this many leases' time over the jobs it holds
+QUIET_HALF_LIFE_S = 600.0  # a wait counts half as much this much later
 UPKEEP_EVERY_S, TICK_EVERY_S, SETTLE_EVERY_S, REFRESH_EVERY_S = 10.0, 30.0, 60.0, 60.0
 # Liveness beats on its own task: a slow upkeep (awaiting the bucket) is not downtime, a blocked loop is.
 ALIVE_EVERY_S = 5.0
@@ -452,6 +455,7 @@ class BaseMarket:
         self.rooms: dict[str, Room] = {}                    # each miner's, at its last lease call
         self._started = clock()
         self._rates: dict[str, deque] = {}
+        self._waits: dict[str, tuple[float, float]] = {}   # each miner's last delivery, its longest wait for one
         self._served: dict[str, deque] = {}
         self._delivered_units: dict[str, float] = {}
         from reliquary.tinker_market.__main__ import routing_books, routing_strike_mode
@@ -649,8 +653,22 @@ class BaseMarket:
         return out
 
     def _record(self, miner: str, in_hand: Mapping[str, InHand]) -> float:
-        """The units of customers' jobs ``miner`` can be counted on for. With more in its hands, it is in doubt."""
+        """The units of customers' jobs ``miner`` can be counted on for: none while it is quiet. With more in its hands,
+        it is in doubt."""
+        if self._quiet(miner):
+            return -math.inf
         return self.admission.trust.counted_on(miner, self.clock(), in_hand[miner].late)
+
+    def _quiet(self, miner: str) -> bool:
+        """It holds jobs and delivers none, of any class, for much longer than it lately took between two, and than its
+        leases leave it: its engine may have lost them. The next one it delivers ends that."""
+        now, (last, longest) = self.clock(), self._waits.get(miner, (math.inf, 0.0))
+        after = max(QUIET_S, QUIET_TIMES * longest)
+        if now - last <= after:                   # most miners, on every lease call: their jobs are not looked at
+            return False
+        jobs = [j for j in self.board._jobs.values() if j.leased_by == miner]
+        leases = sum((now - max(last, j.leased_at)) / max(1.0, j.lease_expires - j.leased_at) for j in jobs)
+        return leases > QUIET_JOBS and now - min(j.leased_at for j in jobs) > after
 
     def _rooms(self, in_hand: Mapping[str, InHand]) -> deque[tuple[str, Room]]:
         """The room of each miner in contact that may hold more."""
@@ -862,6 +880,9 @@ class BaseMarket:
             trust.delivered(result.miner, job.units, now)
             for miner, leased_at, ended_at in job.let_go:
                 trust.let_go(miner, job.units, leased_at, ended_at, now)
+        last, longest = self._waits.get(result.miner, (0.0, 0.0))
+        self._waits[result.miner] = now, max(now - max(last, job.leased_at or 0.0),
+                                             longest * 0.5 ** ((now - last) / QUIET_HALF_LIFE_S))
         self._rates.setdefault(result.miner, deque()).append((now, total, len(counts), 1))
         self._served.setdefault(job.order_id, deque()).append((now, total))
         self._delivered_units[job.order_id] = self._delivered_units.get(job.order_id, 0.0) + total
