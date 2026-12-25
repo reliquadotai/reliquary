@@ -192,13 +192,14 @@ def test_the_base_task_is_for_all_after_the_customers_jobs(tmp_path, hotkey):
 
 
 def _offer_first(tmp_path):
-    """A market from the cut-off date on, with one miner served first, 5Cheap; the client order's jobs counted after a
-    refill."""
+    """A market from the cut-off date on, with one miner served first, 5Cheap, and one with a dearer offer, 5Dear; the
+    client order's jobs counted after a refill."""
     clock = Clock()
     m = _market(tmp_path, Records(), clock=clock, mode="on", client_prompts=1000)
     m.compat_until = 0.0
-    m.admission.post("5Cheap", 0.10)
-    m.admission.trust.verified("5Cheap")
+    for hotkey, usd in (("5Cheap", 0.10), ("5Dear", 0.40)):
+        m.admission.post(hotkey, usd)
+        m.admission.trust.verified(hotkey)
 
     def on_board():
         m.refill_once()
@@ -231,8 +232,19 @@ def test_what_the_offers_hold_does_not_take_the_others_place(tmp_path):
     clock.t += 5.0
     assert on_board() == 5 * 64
     clock.t += 5.0
-    take("5Old", 50)
+    take("5Old", 30)
+    take("5Dear", 20)
     assert on_board() == 5 * 64, "50 held by the others and 14 open: their window"
+    m.close()
+
+
+def test_before_the_date_whoever_holds_an_orders_jobs_they_fill_its_window(tmp_path):
+    m, clock, on_board, take = _offer_first(tmp_path)
+    m.compat_until = clock.t + 60.0
+    m.tick()
+    assert on_board() == 64
+    take("5Cheap", 40)
+    assert m.admission.first("5Cheap") and on_board() == 64
     m.close()
 
 

@@ -461,7 +461,8 @@ def test_usd_ask_route_posts_to_the_admission():
     assert reply.json()["accepted"] is True and posted == [("5Miner", 0.2)]
 
 
-def test_a_refused_lease_says_why():
+@pytest.mark.parametrize("wait_s", [0, 0.2])
+def test_a_refused_lease_says_why(wait_s):
     client, board, _ = _client()
 
     class Pricing:
@@ -472,7 +473,7 @@ def test_a_refused_lease_says_why():
 
     board.pricing = Pricing()
     client.post("/rl/trainer/tinker/jobs", json=_job(), headers=AUTH)
-    reply = client.post("/rl/tinker/lease", json=_miner(max_jobs=1, wait_s=0)).json()
+    reply = client.post("/rl/tinker/lease", json=_miner(max_jobs=1, wait_s=wait_s)).json()
     assert reply == {"jobs": [], "reason": "not_admitted"}
 
 
