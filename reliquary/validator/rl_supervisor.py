@@ -222,7 +222,7 @@ class Supervisor:
         if self._retired_time is None or getattr(entry, "retired_at", None) is None or TRAINING_PARAM in entry.params:
             return False
         try:
-            return self._clock() - float(self._retired_time(entry)) >= RETIRED_ROUTE_S
+            return self._clock() - float(self._retired_time(entry)) >= OPEN_BILL_ALERT_AFTER_S
         except Exception:
             return False
 

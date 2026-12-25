@@ -421,7 +421,7 @@ class _Checked:
         return entry.task_id in self.rig.final
 
     def retire(self, task_id: str, retired_at: int | None, *, final: bool = True, training: bool = False,
-               ago_s: float = 3 * 3600.0) -> None:
+               ago_s: float = 24 * 3600.0) -> None:
         self.rig.add(task_id, status="retired")
         self.rig.entries[task_id].retired_at, self.ago[task_id] = retired_at, ago_s
         self.rig.entries[task_id].params = {"training_order": {}} if training else {"base_market": True}
@@ -462,7 +462,7 @@ def test_only_a_bill_seen_final_at_its_retirement_is_kept(tmp_path, monkeypatch)
     assert "q4-final" in c.rig.map()["tasks"], "its new bill is open"
 
 
-@pytest.mark.parametrize("why", [{"training": True}, {"ago_s": 3 * 3600.0 - 1}])
+@pytest.mark.parametrize("why", [{"training": True}, {"ago_s": 24 * 3600.0 - 1}])
 def test_a_final_bill_that_may_open_again_is_checked_at_each_start(tmp_path, monkeypatch, why):
     c = _Checked(tmp_path, monkeypatch)
     c.retire("q4-old", 100, **why)
