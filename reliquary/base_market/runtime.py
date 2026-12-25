@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 CURRENT_ORDER: ContextVar[str | None] = ContextVar("base_market_order", default=None)
 RATE_WINDOW_S = 300.0      # measured units/s: units verified-delivered over this window
 DRAIN_S = 600.0            # queued units are wanted within this
-OFFERS_FIRST_S = 5.0       # from ``compat_until`` a customer's job waits this long for a miner whose offer is admitted
+OFFERS_FIRST_S = 5.0       # from ``compat_until`` a customer's job is kept this long for the miners served first
 UPKEEP_EVERY_S, TICK_EVERY_S, SETTLE_EVERY_S, REFRESH_EVERY_S = 10.0, 30.0, 60.0, 60.0
 # Liveness beats on its own task: a slow upkeep (awaiting the bucket) is not downtime, a blocked loop is.
 ALIVE_EVERY_S = 5.0
@@ -155,7 +155,6 @@ class BaseBoard(JobBoard):
     def __init__(self, market: "BaseMarket", **kw) -> None:
         self.market = market
         self._owner: dict[str, str] = {}
-        self.kept_back = False            # whether the last lease call left out customers' jobs that open soon
         super().__init__(**kw)
         for job in self._jobs.values():
             if job.order_id:
@@ -180,15 +179,6 @@ class BaseBoard(JobBoard):
                 job.turn, job.prev_miner, job.prev_context_len = prev.turn + 1, prev.miner, prev.length
         super().submit(job)
         self._owner[job.job_id] = order
-
-    def lease(self, miner: str, **kw) -> list[dict]:
-        """A miner told why it gets nothing stays away for a while: it is not told so (here, that it holds all the base
-        task it may) while a customer's job it could take is only kept back for some seconds (``BaseMarket._rank``)."""
-        self.kept_back = False
-        out = super().lease(miner, **kw)
-        if self.refusal is not None and self.kept_back and not isinstance(self.pricing.admit(miner), str):
-            self.refusal = None
-        return out
 
     def _mine(self, job_id: str, order: str | None = None) -> None:
         owner = self._owner.get(job_id)
@@ -512,19 +502,25 @@ class BaseMarket:
         seen = self.board._contact.get(miner)           # phase 1 liveness book
         return seen is not None and self.clock() - seen > MINER_SILENT_S
 
+    def _kept(self, job, now: float) -> bool:
+        """A queued customer's job that only the miners served first (``Admission.first``) may take for now: from
+        ``compat_until``, for ``OFFERS_FIRST_S``, and while there are any."""
+        return (job.leased_by is None and job.job_class != "background" and now - job.created < OFFERS_FIRST_S
+                and self.pricing.applied and now >= self.compat_until and self.admission.first_to is not None)
+
     def _rank(self, free: list, miner: str, held_adapters: set[str], free_tokens: float | None) -> list:
-        """The scheduler's order, less the customers' jobs kept for the admitted offers: from ``compat_until``, for
-        ``OFFERS_FIRST_S`` and while there are any (but an episode's next turn goes to the miner that holds its
-        context). Left out without a word: a miner told why it gets nothing stays away for a while, and the next
-        customer's job would wait for it. The base task is for all: miners kept from it would be the idle ones, and
-        take most of what the busy ones with an offer leave."""
+        """The scheduler's order, less the customers' jobs kept for the miners served first (but an episode's next turn
+        goes to the miner that holds its context). Left out without a word: a miner told why it gets nothing stays away
+        for a while, and the job would wait for it. While some are about to open to this miner it gets no base task
+        either, which would take the room they need."""
+        ranked = self.scheduler(free, miner, held_adapters, free_tokens)
+        if self.admission.first(miner):
+            return ranked
         now = self.clock()
-        if self.pricing.applied and now >= self.compat_until and not self.admission.first(miner):
-            opened = [j for j in free if j.job_class == "background" or j.prev_miner == miner
-                      or now - j.created >= OFFERS_FIRST_S]
-            self.board.kept_back = len(opened) < len(free)
-            free = opened
-        return self.scheduler(free, miner, held_adapters, free_tokens)
+        opened = [j for j in ranked if j.prev_miner == miner or not self._kept(j, now)]
+        if len(opened) == len(ranked):
+            return ranked
+        return [j for j in opened if j.job_class != "background"]
 
     def _lease_paces(self) -> dict[str, OrderPace]:
         """``paces`` for ranking a lease: counting an order's slots on every lease call held the event loop, so its
@@ -964,9 +960,11 @@ class BaseMarket:
                 self.board._leave(job.job_id, failure=UNSERVED)
 
     def _refill(self, task_id: str, runtime: OrderRuntime) -> int:
-        """Up to the order's window of jobs on the board (leased ones included): the jobs queued."""
-        source = runtime.source
-        held = sum(1 for j in self.board._jobs.values() if j.order_id == task_id and not j.episode_id)
+        """Up to the order's window of jobs on the board: the jobs queued. Leased ones are counted, those still kept for
+        the miners served first are not: the wait would come off the order's pace."""
+        source, now = runtime.source, self.clock()
+        held = sum(1 for j in self.board._jobs.values()
+                   if j.order_id == task_id and not j.episode_id and not self._kept(j, now))
         window = self._background_window() if runtime.background else source.window_jobs
         jobs = source.pending_jobs(max(0, window - held))
         for i, job in enumerate(jobs):

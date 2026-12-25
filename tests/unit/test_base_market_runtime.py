@@ -286,6 +286,7 @@ def test_nobody_waits_without_an_offer_to_wait_for(tmp_path, mode, offer, verifi
 
 
 def test_a_miner_full_of_the_base_task_is_not_sent_away_from_a_job_about_to_open(tmp_path):
+    """Told why it gets nothing, it would not ask again before a while. Another miner's next turn is not such a job."""
     from reliquary.base_market.runtime import OFFERS_FIRST_S
 
     clock = Clock()
@@ -295,8 +296,8 @@ def test_a_miner_full_of_the_base_task_is_not_sent_away_from_a_job_about_to_open
     m.admission.post("5Cheap", 0.10)
     m.admission.trust.verified("5Cheap")
 
-    def put(name, job_class):
-        job, where = _customers_job(name, job_class)
+    def put(name, job_class, **kw):
+        job, where = _customers_job(name, job_class, **kw)
         m.board.submit(job, **where)
 
     def ask():
@@ -305,14 +306,13 @@ def test_a_miner_full_of_the_base_task_is_not_sent_away_from_a_job_about_to_open
 
     put("base1", "background")
     put("base2", "background")
+    put("turn", "pressed", episode_id="e1", turn=1, prev_miner="5Other")
     m.tick()
     assert (ask(), ask()) == (["base1"], "not_admitted")
     put("a", "pressed")
-    assert ask() is None, "kept back for the offer: it asks again at once"
+    assert ask() is None, "it asks again at once"
     clock.t += OFFERS_FIRST_S
     assert ask() == ["a"]
-    put("b", "pressed")
-    assert ask() == "not_admitted", "full of customers' work too: the next job would not be for it"
 
 
 def test_a_waiting_miner_gets_the_job_the_offers_leave(tmp_path, monkeypatch):

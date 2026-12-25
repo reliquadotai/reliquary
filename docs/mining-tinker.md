@@ -95,9 +95,9 @@ to 32,768, 3.06 up to 65,536 and 5.45 beyond, plus 0.076 for each prompt token t
 `GET /rl/<task>/auction` shows the ceiling, the number of offers, the number that cover the demand (`admitted`) and
 `first_usd_per_munits`: with verified work, an offer at that price or under comes first.
 
-When no customer job waits, the market gives you the subnet's base task. It needs no offer and has no price: it is paid
-through the chain's weights, from the fixed share of the miners' emission. That share is 10 %, split by verified work:
-output tokens for the base task, work units for customers' jobs.
+When no customer job waits, not even one about to open to you, the market gives you the subnet's base task. It needs no
+offer and has no price: it is paid through the chain's weights, from the fixed share of the miners' emission. That share
+is 10 %, split by verified work: output tokens for the base task, work units for customers' jobs.
 
 ## Pay
 

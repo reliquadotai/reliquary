@@ -165,8 +165,11 @@ def test_a_background_delivery_is_recorded_in_output_tokens_at_no_price(tmp_path
 
 
 @pytest.mark.parametrize("hotkey", ["5Dear", "5NoOffer"])
-def test_the_base_task_is_for_all_while_customers_jobs_are_kept_for_an_offer(tmp_path, hotkey):
-    m = _market(tmp_path, Records(), mode="on", client_prompts=2)
+def test_the_base_task_is_for_all_but_not_in_the_place_of_a_customers_job(tmp_path, hotkey):
+    from reliquary.base_market.runtime import OFFERS_FIRST_S
+
+    clock = Clock()
+    m = _market(tmp_path, Records(), clock=clock, mode="on", client_prompts=1)
     m.compat_until = 0.0
     asyncio.run(m.upkeep_once())
     m.admission.post("5Cheap", 0.10)
@@ -174,12 +177,39 @@ def test_the_base_task_is_for_all_while_customers_jobs_are_kept_for_an_offer(tmp
     m.admission.post("5Dear", 0.40)
     m.tick()
     assert m.admission.allowance("5Cheap") > 0 and m.admission.allowance("5Dear") == 0, "the client demand: one miner"
-    [lease] = m.board.lease(hotkey, max_jobs=1, free_tokens=100_000)
-    job = m.board._jobs[lease["job_id"]]
-    assert job.job_class == "background" and job.price == 0.0, "the client's jobs are for 5Cheap first"
+
+    def ask():
+        return [m.board._jobs[j["job_id"]] for j in m.board.lease(hotkey, max_jobs=1, free_tokens=100_000)]
+
+    assert (ask(), m.board.refusal) == ([], None), "the client's job opens to it in some seconds: it keeps its room"
+    clock.t += OFFERS_FIRST_S
+    assert [j.order_id for j in ask()] == [CLIENT]
+    [job] = ask()
+    assert job.job_class == "background" and job.price == 0.0, "no client's job is waiting"
     m.admission.trust.allowance = lambda hk, inflight: inflight    # its trust is all in flight
-    assert m.board.lease(hotkey, max_jobs=1, free_tokens=100_000) == []
-    assert m.board.refusal == "not_admitted"
+    assert (ask(), m.board.refusal) == ([], "not_admitted")
+    m.close()
+
+
+def test_jobs_kept_for_the_offers_leave_their_room_in_the_orders_window(tmp_path):
+    from reliquary.base_market.runtime import OFFERS_FIRST_S
+
+    clock = Clock()
+    m = _market(tmp_path, Records(), clock=clock, mode="on", client_prompts=1000)
+    m.compat_until = 0.0
+
+    def on_board():
+        m.refill_once()
+        return sum(1 for j in m.board._jobs.values() if j.order_id == CLIENT)
+
+    assert (on_board(), on_board()) == (64, 64), "no offer to wait for: the window as before"
+    m.admission.post("5Cheap", 0.10)
+    m.admission.trust.verified("5Cheap")
+    m.tick()
+    assert on_board() == 128, "the others have none of them to take yet"
+    assert len(m.board.lease("5Cheap", max_jobs=8, free_tokens=100_000)) == 8
+    clock.t += OFFERS_FIRST_S
+    assert on_board() == 128, "open to all, or leased: they fill the window"
     m.close()
 
 

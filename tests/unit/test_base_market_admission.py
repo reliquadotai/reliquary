@@ -64,6 +64,9 @@ def test_first_are_the_cheapest_offers_that_cover_the_demand_or_everyone_without
     assert a.first("a") and a.first("same"), "but an offer at the same price comes with it"
     assert not a.first("new"), "nothing it did is verified yet"
     assert not a.first("dear") and not a.first("none")
+    a.tick(demand_units_s=0.0, measured_units_s={"a": 200.0}, inflight={})
+    assert a.view()["admitted"] == 0
+    assert a.first("a") and not a.first("dear") and not a.first("none"), "an order may start before the next tick"
 
 
 def test_an_offer_with_no_verified_work_does_not_decide_who_is_first():
