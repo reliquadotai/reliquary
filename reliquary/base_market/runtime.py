@@ -155,6 +155,7 @@ class BaseBoard(JobBoard):
     def __init__(self, market: "BaseMarket", **kw) -> None:
         self.market = market
         self._owner: dict[str, str] = {}
+        self.kept_back = False            # whether the last lease call left out customers' jobs that open soon
         super().__init__(**kw)
         for job in self._jobs.values():
             if job.order_id:
@@ -179,6 +180,15 @@ class BaseBoard(JobBoard):
                 job.turn, job.prev_miner, job.prev_context_len = prev.turn + 1, prev.miner, prev.length
         super().submit(job)
         self._owner[job.job_id] = order
+
+    def lease(self, miner: str, **kw) -> list[dict]:
+        """A miner told why it gets nothing stays away for a while: it is not told so (here, that it holds all the base
+        task it may) while a customer's job it could take is only kept back for some seconds (``BaseMarket._rank``)."""
+        self.kept_back = False
+        out = super().lease(miner, **kw)
+        if self.refusal is not None and self.kept_back and not isinstance(self.pricing.admit(miner), str):
+            self.refusal = None
+        return out
 
     def _mine(self, job_id: str, order: str | None = None) -> None:
         owner = self._owner.get(job_id)
@@ -510,8 +520,10 @@ class BaseMarket:
         take most of what the busy ones with an offer leave."""
         now = self.clock()
         if self.pricing.applied and now >= self.compat_until and not self.admission.first(miner):
-            free = [j for j in free if j.job_class == "background" or j.prev_miner == miner
-                    or now - j.created >= OFFERS_FIRST_S]
+            opened = [j for j in free if j.job_class == "background" or j.prev_miner == miner
+                      or now - j.created >= OFFERS_FIRST_S]
+            self.board.kept_back = len(opened) < len(free)
+            free = opened
         return self.scheduler(free, miner, held_adapters, free_tokens)
 
     def _lease_paces(self) -> dict[str, OrderPace]:

@@ -285,6 +285,36 @@ def test_nobody_waits_without_an_offer_to_wait_for(tmp_path, mode, offer, verifi
     assert len(m.board.lease("5Old", max_jobs=1)) == 1
 
 
+def test_a_miner_full_of_the_base_task_is_not_sent_away_from_a_job_about_to_open(tmp_path):
+    from reliquary.base_market.runtime import OFFERS_FIRST_S
+
+    clock = Clock()
+    m = _market(tmp_path, {"o1": _task("o1")}, clock=clock, mode="on")
+    m.compat_until = clock.t
+    m.admission.trust.start_units = 1.0                       # trusted with one job at a time
+    m.admission.post("5Cheap", 0.10)
+    m.admission.trust.verified("5Cheap")
+
+    def put(name, job_class):
+        job, where = _customers_job(name, job_class)
+        m.board.submit(job, **where)
+
+    def ask():
+        got = m.board.lease("5Old", max_jobs=1)
+        return [j["job_id"] for j in got] or m.board.refusal
+
+    put("base1", "background")
+    put("base2", "background")
+    m.tick()
+    assert (ask(), ask()) == (["base1"], "not_admitted")
+    put("a", "pressed")
+    assert ask() is None, "kept back for the offer: it asks again at once"
+    clock.t += OFFERS_FIRST_S
+    assert ask() == ["a"]
+    put("b", "pressed")
+    assert ask() == "not_admitted", "full of customers' work too: the next job would not be for it"
+
+
 def test_a_waiting_miner_gets_the_job_the_offers_leave(tmp_path, monkeypatch):
     from reliquary.base_market import runtime
 
