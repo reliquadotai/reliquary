@@ -89,6 +89,21 @@ def test_from_the_third_time_a_hotkey_starts_again_with_one_job():
     assert not t.paused("a", now=back + 120, held=1e9), "it has delivered as much as it let go"
 
 
+def test_a_hotkey_makes_up_for_what_it_let_go_with_verified_work_only():
+    t = TrustRamp()
+    assert not t.makes_up("5A", 0.0)
+    t.verified("5A")
+    t.delivered("5A", 5.0, now=0.0)
+    assert not t.makes_up("5A", 0.0), "it let nothing go"
+    for hk in ("5A", "5New"):
+        t.let_go(hk, 100.0, leased_at=0.0, ended_at=60.0, now=60.0)
+    assert t.makes_up("5A", 0.0) and not t.makes_up("5A", 0.1) and not t.makes_up("5New", 0.0)
+    t.delivered("5A", 7.0, now=61.0)
+    assert t.makes_up("5A", 7.0) and not t.makes_up("5A", 7.1)
+    t.delivered("5A", 90.0, now=62.0)
+    assert not t.makes_up("5A", 0.0), "it has made up for it"
+
+
 def test_a_hotkey_that_delivers_more_than_it_lets_go_never_pauses():
     t, at = TrustRamp(), 0.0
     for _ in range(20):                                   # one job in three lost, wave after wave

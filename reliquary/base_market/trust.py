@@ -90,6 +90,12 @@ class TrustRamp:
             now < work.last + min(PAUSE_S * 2.0 ** min(work.times - 2, 10), PAUSE_MAX_S)
             or (work.times > 2 and held > work.since))
 
+    def makes_up(self, hk: str, held: float) -> bool:
+        """It let its jobs go, has verified work, and holds no more than it delivered since: it gets one job more,
+        whatever its record, or it could never make up for them."""
+        work = self._work.get(hk)
+        return work is not None and work.times > 0 and self.proven(hk) and held <= work.since
+
     def gave(self, hk: str) -> float:
         """When it last delivered a customer's job."""
         return work.gave if (work := self._work.get(hk)) is not None else 0.0

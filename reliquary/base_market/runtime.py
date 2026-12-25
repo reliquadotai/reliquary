@@ -612,17 +612,21 @@ class BaseMarket:
     def _shown(self, free: list, miner: str, held_adapters: set[str], free_tokens: float | None) -> Iterable:
         """What the board may lease ``miner``, in this order: ``_rank``, less the client jobs left for others
         (``_awaits``). Beyond what it can be counted on for, they are left for a while; in a pause, all of those that
-        the others should have room for within ``PAUSE_S``. The board leases a job, or does not, before it asks for the
-        next."""
+        the others should have room for within ``PAUSE_S``. An episode gives up on a turn that waits too long: one is
+        left no longer in a pause, and one that came back not at all. The board leases a job, or does not, before it
+        asks for the next."""
         now, in_hand, rooms, too_big, trust = self.clock(), self._in_hand(), None, math.inf, self.admission.trust
         held, record = in_hand[miner].held, self._record(miner, in_hand)
         spare = record - in_hand[miner].units
         for j in self._rank(free, miner, held_adapters, free_tokens):
-            if j.job_class != "background" and j.prev_miner != miner and _need(j) < too_big:
+            if (j.job_class != "background" and j.prev_miner != miner and _need(j) < too_big
+                    and not (j.episode_id and j.let_go)):
                 paused, credit = trust.paused(miner, now, held), _uncounted(j, trust.gave(miner), trust.credit(miner))
-                if paused or j.units > spare - credit:
+                makes_up = record > -math.inf and not j.let_go and trust.makes_up(miner, held)
+                if paused or (j.units > spare - credit and not makes_up):
                     rooms = self._rooms(in_hand) if rooms is None else rooms
-                    if self._awaits(j, rooms, waited_s=-PAUSE_S if paused else now - _free_since(j), miner=miner,
+                    waited_s = -PAUSE_S if paused and not j.episode_id else now - _free_since(j)
+                    if self._awaits(j, rooms, waited_s=waited_s, miner=miner,
                                     than=-math.inf if paused or record <= credit else spare - credit):
                         continue
             yield j
@@ -676,7 +680,8 @@ class BaseMarket:
         for hk, seen in self.board._contact.items():
             hand, room = in_hand[hk], self.rooms.get(hk)
             if (room is not None and now - seen <= MINER_SILENT_S
-                    and hand.held < self.pricing.allowed(hk, hand.held)):
+                    and hand.held < self.pricing.allowed(hk, hand.held)
+                    and not self.admission.trust.paused(hk, now, hand.held)):
                 record = self._record(hk, in_hand)
                 out.append((hk, replace(room, jobs=room.jobs if now - room.at <= CALLS_S else 0, idle=hand.idle,
                                         ends=self._rate(self._rates, hk, now, of=3),

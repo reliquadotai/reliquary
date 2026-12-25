@@ -290,6 +290,30 @@ def test_the_next_turn_goes_to_the_miner_that_holds_its_context(tmp_path):
     assert f.ask("5New", 8) == ["turn"]
 
 
+def test_a_turn_that_came_back_is_kept_for_nobody(tmp_path):
+    """``submit_and_wait`` gives up on it a second after its lease."""
+    f = Fleet(tmp_path, window=1)
+    f.source.window_jobs = 0
+    f.deliver("5Works", f.ask("5Works", 1))
+
+    async def go():
+        turn = _job("turn", episode_id="e1", turn=0, order_id="o1", job_class="pressed")
+        wait = asyncio.create_task(f.m.submit_and_wait("o1", turn, 0.05))
+        await asyncio.sleep(0.01)
+        assert f.ask("5Slow", 1) == ["turn"]
+        f.m.board.job("turn").lease_expires = f.clock.t
+        await asyncio.sleep(0.1)                          # past the timeout: it is awaited to the end of its lease
+        f.clock.t += 1
+        f.m.admission.trust.delivered("5Works", 1.0, f.clock.t)
+        f.ended(60)                                       # it should have room for the turn in time
+        f.ask("5Works", 0)
+        assert f.ask("5New", 1) == ["turn"]
+        f.m.board.submit_result("5New", "turn", SEQ)
+        return await wait
+
+    assert asyncio.run(go()).miner == "5New"
+
+
 def test_the_base_tasks_jobs_are_kept_for_nobody(tmp_path):
     f = Fleet(tmp_path)
     f.deliver("5Works", f.ask("5Works", 16))              # room for twelve more
@@ -757,6 +781,34 @@ def test_a_miner_that_lets_its_jobs_go_twice_in_a_row_gets_none_for_a_while(tmp_
     assert len(f.ask("5Lost", 8)) == 4, "the pause is over"
 
 
+def test_a_turn_is_kept_no_longer_in_a_pause(tmp_path):
+    f = Fleet(tmp_path)
+    _lets_go_twice(f)
+    f.m.board.submit(_job("turn", episode_id="e1", turn=1), order="o1", job_class="pressed")
+    f.ended(60)
+    assert f.ask("5Lost", 8) == []
+    f.wait(60)
+    f.ended(60)
+    assert f.ask("5Lost", 8) == ["turn"]
+
+
+@pytest.mark.parametrize("verified, came_back, got", [(True, False, 1), (False, False, 0), (True, True, 0)])
+def test_after_one_failure_a_miner_with_verified_work_starts_again_with_one_job(tmp_path, verified, came_back, got):
+    f = Fleet(tmp_path)
+    if verified:
+        f.m.admission.trust.verified("5Once")
+    f.m.admission.trust.let_go("5Once", 1e6, f.clock.t, f.clock.t, f.clock.t)
+    for job in f.m.board._jobs.values():
+        job.let_go = [["5Other", f.clock.t, f.clock.t]] if came_back else []
+    f.ended(60)                                           # 5Works should have room for all of them in time
+    jobs = f.ask("5Once", 8)
+    assert len(jobs) == got and f.ask("5Once", 8) == []
+    if got:
+        f.deliver("5Once", jobs)
+        f.ended(60)
+        assert len(f.ask("5Once", 8)) == 2, "one more than it has delivered since"
+
+
 def test_after_three_times_a_miner_starts_again_with_one_job(tmp_path):
     f = Fleet(tmp_path)
     f.m.admission.trust.verified("5Lost")                 # counted on for many, but for that
@@ -768,6 +820,33 @@ def test_after_three_times_a_miner_starts_again_with_one_job(tmp_path):
     assert len(got) == 1 and f.ask("5Lost", 8) == []
     f.deliver("5Lost", got)
     assert len(f.ask("5Lost", 8)) == 2
+
+
+def test_a_quiet_miner_that_let_jobs_go_makes_up_for_none(tmp_path):
+    f = Fleet(tmp_path)
+    f.m.admission.trust.verified("5Once")
+    f.m.admission.trust.let_go("5Once", 1e6, f.clock.t, f.clock.t, f.clock.t)
+    f.m.admission.trust.delivered("5Once", 1e3, f.clock.t)
+    f.ended(60)
+    f.m._quiet = lambda miner: miner == "5Once"
+    assert f.ask("5Once", 8) == []
+    del f.m._quiet
+    assert len(f.ask("5Once", 8)) == 4
+
+
+def test_no_job_is_kept_for_a_miner_that_starts_again_and_has_one(tmp_path):
+    f = Fleet(tmp_path)
+    f.m.admission.trust.verified("5Lost")
+    for k in range(3):
+        f.m.admission.trust.let_go("5Lost", 10.0, f.clock.t + k, f.clock.t + k, f.clock.t)
+    f.wait(1300)
+    f.ended(2)
+    assert len(f.ask("5Lost", 8)) == 1
+    f.m._rates.clear()
+    f.m.rooms["5Lost"].jobs = 8
+    for job in f.m.board._jobs.values():
+        job.created = f.clock.t
+    assert len(f.ask("5New", 8)) == 3
 
 
 def test_a_job_nobody_else_can_take_does_not_hold_it_back_then(tmp_path):

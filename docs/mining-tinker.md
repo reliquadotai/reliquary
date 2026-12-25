@@ -79,17 +79,20 @@ count, and what is a day old counts half as much.
   task. You keep the jobs you hold beyond your record, and the miners that have delivered are given more of the same
   orders meanwhile.
 - **A job that came back** has waited a lease already: it is kept up to a quarter of its lease, for the miners that have
-  delivered customers' jobs since it was first leased. The first 500,000 units do not count for it.
+  delivered customers' jobs since it was first leased. The first 500,000 units do not count for it. An agent's turn that
+  came back is kept for nobody: its episode does not wait that long.
 - **You are quiet** when you hold jobs, the base task's included, and deliver none for a minute, for three times your
   longest recent wait between two deliveries, and for the time your leases give you to finish four of them. You are then
   counted on for nothing until your next delivery: customers' jobs come to you after the others. An engine that has just
   started again may be quiet until its first delivery; the base task goes on coming.
 - **A job is late** once you have held it for two thirds of its lease, and 15 minutes at least. With a late job and no
   delivery for 15 minutes, you are counted on for nothing until your next delivery.
-- **Letting your jobs go once does no more than that**, whatever your engine held. If you then let go of more work than
-  you have delivered since, you pause: for 10 minutes from the end of the first of those leases, you get no customer's
-  job that a miner counted on should have room for in the next ten. Each further time in a row doubles that, up to a
-  day; you then start again with one job, plus as much as you deliver. It is over once you have delivered as much as
+- **Letting your jobs go once does no more than that**, whatever your engine held. With verified work, you make up for
+  it at the pace you deliver: even beyond your record, new jobs are not kept from you while you hold no more than you
+  have delivered since, one job to start with. If you then let go of more work than you have delivered since, you pause:
+  for 10 minutes from the end of the first of those leases, you get no customer's job that a miner counted on should
+  have room for in the next ten (an agent's turn is kept a minute only). Each further time in a row doubles that, up to
+  a day; you then start again with one job, plus as much as you deliver. It is over once you have delivered as much as
   you let go in all.
 
 **Leave the miner running after its last delivery.** The audit or the training run can ask for the routing of a
