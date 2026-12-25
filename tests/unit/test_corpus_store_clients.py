@@ -1,6 +1,6 @@
 """The bound stores keep one S3 client alive instead of building one per call:
-building an aiobotocore client re-reads botocore's service model, and that
-alone held the corpus validator's event loop at one full core."""
+one per call, each parsing botocore's service model, held the corpus
+validator's event loop at one full core."""
 
 from __future__ import annotations
 
@@ -197,3 +197,26 @@ def test_concurrent_first_calls_build_a_single_client():
 
     asyncio.run(scenario())
     assert len(built) == 1
+
+
+def test_a_second_client_reads_no_description_again_and_has_its_own_session(monkeypatch):
+    # Each client parsed botocore's descriptions for itself: ~0.1 s of its caller's loop, ~35,000 objects.
+    from botocore import loaders
+
+    from reliquary.infrastructure import storage
+
+    read, sessions = [], []
+    load, get_session = loaders.JSONFileLoader.load_file, storage.get_session
+    monkeypatch.setattr(loaders.JSONFileLoader, "load_file",
+                        lambda self, path: read.append(path) or load(self, path))
+    monkeypatch.setattr(storage, "get_session", lambda: sessions.append(get_session()) or sessions[-1])
+    storage._descriptions.cache_clear()
+
+    async def scenario():
+        async with storage.get_s3_client("account", "key", "secret"):
+            for_the_first = len(read)
+            async with storage.get_s3_client("account", "key", "secret"):
+                assert for_the_first > 0 and len(read) == for_the_first
+                assert len(sessions) == 2
+
+    asyncio.run(scenario())

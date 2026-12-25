@@ -106,3 +106,25 @@ def test_open_file_limit_raise_is_best_effort(monkeypatch):
 
     monkeypatch.setattr(cli.resource, "setrlimit", refuse)
     cli._raise_open_file_limit()  # must not raise
+
+
+@pytest.mark.parametrize("command", ["front", "supervise"])
+def test_the_rl_front_and_its_supervisor_raise_the_open_file_limit(monkeypatch, tmp_path, command):
+    # Each miner's call holds two files open in the front: its own connection and the market's.
+    import uvicorn
+    from typer.testing import CliRunner
+
+    import reliquary.cli.main as cli
+    from reliquary.validator import rl_supervisor
+
+    calls = []
+
+    def locked(_state_dir):
+        raise rl_supervisor.StateLocked("another supervisor holds it")
+
+    monkeypatch.setattr(cli, "_raise_open_file_limit", lambda: calls.append("raised"))
+    monkeypatch.setattr(rl_supervisor, "lock_state_dir", locked)
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: calls.append("served"))
+    options = {"front": [], "supervise": ["--state-dir", str(tmp_path)]}[command]
+    CliRunner().invoke(cli.app, ["rl", command, "--map", str(tmp_path / "map.json"), *options])
+    assert calls == {"front": ["raised", "served"], "supervise": ["raised"]}[command]

@@ -111,11 +111,11 @@ class _Slot:
 class _ClientPool:
     """One long-lived S3 client per event loop, instead of one per call.
 
-    Building an aiobotocore client re-reads and parses botocore's service
-    model, which held the corpus validator's loop at a full core. A client is
-    retired after a connection-level error (a server answer such as 404 or 412
-    is not one) or past ``max_age_seconds``, and closed once its last in-flight
-    call returns.
+    Building an aiobotocore client holds its caller's loop for some 10 ms (one
+    per call held the corpus validator's at a full core, when each also parsed
+    botocore's service model). A client is retired after a connection-level
+    error (a server answer such as 404 or 412 is not one) or past
+    ``max_age_seconds``, and closed once its last in-flight call returns.
     """
 
     def __init__(
