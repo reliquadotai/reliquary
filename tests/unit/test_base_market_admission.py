@@ -107,6 +107,24 @@ def test_an_offer_that_ran_out_is_not_served_first():
     assert a.first("worker") and not a.first("gone")
 
 
+def test_a_silent_miner_does_not_decide_who_is_first():
+    a, _ = _adm()
+    for hk, usd in (("gone", 0.10), ("worker", 0.30)):
+        a.post(hk, usd)
+        a.trust.verified(hk)
+
+    def tick(*silent):
+        a.tick(demand_units_s=10.0, measured_units_s={"gone": 200.0, "worker": 200.0}, inflight={},
+               silent=silent.__contains__)
+
+    tick()
+    assert a.view()["first_usd_per_munits"] == 0.10 and not a.first("worker")
+    tick("gone")
+    assert a.view()["first_usd_per_munits"] == 0.30 and a.first("worker") and not a.first("none")
+    tick("gone", "worker")
+    assert a.first("none"), "nobody is left to wait for"
+
+
 def test_last_admitted_kept_by_hysteresis():
     a, _ = _adm()
     for hk, p in (("a", 0.10), ("b", 0.20)):
@@ -173,6 +191,10 @@ def test_snapshot_restore_keeps_offers_and_allowances():
     b = Admission(ceiling_usd=0.5, reliability=lambda hk: 1.0, trust=TrustRamp(start_units=1000.0), clock=clock)
     b.restore(a.snapshot())
     assert b.offer_of("a") == 0.10 and b.allowance("a") == a.allowance("a")
+    older = a.snapshot()
+    del older["first_to"]                              # written before some offers were served first
+    b.restore(older)
+    assert b.offer_of("a") == 0.10 and b.first_to is None
 
 
 def test_probation_slots_per_coldkey():
