@@ -104,8 +104,9 @@ def _serves_tools(document: Mapping[str, Any], tools_version: str | None) -> boo
 
 # Per machine, per poll: the whole fetch (connect, headers, body) must fit in this.
 FETCH_TIMEOUT_S = 4.0
-# A capacity report is a few KiB (its image list dominates); anything past this is refused.
-MAX_REPORT_BYTES = 1024 * 1024
+# A capacity report's size is its image list: about 160 bytes an image, one image a task for an environment that
+# builds one each, so a gateway serving many environments lists thousands. Room for some 50,000; past it, refused.
+MAX_REPORT_BYTES = 8 * 1024 * 1024
 # Budget name -> the cap a capacity report states for it.
 _CAPS = {"max_calls": "max_calls", "cpu_s": "max_cpu_s", "per_call_timeout_s": "max_call_timeout_s",
          "wall_s": "max_wall_s", "memory_bytes": "max_memory_bytes", "pids": "max_pids",
@@ -162,6 +163,10 @@ async def http_fetch_report(address: str, *, timeout: float = FETCH_TIMEOUT_S,
 
     limit = MAX_REPORT_BYTES if max_bytes is None else max_bytes
 
+    def too_large() -> None:
+        # Said, unlike the other failures: the machine is up, and it is left out until its report shrinks.
+        logger.warning("the capacity report of %s is larger than %d bytes; refused", address, limit)
+
     async def fetch() -> dict | None:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False,
                                      transport=transport) as client:
@@ -173,13 +178,15 @@ async def http_fetch_report(address: str, *, timeout: float = FETCH_TIMEOUT_S,
                 if response.headers.get("content-encoding", "identity").lower() != "identity":
                     return None
                 announced = response.headers.get("content-length")
-                if announced is not None and (not announced.isdigit() or int(announced) > limit):
+                if announced is not None and not announced.isdigit():
                     return None
+                if announced is not None and int(announced) > limit:
+                    return too_large()
                 body = bytearray()
                 async for chunk in response.aiter_raw():
                     body += chunk
                     if len(body) > limit:
-                        return None
+                        return too_large()
         return json.loads(bytes(body))
 
     try:
