@@ -235,14 +235,17 @@ def test_what_the_offers_hold_does_not_take_the_others_place(tmp_path):
     m.close()
 
 
-def test_the_offers_hold_one_window_of_an_order_on_top_and_no_more(tmp_path):
+def test_what_the_offers_hold_of_an_order_has_a_limit(tmp_path, monkeypatch):
+    from reliquary.base_market import runtime
+
+    monkeypatch.setattr(runtime, "OFFERS_HOLD_MAX", 100)
     m, clock, on_board, _ = _offer_first(tmp_path)
     m.tick()
-    for _ in range(5):                                 # it takes all it is offered, and delivers nothing
+    for _ in range(9):                                 # it takes all it is offered, and delivers nothing
         m.refill_once()
         m.board.lease("5Cheap", max_jobs=1000, free_tokens=10**7)
         clock.t += 2.0
-    assert on_board() == 128
+    assert on_board() == 64 + 100
     m.close()
 
 

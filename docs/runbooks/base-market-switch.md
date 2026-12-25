@@ -29,8 +29,8 @@ orders keep one market process each, as before. Eval and batch orders on a base 
    - Each lease is paid its miner's own offer per work unit, on the collector rail, bounded by the ceiling.
    - Check the first settled archive of each order: `pricing` and `payout_rail: collector`, rewards = units x each lease's price.
 4. **From the compat date** offers come first. Customers' orders go on even if nobody has one: what they leave for 5 s is
-   open to every miner. What the miners served first hold comes on top of an order's window of 64 jobs, up to as much
-   again, so slow ones do not slow the order. An agent's turns, a training run's jobs and the base task are open to all.
+   open to every miner. What the miners served first hold does not count in an order's window of 64 jobs, so slow ones
+   do not slow the order. An agent's turns, a training run's jobs and the base task are open to all.
 
 ## Rollback
 

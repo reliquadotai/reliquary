@@ -46,6 +46,7 @@ CURRENT_ORDER: ContextVar[str | None] = ContextVar("base_market_order", default=
 RATE_WINDOW_S = 300.0      # measured units/s: units verified-delivered over this window
 DRAIN_S = 600.0            # queued units are wanted within this
 OFFERS_FIRST_S = 5.0       # from ``compat_until`` an order's question is kept this long for the miners served first
+OFFERS_HOLD_MAX = 1024     # what these may hold of an order beside its window (``_refill``)
 UPKEEP_EVERY_S, TICK_EVERY_S, SETTLE_EVERY_S, REFRESH_EVERY_S = 10.0, 30.0, 60.0, 60.0
 # Liveness beats on its own task: a slow upkeep (awaiting the bucket) is not downtime, a blocked loop is.
 ALIVE_EVERY_S = 5.0
@@ -959,16 +960,16 @@ class BaseMarket:
                 self.board._leave(job.job_id, failure=UNSERVED)
 
     def _refill(self, task_id: str, runtime: OrderRuntime) -> int:
-        """Up to the order's window of jobs on the board: the jobs queued. Leased ones are counted. Those kept for the
-        miners served first are not, and what these hold comes on top, up to as much again: however slow they are, the
-        others go on at the order's usual pace."""
+        """Up to the order's window of jobs on the board: the jobs queued. Leased ones are counted, but not those kept
+        for the miners served first, nor what these hold: however slow they are, the others go on at the order's usual
+        pace."""
         source, now = runtime.source, self.clock()
         held = [j.leased_by for j in self.board._jobs.values()
                 if j.order_id == task_id and not j.episode_id and not self._kept(j, now)]
         window = self._background_window() if runtime.background else source.window_jobs
-        on_top = 0 if runtime.background or not self._offers_first(now) else min(
-            window, sum(1 for miner in held if miner is not None and self.admission.first(miner)))
-        jobs = source.pending_jobs(max(0, window + on_top - len(held)))
+        beside = 0 if runtime.background or not self._offers_first(now) else min(
+            OFFERS_HOLD_MAX, sum(1 for miner in held if miner is not None and self.admission.first(miner)))
+        jobs = source.pending_jobs(max(0, window + beside - len(held)))
         for i, job in enumerate(jobs):
             try:
                 self.board.submit(job, order=task_id, job_class=job.job_class)
