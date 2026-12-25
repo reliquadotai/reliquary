@@ -149,11 +149,6 @@ class Admission:
         cur = self._allow.get(hotkey, [None, None])[0]
         return float(cur or 0.0)
 
-    def refusal(self, hotkey: str) -> dict:
-        if self.offer_of(hotkey) is None:
-            return {"error": "no_offer"}
-        return {"error": "not_admitted", "cutoff_usd_per_munits": self._cutoff}
-
     def view(self) -> dict:
         now = self.clock()
         return {"cutoff_usd_per_munits": self._cutoff, "first_usd_per_munits": self.first_to,

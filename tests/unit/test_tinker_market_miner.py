@@ -782,14 +782,14 @@ def test_ask_posts_usd_offer():
     assert body["micro_usd_per_munits"] == 290_000 and "micro_alpha_per_mtoken" not in body
 
 
-def test_not_admitted_backs_off_and_logs_cutoff(caplog):
+def test_not_admitted_backs_off_and_is_logged(caplog):
     from reliquary.tinker_market.miner import NOT_ADMITTED_BACKOFF_S, TinkerMiner
 
     clock, calls = [1000.0], []
 
     def post(url, body):
         calls.append(url)
-        return {"jobs": [], "reason": "not_admitted", "cutoff_usd_per_munits": 0.1}
+        return {"jobs": [], "reason": "not_admitted"}
 
     m = TinkerMiner(hotkey="5M", sign=lambda b: "sig", validator_hotkey="5V", generator=_FreeGen(), cache=None,
                     eos_ids=[0], post=post, now=lambda: clock[0], wait_s=0)
@@ -797,7 +797,7 @@ def test_not_admitted_backs_off_and_logs_cutoff(caplog):
     with caplog.at_level("INFO", logger="reliquary.tinker_market.miner"):
         m.lease(4, 0)
         m.lease(4, 0)
-    assert len(calls) == 1 and "0.1" in caplog.text
+    assert len(calls) == 1 and "not_admitted" in caplog.text
     clock[0] += NOT_ADMITTED_BACKOFF_S + 1
     m.lease(4, 0)
     assert len(calls) == 2

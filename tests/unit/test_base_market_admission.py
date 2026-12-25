@@ -173,15 +173,7 @@ def test_expired_offer_not_admitted():
     a.post("a", 0.10)
     clock.t += 3601
     a.tick(demand_units_s=1e9, measured_units_s={"a": 10.0}, inflight={})
-    assert a.allowance("a") == 0 and a.refusal("a") == {"error": "no_offer"}
-
-
-def test_refusal_names_cutoff_price():
-    a, _ = _adm()
-    for hk, p in (("a", 0.10), ("b", 0.30)):
-        a.post(hk, p)
-    a.tick(demand_units_s=10.0, measured_units_s={"a": 100.0, "b": 100.0}, inflight={})
-    assert a.refusal("b") == {"error": "not_admitted", "cutoff_usd_per_munits": 0.10}
+    assert a.allowance("a") == 0 and a.offer_of("a") is None
 
 
 def test_snapshot_restore_keeps_offers_and_allowances():

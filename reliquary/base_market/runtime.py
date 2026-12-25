@@ -292,9 +292,6 @@ class BasePricing:
             self.market.tick()                 # a new or changed offer counts now, not at the next tick
         return why
 
-    def refusal_detail(self, hotkey: str) -> dict:
-        return self.market.admission.refusal(hotkey)
-
     def granted(self, grant) -> None:
         pass
 
