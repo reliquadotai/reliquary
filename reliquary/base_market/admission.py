@@ -160,7 +160,8 @@ class Admission:
         return {"offers": {hk: [o.usd_per_munits, o.posted_at, o.priced_at] for hk, o in self._offers.items()},
                 "allow": {hk: list(v) for hk, v in self._allow.items()}, "admitted": sorted(self._admitted),
                 "cutoff": self._cutoff, "first_to": self.first_to, "seasoned": sorted(self._seasoned),
-                "trust": self.trust.snapshot(), "work": self.trust.work_snapshot()}
+                "trust": self.trust.snapshot(), "work": self.trust.work_snapshot(),
+                "failed": self.trust.failed_snapshot()}
 
     def restore(self, d: dict) -> None:
         self._offers = {hk: Offer(hk, float(v[0]), float(v[1]), float(v[2])) for hk, v in d.get("offers", {}).items()}
@@ -171,3 +172,4 @@ class Admission:
         self._seasoned = set(d.get("seasoned", ())) | {hk for hk, v in self._allow.items() if v[0]}
         self.trust.restore(d.get("trust", {}))
         self.trust.restore_work(d.get("work", {}))
+        self.trust.restore_failed(d.get("failed", ()))

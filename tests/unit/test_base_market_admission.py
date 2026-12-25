@@ -1,6 +1,8 @@
 """USD offers and merit admission on the per-base market (LoRA market phase 1)."""
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from reliquary.base_market.admission import Admission
@@ -212,6 +214,11 @@ def test_verified_work_opens_the_first_offer_while_probation_is_closed():
     a.trust.failed("refused")
     assert a.post("refused", 0.1) == "probation_full"
     assert "refused" not in a.trust.snapshot()               # restored under a lower start, it is not proven either
+    b, _ = _adm()
+    b.restore(saved := json.loads(json.dumps(a.snapshot())))
+    assert not b.trust.new("refused") and b.trust.new("new"), "a restart forgives no failure"
+    b.restore({k: v for k, v in saved.items() if k != "failed"})     # saved by an older version
+    assert b.trust.new("refused")
 
 
 def test_a_silent_miner_does_not_cover_demand():

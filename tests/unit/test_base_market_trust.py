@@ -104,6 +104,43 @@ def test_a_hotkey_makes_up_for_what_it_let_go_with_verified_work_only():
     assert not t.makes_up("5A", 0.0), "it has made up for it"
 
 
+def test_a_hotkey_is_new_until_it_delivers_or_lets_go_of_a_customers_job():
+    t = TrustRamp()
+    t.verified("a")
+    assert t.new("a") and t.new("b"), "the base task does not count"
+    t.delivered("a", 100.0, now=1.0)
+    t.let_go("b", 100.0, leased_at=0.0, ended_at=5.0, now=10.0)
+    assert not t.new("a") and not t.new("b")
+    t.failed("a")
+    assert not t.new("a")
+    t.failed("c")
+    assert not t.new("c"), "on the base task too"
+    t.verified("c")
+    assert t.new("c")
+
+
+def test_after_a_confirmed_failure_a_hotkey_makes_up_again_from_one_job():
+    t = TrustRamp()
+    end = _wave(t, "a", at=_wave(t, "a", at=_wave(t, "a", at=0.0)))
+    t.verified("a")
+    t.delivered("a", 500.0, now=end)
+    now = end + 2 * PAUSE_S
+    assert t.makes_up("a", 500.0) and not t.paused("a", now=now, held=500.0)
+    t.failed("a")
+    t.verified("a")
+    assert t.makes_up("a", 0.0) and not t.makes_up("a", 1.0) and t.paused("a", now=now, held=1.0)
+
+
+@pytest.mark.parametrize("late_s, logged", [(PAUSE_S - 1, True), (PAUSE_S, False)])
+def test_a_pause_is_logged_only_while_it_lasts(caplog, late_s, logged):
+    """What it let go counts once another miner has delivered it, whenever that is."""
+    t = TrustRamp()
+    end = _wave(t, "a", at=0.0)
+    with caplog.at_level("INFO", logger="reliquary.base_market.trust"):
+        t.let_go("a", 100.0, leased_at=end, ended_at=end + 60, now=end + 60 + late_s)
+    assert ("it pauses" in caplog.text) == logged
+
+
 def test_a_hotkey_that_delivers_more_than_it_lets_go_never_pauses():
     t, at = TrustRamp(), 0.0
     for _ in range(20):                                   # one job in three lost, wave after wave

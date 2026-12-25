@@ -24,7 +24,8 @@ def _job(job_id, **kw):
 class Fleet:
     """Orders with endless jobs of 4.2 units (6 tokens of an engine's space, a lease of 60.5 s), ``window`` of each on
     the board, and miners served without an offer. ``5Works`` has delivered 32 jobs; its engine is full, and it stays
-    in contact."""
+    in contact. ``5New`` and ``5Newer`` delivered some so long ago that they are counted on for nothing; any other
+    miner has never had a customer's job."""
 
     def __init__(self, tmp_path, window=4, orders=("o1",)):
         self.clock, self.dir, self.orders, ids = Clock(), tmp_path, orders, count()
@@ -38,6 +39,8 @@ class Fleet:
             self.deliver("5Works", self.ask("5Works", window))
         self.ended(0)
         self.ask("5Works", 0)
+        for hk in ("5New", "5Newer"):
+            self.m.admission.trust._work[hk] = trust.Work(at=self.clock.t, gave=1.0)
 
     def market(self):
         async def read():
@@ -281,6 +284,79 @@ def test_a_miner_with_verified_work_first_takes_a_few_jobs(tmp_path, monkeypatch
     f.deliver("5Works", f.ask("5Works", 8))
     f.m.admission.trust.verified("5New")
     assert len(f.ask("5New", 8)) == 2
+
+
+def test_a_new_miner_gets_one_customers_job_at_a_time_until_its_first_verified_work(tmp_path):
+    f = Fleet(tmp_path)
+    f.deliver("5Works", f.ask("5Works", 8))               # room for four more
+    first = f.ask("5First", 8)
+    assert len(first) == 1 and f.ask("5First", 8) == [] and len(f.ask("5Second", 8)) == 1
+    for _ in range(2):
+        f.deliver("5First", first)
+        f.wait(1, "5Works")                               # its record is worth a little less than one job by now
+        _new_jobs(f)
+        first = f.ask("5First", 1)
+        assert len(first) == 1, "it holds none: one more, whatever room the others have"
+    f.deliver("5First", first)
+    f.m.admission.trust.failed("5First")
+    _new_jobs(f)
+    assert f.ask("5First", 8) == [], "after a confirmed failure, it comes after the others"
+    f.wait(61, "5First")
+    f.deliver("5First", f.ask("5First", 1))
+    f.wait(1, "5Works", "5First")
+    _new_jobs(f)
+    assert f.ask("5First", 8) == [], "and goes on so until its next verified work"
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+def test_a_new_miner_that_lets_its_first_job_go_comes_after_the_others(tmp_path, delivered):
+    f = Fleet(tmp_path)
+    f.deliver("5Works", f.ask("5Works", 8))
+    first = f.ask("5First", 8)
+    f.wait(61, "5First")
+    if delivered:
+        assert set(first) < set(back := f.ask("5Works", 8))
+        f.deliver("5Works", back)
+    _new_jobs(f, but=first)
+    assert f.ask("5First", 8) == []
+
+
+@pytest.mark.parametrize("why", ["came back", "an agent's turn", "a run's next turn", "a long lease", "it is quiet",
+                                 "it failed"])
+def test_what_a_new_miner_does_not_get_first(tmp_path, why):
+    f = Fleet(tmp_path)
+    f.deliver("5Works", f.ask("5Works", 8))
+    for job in f.m.board._jobs.values():
+        if why == "came back":
+            job.let_go = [["5Other", f.clock.t, f.clock.t]]
+            f.m.admission.trust.delivered("5Works", 1.0, f.clock.t)
+        elif why == "an agent's turn":
+            job.episode_id = "e1"
+        elif why == "a run's next turn":
+            job.turn = 1                                  # through the gateway: no episode, its miner gone
+    if why == "it failed":
+        f.m.admission.trust.failed("5First")              # on the base task: it never had a customers' job
+    if why == "a long lease":
+        f.m.board.lease_s = 1199.6                        # over 20 minutes with the time for the tokens
+    elif why == "it is quiet":
+        f.m._silent["5First"] = f.clock.t, 0
+    assert f.ask("5First", 8) == [] and len(f.ask("5Works", 8)) == 4
+
+
+def test_a_new_miner_gets_a_job_with_a_lease_of_twenty_minutes(tmp_path):
+    f = Fleet(tmp_path)
+    f.deliver("5Works", f.ask("5Works", 8))
+    f.m.board.lease_s = 1199.4
+    assert len(f.ask("5First", 8)) == 1
+
+
+@pytest.mark.parametrize("max_context, got", [(1000, "base"), (999, "a customer's")])
+def test_a_new_miner_starts_with_the_base_task_if_it_may_take_it(tmp_path, max_context, got):
+    f = Fleet(tmp_path)
+    f.deliver("5Works", f.ask("5Works", 8))
+    f.m.board.submit(SampleJob("base", (1, 2), 1, 998, 1.0, (), None, "ab" * 8), order="o1", job_class="background")
+    jobs = f.ask("5First", 8, free_tokens=None, max_context=max_context)
+    assert len(jobs) == 1 and (jobs == ["base"]) == (got == "base")
 
 
 def test_the_next_turn_goes_to_the_miner_that_holds_its_context(tmp_path):
@@ -678,12 +754,13 @@ def test_a_miner_that_comes_back_to_work_has_a_minute_first(tmp_path):
     assert _quiet(f)
 
 
-def _new_jobs(f):
-    """Every job is one that nobody has held, queued now, and ``5Works`` should have room for all of them in time."""
+def _new_jobs(f, but=()):
+    """Every job (``but`` these) is one that nobody has held, queued now, and ``5Works`` should have room for all of
+    them in time."""
     f.ended(80)
     f.m.refill_once()
     for job in f.m.board._jobs.values():
-        if job.leased_by is None:
+        if job.leased_by is None and job.job_id not in but:
             job.let_go, job.refused_by, job.created = [], set(), f.clock.t
 
 
