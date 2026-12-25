@@ -208,8 +208,9 @@ def test_jobs_kept_for_the_offers_leave_their_room_in_the_orders_window(tmp_path
     m.tick()
     assert on_board() == 128, "the others have none of them to take yet"
     assert len(m.board.lease("5Cheap", max_jobs=8, free_tokens=100_000)) == 8
+    assert on_board() == 128 + 64 - 8, "leased ones count"
     clock.t += OFFERS_FIRST_S
-    assert on_board() == 128, "open to all, or leased: they fill the window"
+    assert on_board() == 184, "and those open to all"
     m.close()
 
 
