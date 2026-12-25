@@ -197,3 +197,25 @@ def test_concurrent_first_calls_build_a_single_client():
 
     asyncio.run(scenario())
     assert len(built) == 1
+
+
+def test_a_second_client_reads_no_description_again_and_keeps_its_own_connections(monkeypatch):
+    # Each client parsed botocore's descriptions for itself: ~0.1 s of its caller's loop, ~35,000 objects.
+    from botocore import loaders
+
+    from reliquary.infrastructure import storage
+
+    read = []
+    load = loaders.JSONFileLoader.load_file
+    monkeypatch.setattr(loaders.JSONFileLoader, "load_file",
+                        lambda self, path: read.append(path) or load(self, path))
+    storage._descriptions.cache_clear()
+
+    async def scenario():
+        async with storage.get_s3_client("account", "key", "secret") as first:
+            for_the_first = len(read)
+            async with storage.get_s3_client("account", "key", "secret") as second:
+                assert for_the_first > 0 and len(read) == for_the_first
+                assert first._endpoint.http_session is not second._endpoint.http_session
+
+    asyncio.run(scenario())

@@ -10,8 +10,9 @@ connections, broken sockets accumulate in the pool and every subsequent
 poison the cache for the entire lifetime of the process.
 
 By creating a fresh session per call we pay a small allocation cost
-(~ms) on each upload in exchange for **guaranteed clean transport
-state**. Tested against the same R2 endpoint under load — the previous
+(~10 ms) on each upload in exchange for **guaranteed clean transport
+state**; the sessions share only botocore's parsed descriptions
+(``_descriptions``). Tested against the same R2 endpoint under load — the previous
 shared-session pattern timed out for hours while a fresh-session client
 (in another process) succeeded in under a second on the same call.
 """
@@ -23,11 +24,13 @@ import logging
 import os
 import re
 import threading
+from functools import lru_cache
 from typing import Any
 
 from aiobotocore.session import get_session
 
 from botocore.config import Config
+from botocore.loaders import Loader, create_loader
 
 from reliquary.shared.strict_json import strict_json_loads
 from reliquary.shared.task_id import TASK_ID_RE as _TASK_ID_RE, normalise_task_id
@@ -163,6 +166,14 @@ def r2_identity(access_key_id: str | None = None, secret_access_key: str | None 
     return identity
 
 
+@lru_cache(maxsize=1)
+def _descriptions() -> Loader:
+    """botocore's JSON descriptions (the S3 API, every region's endpoints), parsed once per process and only read
+    after that: they hold no connection. A session that parses its own holds its caller's loop ~0.1 s and leaves
+    ~35,000 objects to the garbage collector."""
+    return create_loader()
+
+
 def get_s3_client(
     account_id: str | None = None,
     access_key_id: str | None = None,
@@ -205,7 +216,9 @@ def get_s3_client(
         **({"max_pool_connections": max_pool_connections} if max_pool_connections else {}),
     )
     # Fresh session per call — see module docstring.
-    return get_session().create_client(
+    session = get_session()
+    session.register_component("data_loader", _descriptions())
+    return session.create_client(
         "s3",
         endpoint_url=endpoint,
         region_name=region,

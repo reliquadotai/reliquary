@@ -78,6 +78,9 @@ class R2:
         self.objects[key] = (body, f'"{self.puts}"')
 
     # What ``aiobotocore``'s session is asked for.
+    def register_component(self, name, component):
+        assert name == "data_loader"
+
     def create_client(self, service, **kwargs):
         assert service == "s3"
         given = {name: value for name, value in kwargs.items() if name.startswith("aws_")}
@@ -446,6 +449,9 @@ def test_a_client_is_built_for_r2_as_before_apart_from_its_credentials(monkeypat
     asked: list = []
 
     class Session:
+        def register_component(self, name, component):
+            assert name == "data_loader"
+
         def create_client(self, service, **kwargs):
             asked.append((service, kwargs))
             return "the client"

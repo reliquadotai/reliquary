@@ -211,3 +211,53 @@ def json_period(state_dir):
     import json
 
     return json.loads((state_dir / "base-market.json").read_text())["pay_on_from_period"]
+
+
+def test_the_orders_of_a_market_share_one_record_store_and_leave_the_collector_before_it_serves(monkeypatch, tmp_path):
+    """A store per order was a storage client per order, each rebuilt every ten minutes; the orders loaded at start
+    were gone through at every full pass of the collector, with the loop stopped."""
+    from types import SimpleNamespace
+
+    import uvicorn
+
+    import reliquary.base_market.__main__ as main
+    from reliquary.base_market import runtime
+    from reliquary.infrastructure import corpus_record_store, storage, task_registry_store
+    from reliquary.tinker_market import __main__ as tinker_main
+
+    stores, orders, steps = [], [], []
+
+    class Store:
+        def __init__(self, **kwargs):
+            stores.append(kwargs)
+
+    class Market:
+        pricing, ledger, clock = SimpleNamespace(applied=False), None, None
+
+        def __init__(self, *args, read_tasks, make_order, **kwargs):
+            self.read_tasks, self.make_order = read_tasks, make_order
+
+        async def refresh(self):
+            orders.extend(self.make_order(task) for task in (await self.read_tasks()).values())
+            steps.append("loaded")
+
+    async def read_registry(**kwargs):
+        return {name: _market_entry(name) for name in ("order-eval-a", "order-gen-b")}, None
+
+    _patch_model(monkeypatch)
+    monkeypatch.setattr(corpus_record_store, "BucketRecordStore", Store)
+    monkeypatch.setattr(task_registry_store, "read_registry", read_registry)
+    monkeypatch.setattr(storage, "public_checkpoint_client", lambda: None)
+    monkeypatch.setattr(runtime, "BaseMarket", Market)
+    monkeypatch.setattr(runtime, "build_base_app", lambda *args, **kwargs: None)
+    monkeypatch.setattr(tinker_main, "unmute_logs", lambda: None)
+    monkeypatch.setattr(main, "refresh_params", lambda *args: None)
+    monkeypatch.setattr(main, "market_audit", lambda market: None)
+    monkeypatch.setattr(main, "orchestrator_status", lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr(main.gc, "freeze", lambda: steps.append("frozen"))
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: steps.append("served"))
+    main.main(["serve", "--model-id", "Qwen/Qwen4-35B-A3B", "--revision", "c93e", "--validator-hotkey", "validator",
+               "--state-dir", str(tmp_path)])
+    assert steps == ["loaded", "frozen", "served"]
+    assert len(orders) == 2 and orders[0].pay.records is orders[1].pay.records
+    assert stores == [{"max_pool_connections": main.STORE_CONNECTIONS}]

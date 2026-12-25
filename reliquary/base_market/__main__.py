@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import gc
 import logging
 import math
 import os
@@ -33,6 +34,7 @@ CEILING_ENV, PAY_ENV, COMPAT_ENV = ("RELIQUARY_BASE_MARKET_CEILING_USD", "RELIQU
                                     "RELIQUARY_BASE_MARKET_COMPAT_UNTIL")
 TRUST_ENV = "RELIQUARY_BASE_MARKET_TRUST_START"     # units in flight a new (hotkey, base) starts with
 CONTEXT_ENV = "RELIQUARY_BASE_MARKET_MAX_CONTEXT"
+STORE_CONNECTIONS = 128     # to the bucket, for every order together (an order's flush writes 16 records at once)
 
 
 def base_tasks(entries: Mapping, model_id: str, revision: str) -> dict:
@@ -346,6 +348,7 @@ def serve(args) -> None:
         return tasks
 
     jobs = BucketJobStore()
+    records = BucketRecordStore(max_pool_connections=STORE_CONNECTIONS)     # one storage client for every order
 
     async def decoder(eos: int):
         """The base's completion text (the corpus path's spelling: the trailing terminator dropped)."""
@@ -359,10 +362,10 @@ def serve(args) -> None:
 
     def make_order(task) -> OrderRuntime:
         if task.params.get("base_market") is True:
-            return make_market_order(task, market=holder["market"], jobs=jobs, decoder=decoder)
+            return make_market_order(task, market=holder["market"], jobs=jobs, decoder=decoder, records=records)
         market = holder["market"]
         on = market.pricing.applied
-        pay = Pay(task, records=BucketRecordStore(),
+        pay = Pay(task, records=records,
                   oldest_pending=lambda: market.ledger.oldest_unwritten(order_id=task.task_id),
                   loop_secret=managed_loop_secret(task, os.environ),
                   archives=r2_archives(task),
@@ -407,6 +410,10 @@ def serve(args) -> None:
 
     unmute_logs()                       # before the refresh: what a restart finds wrong is logged there
     asyncio.run(market.refresh())
+    # The orders just loaded stay for the life of the process: the collector's later passes, which stop the loop, no
+    # longer go through them.
+    gc.collect()
+    gc.freeze()
     app = build_base_app(market, validator_hotkey=args.validator_hotkey, verify=not args.no_verify)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 

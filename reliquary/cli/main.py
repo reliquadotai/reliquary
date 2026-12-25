@@ -2403,6 +2403,7 @@ def rl_supervise(
     from reliquary.validator import rl_supervisor as sup
 
     setup_logging(log_level)
+    _raise_open_file_limit()            # the markets it starts inherit it
     low, _, high = ports.partition("-")
     try:
         port_range = range(int(low), int(high or low) + 1)
@@ -2527,6 +2528,7 @@ def rl_front(
     from reliquary.validator.rl_front import behind_terminator, build_front_app
 
     setup_logging(log_level)
+    _raise_open_file_limit()            # two sockets per call in flight: the miner's and the market's
     if external_ip:
         import bittensor as bt
 
