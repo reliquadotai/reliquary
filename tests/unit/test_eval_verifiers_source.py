@@ -6,9 +6,12 @@ The second half builds real Verifiers tasks and is skipped without the package.
 
 from __future__ import annotations
 
+import asyncio
+import importlib
 import json
 import random
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -186,6 +189,21 @@ def test_a_drifted_prompt_is_not_scored():
 def test_a_task_gone_from_the_taskset_is_drift():
     with pytest.raises(LookupError, match="source_drift"):
         vs.score_answer(fake_handle([FakeTask(0)]), "nope", vs.prompt_digest(None, "q"), "0")
+
+
+def test_the_reward_a_published_set_names_by_text(monkeypatch):
+    """GPQA's frozen card holds this name and no code imports it: without the function, no answer gets a score."""
+    module, name = "reliquary.eval.verifiers_rewards:gpqa_letter".split(":")
+    mcq = ModuleType("gpqa.mcq")  # stands in for the taskset's own letter extractor
+    mcq.extract_mcq_answer = lambda reply: reply if reply in "ABCD" else None
+    monkeypatch.setitem(sys.modules, "gpqa", ModuleType("gpqa"))
+    monkeypatch.setitem(sys.modules, "gpqa.mcq", mcq)
+    reward = getattr(importlib.import_module(module), name)
+
+    def score(reply):
+        return asyncio.run(reward(SimpleNamespace(answer="C"), SimpleNamespace(last_reply=reply)))
+
+    assert [score(reply) for reply in ("C", "B", "no idea")] == [1.0, 0.0, 0.0]
 
 
 class NotedTasks(list):
