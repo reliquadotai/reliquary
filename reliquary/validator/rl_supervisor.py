@@ -4,7 +4,8 @@ from the task's generation contract) lets miners keep to tasks their engine can 
 
 A retired task keeps its controller until its bill is final (its last period settled), whether its base is still
 listed or not; then it is stopped (SIGTERM, SIGKILL after ``KILL_AFTER_S``). A controller that dies is restarted
-with a doubling delay.
+with a doubling delay. ``final_path`` keeps the bills seen final across supervisor restarts: a check can list hundreds
+of thousands of objects, and a restart made them all again before it reached the bills still open.
 
 The default task (bare paths) is ``RELIQUARY_RL_DEFAULT_TASK`` when kept, else the one already chosen while it is
 kept (running or restarting: the front answers 503 meanwhile), else the first task seen (``order_path`` keeps that
@@ -59,7 +60,8 @@ class Supervisor:
     def __init__(self, registry_reader: Callable[[], Mapping[str, Any]], spawn: Callable[[str, int, Any], Any], *,
                  ports: range, map_path: Path, clock: Callable[[], float] = time.time,
                  final_of: Callable[[Any], bool], default_task: str | None = None,
-                 order_path: Path | None = None, retired_time: Callable[[Any], float] | None = None,
+                 order_path: Path | None = None, final_path: Path | None = None,
+                 retired_time: Callable[[Any], float] | None = None,
                  deliveries: Any = None, registry_watch: Any = None,
                  base_market_of: Callable[[Any], str | None] = lambda entry: None,
                  standing_bases: tuple[str, ...] = ()) -> None:
@@ -91,6 +93,9 @@ class Supervisor:
         self._chosen: str | None = None                            # the current default
         self._order_path = None if order_path is None else Path(order_path)
         self._order: list[str] = self._load_order()
+        self._final_path = None if final_path is None else Path(final_path)
+        self._final: dict[str, int] = self._load_final()           # task -> the round it retired at (``_for_good``)
+        self._final_written = dict(self._final)
         self._retired_time = retired_time
         self._deliveries = deliveries
         self._open_bills: set[str] = set()                         # retired, not final when last looked at
@@ -125,7 +130,7 @@ class Supervisor:
                      lambda: self._start_missing(entries, now), lambda: self._read_models(entries),
                      lambda: self._note_order(entries), lambda: self._alert_open_bills(entries, now),
                      lambda: self._deliver_finished(entries), lambda: self._sweep_expired(entries, now)]
-        for step in [*steps, lambda: self._choose_default(entries), self._write_map]:
+        for step in [*steps, lambda: self._choose_default(entries), self._write_map, self._write_final]:
             try:
                 step()
             except Exception:                  # one failed step must not take the controllers down with us
@@ -198,13 +203,46 @@ class Supervisor:
         sweep([e for _, e in sorted(entries.items()) if e.status == "retired" and is_lora_order(e)], now)
 
     def _is_final(self, task_id: str, entry: Any) -> bool:
+        retired_at = getattr(entry, "retired_at", None)
+        if retired_at is not None and self._final.get(task_id) == retired_at:
+            return True
         try:
             final = bool(self._final_of(entry))
         except Exception as exc:
             logger.warning("rl supervisor: finality of %s unknown (%r)", task_id, exc)
             return False
         (self._open_bills.discard if final else self._open_bills.add)(task_id)
+        if final and self._for_good(entry):
+            self._final[task_id] = retired_at
         return final
+
+    def _for_good(self, entry: Any) -> bool:
+        """A bill final now stays final: the order retired long enough ago for every job held then to be over. Not a
+        training order's: the delivery of its model drops files that its bill is read from."""
+        if self._retired_time is None or getattr(entry, "retired_at", None) is None or TRAINING_PARAM in entry.params:
+            return False
+        try:
+            return self._clock() - float(self._retired_time(entry)) >= RETIRED_ROUTE_S
+        except Exception:
+            return False
+
+    def _load_final(self) -> dict[str, int]:
+        if self._final_path is None:
+            return {}
+        try:
+            final = json.loads(self._final_path.read_text())
+            return {str(t): int(r) for t, r in final.items()}
+        except FileNotFoundError:
+            return {}
+        except Exception as exc:                       # whatever it holds, the supervisor starts
+            logger.warning("rl supervisor: %s unreadable (%r); every bill is checked again", self._final_path, exc)
+            return {}
+
+    def _write_final(self) -> None:
+        if self._final_path is None or self._final == self._final_written:
+            return
+        _write_atomic(self._final_path, json.dumps(self._final, sort_keys=True))
+        self._final_written = dict(self._final)
 
     def _revive_dead(self, now: float) -> None:
         for task_id, run in list(self._running.items()):

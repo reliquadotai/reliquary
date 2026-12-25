@@ -2428,9 +2428,9 @@ def rl_supervise(
     supervisor = sup.Supervisor(
         sup.read_registry_entries, sup.subprocess_spawn(command, state_dir, child_env), ports=port_range,
         map_path=map_path, final_of=sup.admin_final, default_task=os.getenv(sup.DEFAULT_TASK_ENV),
-        order_path=state_dir / "task-order.json", retired_time=entry_retired_time, deliveries=PodDeliveries(),
-        registry_watch=watch, base_market_of=sup.base_market_from_env(os.environ),
-        standing_bases=sup.standing_bases_from_env(os.environ))
+        order_path=state_dir / "task-order.json", final_path=state_dir / "final-bills.json",
+        retired_time=entry_retired_time, deliveries=PodDeliveries(), registry_watch=watch,
+        base_market_of=sup.base_market_from_env(os.environ), standing_bases=sup.standing_bases_from_env(os.environ))
     try:
         while True:
             supervisor.tick()
