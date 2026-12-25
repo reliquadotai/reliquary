@@ -76,36 +76,32 @@ that it costs (see [Pay](#pay)): do not stop your GPU right after a burst.
 Your offer is `--usd-per-munits`, in USD per million work units: above 0 and at most the market's ceiling, 0.6 on
 Qwen4-35B-A3B today.
 
-**From the cut-off date announced to miners, offers come first.** A miner without one then gets no base task, and a
-customer's job only while the live offers do not cover the demand; the rest of the time its leases answer `no_offer`.
-Until that date it is paid the ceiling, and no price can refuse it. An offer counts from the moment it is posted,
-before that date too: a miner with one competes, a miner without one does not. Have yours in place by that date.
+**From the cut-off date announced to miners, offers come first:**
+
+- a customer's job goes to the cheapest offers that cover the demand, from miners with verified work. What they leave
+  for 5 seconds is open to every miner, paid its own offer, or the ceiling without one;
+- the base task needs a live offer, at any price.
+
+Until that date all miners are served alike. Have your offer in place by then. An episode's next turn always goes first
+to the miner that played the one before.
 
 The miner posts its offer at start and every 10 minutes. An offer lives an hour, and its price can change once every
 10 minutes. An offer above the ceiling is refused (`over_ceiling`), and so is one in alpha (`--ask-alpha-per-mtoken`,
 the old auction's). A hotkey with no verified work yet can see its first offer refused for a while
 (`probation_full`): the miner sends it again 10 minutes later.
 
-Customers' jobs go to the cheapest offers first. Your leases answer `not_admitted` in three cases:
-
-- cheaper offers cover the demand: a lower price gets you in;
-- you already hold as much work as the market trusts you with, 1.5 million units at first and 20 % more after each
-  verified delivery: a lower price changes nothing;
-- customers' work has just come back after a quiet time and the market has not counted it yet. It does so about every
-  30 seconds, up to two minutes under load: this clears by itself.
-
-If your log says `cutoff None`, no customer's work was waiting at the last count: it is one of the last two cases, so
-do not change your price.
+Your leases answer `not_admitted` when you already hold as much work as the market trusts you with, 1.5 million units at
+first and 20 % more after each verified delivery: a lower price changes nothing.
 
 A work unit is one output token, times 1 when the whole sequence (prompt and output) is at most 8,192 tokens, 2.05 up
 to 32,768, 3.06 up to 65,536 and 5.45 beyond, plus 0.076 for each prompt token to compute.
 
-`GET /rl/<task>/auction` shows the ceiling, the number of offers and the number admitted.
+`GET /rl/<task>/auction` shows the ceiling, the number of offers, the number that cover the demand (`admitted`) and the
+cutoff, the dearest price among them: an offer at that price or under comes first.
 
 When no customer job waits, the market gives you the subnet's base task. It has no price: it is paid through the
 chain's weights, from the fixed share of the miners' emission. That share is 10 %, split by verified work: output
-tokens for the base task, work units for customers' jobs. You can get the base task while your offer is not admitted,
-but it needs a live offer too from the cut-off date.
+tokens for the base task, work units for customers' jobs.
 
 ## Pay
 

@@ -4,7 +4,8 @@ Each tick: live offers ranked by ``usd x (2 - reliability)``; the cheapest are a
 demand x (1 + margin); a silent miner is left out of the ranking. A miner already admitted is cut only when the
 cheaper ones cover demand x (1 + 2 margin) without it (hysteresis). An admitted miner holds up to its trust
 allowance in units in flight; an allowance falls by at most ``drop_fraction`` per ``drop_step_s`` (a dead band below
-that), and rises at once. Pay is each miner's own offer (pay.py); this module only decides who leases how much."""
+that), and rises at once. Pay is each miner's own offer (pay.py); this module only decides who leases how much, and who
+is served first."""
 from __future__ import annotations
 
 import time
@@ -46,7 +47,6 @@ class Admission:
         self._admitted: set[str] = set()
         self._allow: dict[str, list[float | None]] = {}   # hk -> [current, moved_at]
         self._cutoff: float | None = None
-        self.uncovered = False      # the live offers did not cover the demand of the last tick
 
     # ---- offers ----------------------------------------------------------------------------------------------
     def post(self, hotkey: str, usd_per_munits: float) -> str | None:
@@ -111,7 +111,6 @@ class Admission:
                 covered += rate(o.hotkey)
         self._admitted = {o.hotkey for o in admitted}
         self._cutoff = admitted[-1].usd_per_munits if admitted else None
-        self.uncovered = covered < admit_to
         for o in live:
             raw = self.trust.allowance(o.hotkey, inflight.get(o.hotkey, 0.0)) if o.hotkey in self._admitted else 0.0
             self._move(o.hotkey, raw, now)
@@ -128,6 +127,12 @@ class Admission:
         self._allow[hk] = [max(raw, cur * (1 - self.drop_fraction)), now]
 
     # ---- reads -----------------------------------------------------------------------------------------------
+    def first(self, hotkey: str) -> bool:
+        """Served before the others: a miner with verified work whose offer is at most the cutoff, the dearest price
+        admitted at the last tick; or everyone, when no offer was admitted."""
+        usd = self.offer_of(hotkey)
+        return self._cutoff is None or (usd is not None and usd <= self._cutoff and self.trust.proven(hotkey))
+
     def allowance(self, hotkey: str) -> float:
         if self.offer_of(hotkey) is None:
             return 0.0

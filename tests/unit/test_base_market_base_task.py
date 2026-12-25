@@ -162,37 +162,41 @@ def test_a_background_delivery_is_recorded_in_output_tokens_at_no_price(tmp_path
     m.close()
 
 
-def test_a_miner_on_the_market_but_not_admitted_takes_background_within_its_trust(tmp_path):
+def test_from_the_date_the_base_task_needs_an_offer_admitted_or_not(tmp_path):
     clock = Clock()
     m = _market(tmp_path, Records(), clock=clock, mode="on", client_prompts=2)
-    m.compat_until = 0.0                                   # no offer, no lease
+    m.compat_until = 0.0
     asyncio.run(m.upkeep_once())
     m.admission.post("5Cheap", 0.10)
+    m.admission.trust.verified("5Cheap")
     m.admission.post("5Dear", 0.40)
     m.tick()
     assert m.admission.allowance("5Cheap") > 0 and m.admission.allowance("5Dear") == 0, "the client demand: one miner"
-    leased = m.board.lease("5Dear", max_jobs=10, free_tokens=100_000)
-    jobs = [m.board._jobs[j["job_id"]] for j in leased]
-    assert jobs and {j.job_class for j in jobs} == {"background"}, "no client job, but the base task"
-    assert {j.price for j in jobs} == {0.0}
+    assert m.board.lease("5NoOffer", max_jobs=1, free_tokens=100_000) == [] and m.board.refusal is None
+    [lease] = m.board.lease("5Dear", max_jobs=1, free_tokens=100_000)
+    job = m.board._jobs[lease["job_id"]]
+    assert job.job_class == "background" and job.price == 0.0, "the client's jobs are for 5Cheap first"
     m.admission.trust.allowance = lambda hk, inflight: inflight    # its trust is all in flight
-    assert m.board.lease("5Dear", max_jobs=10, free_tokens=100_000) == []
+    assert m.board.lease("5Dear", max_jobs=1, free_tokens=100_000) == []
     assert m.board.refusal == "not_admitted"
-    assert m.board.lease("5NoOffer", max_jobs=10, free_tokens=100_000) == []
-    assert m.board.refusal == "no_offer"
     m.close()
 
 
-def test_past_the_date_only_a_customers_job_goes_without_an_offer(tmp_path):
-    m = _market(tmp_path, Records(), clock=Clock(), mode="on", client_prompts=2)
-    m.compat_until = 0.0
+def test_without_an_offer_only_the_customers_jobs_from_the_date(tmp_path):
+    m = _market(tmp_path, Records(), mode="on", client_prompts=2)
     asyncio.run(m.upkeep_once())
-    m.tick()                                               # nobody has an offer: the client's demand is not covered
-    leased = m.board.lease("5NoOffer", max_jobs=10, free_tokens=100_000)
-    assert len(leased) == 2 and {m.board._jobs[j["job_id"]].order_id for j in leased} == {CLIENT}
-    assert any(j.job_class == "background" and j.leased_by is None for j in m.board._jobs.values())
-    assert m.board.lease("5NoOffer", max_jobs=10, free_tokens=100_000) == [], "the base task needs an offer"
-    assert m.board.refusal == "no_offer"
+    assert len(m.board.lease("5Old", max_jobs=1, free_tokens=100_000)) == 1
+
+    def classes():
+        got = m.board.lease("5NoOffer", max_jobs=10, free_tokens=100_000)
+        assert m.board.refusal is None
+        return {m.board._jobs[j["job_id"]].job_class for j in got}
+
+    m.compat_until = 0.0
+    assert classes() == {"elastic"}, "no offer is admitted: nobody waits"
+    assert classes() == set(), "the base task needs an offer"
+    m.compat_until = float("inf")
+    assert classes() == {"background"}
     m.close()
 
 

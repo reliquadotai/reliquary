@@ -155,9 +155,9 @@ train them. [Read the vision →](VISION.md)
 ## Bring a GPU
 
 Set your price in USD per million work units, up to the market's ceiling (0.6
-today). The cheapest offers get work first. From the cut-off date announced to
-miners, one without an offer gets no work. Keep the context length below: with the default
-one, you get neither the base task nor agentic work.
+today). From the cut-off date announced to miners, the cheapest offers get
+customers' jobs first, and the base task needs an offer. Keep the context length
+below: with the default one, you get neither the base task nor agentic work.
 
 ```sh
 reliquary mine-tinker --validator-url https://api.reliqua.ai \

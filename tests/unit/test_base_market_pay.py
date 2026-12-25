@@ -11,10 +11,9 @@ def test_usd_to_share_round_trip():
     assert share * 1e6 * 0.85 * 118.8 == pytest.approx(0.29, rel=1e-12)
 
 
-def test_lease_terms_use_own_offer_and_compat_gets_ceiling():
+def test_lease_terms_are_the_own_offer_or_the_ceiling():
     a = Admission(ceiling_usd=0.50, reliability=lambda hk: 1.0, trust=TrustRamp(), clock=lambda: 0.0)
     a.post("a", 0.20)
     kw = {"usd_per_alpha": 1.0, "miner_alpha_per_period": 100.0}
-    assert lease_terms(a, "a", compat=False, **kw) == (usd_to_share(0.20, **kw), 0.20)
-    assert lease_terms(a, "old", compat=True, **kw) == (usd_to_share(0.50, **kw), 0.50)
-    assert lease_terms(a, "old", compat=False, **kw) is None
+    assert lease_terms(a, "a", **kw) == (usd_to_share(0.20, **kw), 0.20)
+    assert lease_terms(a, "old", **kw) == (usd_to_share(0.50, **kw), 0.50)

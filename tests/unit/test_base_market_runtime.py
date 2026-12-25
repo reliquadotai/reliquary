@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections import deque
 
 import pytest
 from fastapi.testclient import TestClient
@@ -218,48 +217,83 @@ def test_board_refuses_adapter_rank_over_base_max(tmp_path):
     assert c.post("/rl/trainer/tinker/jobs", json=job, headers=_gw("o1")).status_code == 400
 
 
-def test_old_miner_compat_then_no_offer(tmp_path):
-    clock = Clock()
-    m = _market(tmp_path, {"o1": _task("o1")}, clock=clock, mode="on")
-    m.compat_until = clock.t + 100
-    c = _client(m)
-    c.post("/rl/trainer/tinker/jobs", json=_job("a"), headers=_gw("o1"))
-    c.post("/rl/trainer/tinker/jobs", json=_job("b"), headers=_gw("o1"))
-    assert len(c.post("/rl/tinker/lease", json=_miner("5Old", max_jobs=1)).json()["jobs"]) == 1
-    clock.t += 101
-    reply = c.post("/rl/tinker/lease", json=_miner("5Old", max_jobs=1, wait_s=0)).json()
-    assert reply["jobs"] == [] and reply["reason"] == "no_offer"
+def _customers_job(name, job_class="pressed", **kw):
+    from reliquary.tinker_market.jobs import SampleJob
+
+    return SampleJob(name, (1, 2), 1, 4, 1.0, (), None, "cd" * 16, **kw), {"order": "o1", "job_class": job_class}
 
 
-def test_past_the_date_a_miner_without_an_offer_takes_what_the_offers_leave(tmp_path):
-    from reliquary.base_market.runtime import RATE_WINDOW_S
+@pytest.mark.parametrize("job_class, kw", [("pressed", {}), ("elastic", {}),
+                                           ("elastic", {"episode_id": "e1", "turn": 0})])
+def test_from_the_date_a_customers_job_goes_first_to_the_admitted_offers(tmp_path, job_class, kw):
+    from reliquary.base_market.runtime import OFFERS_FIRST_S
 
     clock = Clock()
     m = _market(tmp_path, {"o1": _task("o1")}, clock=clock, mode="on")
-    m.compat_until = clock.t - 1
-    c = _client(m)
+    m.compat_until = clock.t + 10
+    for hotkey, usd in (("5Cheap", 0.10), ("5Dear", 0.40)):      # the first covers the demand on paper
+        m.admission.post(hotkey, usd)
+        m.admission.trust.verified(hotkey)
 
     def put(*names):
         for name in names:
-            c.post("/rl/trainer/tinker/jobs", json=_job(name), headers=_gw("o1"))
-        m.tick()
+            job, where = _customers_job(name, job_class, **kw)
+            m.board.submit(job, **where)
 
-    def ask(hk):
-        return c.post("/rl/tinker/lease", json=_miner(hk, max_jobs=1, wait_s=0, free_tokens=100)).json()
+    def paid(hotkey):                                 # USD per million units of the job it gets, if any
+        got = [m.board._jobs[j["job_id"]].offer for j in m.board.lease(hotkey, max_jobs=1)]
+        assert m.board.refusal is None, "told why it gets nothing, a miner stays away for a while"
+        return got
 
-    put("a", "b", "c", "d")
-    [job] = ask("5Old")["jobs"]                       # nobody has an offer: the order does not wait for one
-    assert m.board._jobs[job["job_id"]].price == pytest.approx(
-        m.admission.ceiling_usd / 1e6 / m.usd_per_alpha / m.miner_alpha_per_period), "at the ceiling, as before"
-    m.admission.post("5New", 0.10)
-    m._rates["5New"] = deque([(clock.t, 1e12)])       # an offer that covers the demand
+    put("a", "b")
     m.tick()
-    assert ask("5Old")["reason"] == "no_offer", "offers come first"
-    assert len(ask("5New")["jobs"]) == 1
-    clock.t += RATE_WINDOW_S + 1                      # it no longer delivers: its trust stands for its rate
-    m.admission.trust.allowance = lambda hk, held: 1e-3
+    assert m.admission.view()["admitted"] == 1
+    assert (paid("5Old"), paid("5Dear")) == ([0.50], [0.40]), "until the date nobody waits: own offer, or the ceiling"
+    clock.t += 10
+    put("c", "d", "e")
+    assert (paid("5Old"), paid("5Dear")) == ([], [])
+    assert paid("5Cheap") == [0.10]
+    clock.t += OFFERS_FIRST_S
+    assert (paid("5Old"), paid("5Dear")) == ([0.50], [0.40]), "what the admitted offer left"
+
+
+def test_the_next_turn_goes_to_its_miner_with_or_without_an_offer(tmp_path):
+    clock = Clock()
+    m = _market(tmp_path, {"o1": _task("o1")}, clock=clock, mode="on")
+    m.compat_until = clock.t
+    m.admission.post("5Cheap", 0.10)
+    m.admission.trust.verified("5Cheap")
+    job, where = _customers_job("a", episode_id="e1", turn=1, prev_miner="5Old")
+    m.board.submit(job, **where)
     m.tick()
-    assert len(ask("5Old")["jobs"]) == 1, "what the offers do not cover is open again"
+    assert m.board.lease("5Cheap", max_jobs=1) == [], "it does not hold the context"
+    assert len(m.board.lease("5Old", max_jobs=1)) == 1
+
+
+@pytest.mark.parametrize("mode, offers", [("on", ()), ("shadow", ("5Cheap",))])
+def test_nobody_waits_without_an_offer_to_wait_for(tmp_path, mode, offers):
+    m = _market(tmp_path, {"o1": _task("o1")}, mode=mode)
+    m.compat_until = 0.0
+    for hotkey in offers:
+        m.admission.post(hotkey, 0.10)
+    job, where = _customers_job("a")
+    m.board.submit(job, **where)
+    m.tick()
+    assert len(m.board.lease("5Old", max_jobs=1)) == 1
+
+
+def test_a_waiting_miner_gets_the_job_the_offers_leave(tmp_path, monkeypatch):
+    from reliquary.base_market import runtime
+
+    monkeypatch.setattr(runtime, "OFFERS_FIRST_S", 0.5)
+    m = _market(tmp_path, {"o1": _task("o1")}, mode="on")
+    m.compat_until = 0.0
+    m.admission.post("5Cheap", 0.10)
+    c = _client(m)
+    c.post("/rl/trainer/tinker/jobs", json=_job("a"), headers=_gw("o1"))
+    m.tick()
+    reply = c.post("/rl/tinker/lease", json=_miner("5Old", max_jobs=1, wait_s=10)).json()
+    assert [j["job_id"] for j in reply["jobs"]] == ["a"], "within its long poll"
 
 
 # ---- final review fixes ---------------------------------------------------------------------------------------
@@ -311,55 +345,6 @@ def test_offer_over_a_lowered_ceiling_is_not_admitted(tmp_path):
     m.admission.ceiling_usd = 0.30
     m.tick()
     assert m.admission.allowance("5Miner") == 0 and m.admission.offer_of("5Miner") is None
-
-
-def _waiting(job_class, **kw):
-    from reliquary.tinker_market.jobs import SampleJob
-
-    return SampleJob("j0", (1, 2), 1, 4, 1.0, (), None, "cd" * 16, **kw), {"order": "o1", "job_class": job_class}
-
-
-@pytest.mark.parametrize("job_class, kw", [("pressed", {}), ("elastic", {}),
-                                           ("pressed", {"episode_id": "e1", "turn": 1})])
-def test_customers_work_left_waiting_is_open_to_every_offer(tmp_path, job_class, kw):
-    from reliquary.base_market.runtime import OPEN_AFTER_S, TICK_EVERY_S
-
-    clock = Clock()
-    m = _market(tmp_path, {"o1": _task("o1")}, clock=clock, mode="on")
-    c = _client(m)
-    m.admission.post("5Idle", 0.10)                   # these two cover the demand on paper: one never calls,
-    m.admission.post("5Short", 0.20)                  # the other's context is too short
-    m.admission.post("5Other", 0.40)
-    job, where = _waiting(job_class, **kw)
-    m.board.submit(job, **where)
-
-    def ask(hk, **kw):
-        return c.post("/rl/tinker/lease", json=_miner(hk, max_jobs=1, free_tokens=100, **kw)).json()
-
-    waited = 0.0
-    while not (got := ask("5Other"))["jobs"]:         # both call at every tick, as miners do
-        assert got["reason"] == "not_admitted" and waited <= OPEN_AFTER_S
-        assert ask("5Short", max_context=5)["jobs"] == []
-        clock.t += TICK_EVERY_S
-        waited += TICK_EVERY_S
-        m.tick()
-    assert waited >= OPEN_AFTER_S, "the cheapest offers come first until then"
-    m.tick()
-    assert m.admission.view()["admitted"] == 1, "nothing waits any more: the cheapest alone covers the demand"
-
-
-def test_waiting_base_task_work_admits_nobody(tmp_path):
-    from reliquary.base_market.runtime import OPEN_AFTER_S
-
-    clock = Clock()
-    m = _market(tmp_path, {"o1": _task("o1")}, clock=clock, mode="on")
-    for hk, usd in (("5Cheap", 0.20), ("5Other", 0.40)):
-        m.admission.post(hk, usd)
-    job, where = _waiting("background")
-    m.board.submit(job, **where)
-    clock.t += OPEN_AFTER_S + 60
-    m.tick()
-    assert m.admission.allowance("5Other") == 0
 
 
 def test_detached_order_still_takes_verdicts_for_its_leased_jobs(tmp_path):
