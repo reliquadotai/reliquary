@@ -141,6 +141,21 @@ def test_allocation_is_per_base_not_per_task_url(tmp_path):
     assert len(got) < 6
 
 
+def test_after_a_failure_an_offer_keeps_its_falling_allowance(tmp_path):
+    """The trust is back to its start at once, the allowance of an admitted offer falls step by step."""
+    m = _market(tmp_path, {"o1": _task("o1")}, mode="on")
+    m.admission.trust.start_units = 1.0                  # under one job
+    m.admission.allowance = {"5Offer": 100.0}.get
+    m.admission.post("5Offer", 0.20)
+    for name in "abcd":
+        job, where = _customers_job(name)
+        m.board.submit(job, **where)
+    assert [len(m.board.lease("5Offer", max_jobs=1)) for _ in range(2)] == [1, 1]
+    m.admission.allowance = lambda hotkey: 0.0
+    assert [len(m.board.lease("5New", max_jobs=1)) for _ in range(2)] == [1, 0]
+    assert m.board.refusal == "not_admitted"
+
+
 def test_shadow_mode_serves_a_miner_without_offer(tmp_path):
     m = _market(tmp_path, {"o1": _task("o1")})
     c = _client(m)
@@ -247,9 +262,10 @@ def test_from_the_date_an_orders_question_goes_first_to_the_cheapest_offers(tmp_
     assert (paid("5Old"), paid("5Dear")) == ([0.50], [0.40]), "until the date nobody waits: own offer, or the ceiling"
     clock.t += 10
     put("c", "d", "e")
-    assert (paid("5Old"), paid("5Dear")) == ([], [])
     assert paid("5Cheap") == [0.10]
-    clock.t += 5.0
+    clock.t += 4.0
+    assert (paid("5Old"), paid("5Dear")) == ([], []), "kept for five seconds"
+    clock.t += 1.0
     assert (paid("5Old"), paid("5Dear")) == ([0.50], [0.40]), "what the admitted offer left"
 
 
