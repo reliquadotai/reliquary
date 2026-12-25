@@ -160,9 +160,9 @@ On the market the base task:
 
 - runs only on the space client jobs leave: a quarter of a miner's free tokens while a client job waits, all of it
   otherwise; it never raises the admission demand nor the intake quotes;
-- is taken by any hotkey on the market (a live offer, or compat; anyone in shadow), admitted or not, as far as its
-  free tokens and its trust allowance go (refusal `not_admitted`), with no per-hotkey job count; the board holds the
-  leased base jobs plus 16 queued per live miner (at least 64, 8192 in all), so the whole fleet gets base work;
+- is taken by any hotkey, with an offer or not, as far as its free tokens and its trust allowance go (refusal
+  `not_admitted`), with no per-hotkey job count; the board holds the leased base jobs plus 16 queued per live miner (at
+  least 64, 8192 in all), so the whole fleet gets base work;
 - is audited by the market's coordinator at q 0.02 after the market's probation (20 audited sequences at 100 %);
   unaudited sequences pass after the 600 s hold;
 - is paid only by the fixed share, on output tokens (no lease price, no work units);

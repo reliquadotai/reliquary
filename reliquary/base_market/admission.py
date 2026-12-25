@@ -4,7 +4,8 @@ Each tick: live offers ranked by ``usd x (2 - reliability)``; the cheapest are a
 demand x (1 + margin); a silent miner is left out of the ranking. A miner already admitted is cut only when the
 cheaper ones cover demand x (1 + 2 margin) without it (hysteresis). An admitted miner holds up to its trust
 allowance in units in flight; an allowance falls by at most ``drop_fraction`` per ``drop_step_s`` (a dead band below
-that), and rises at once. Pay is each miner's own offer (pay.py); this module only decides who leases how much."""
+that), and rises at once. Pay is each miner's own offer (pay.py); this module only decides who leases how much, and who
+is served first."""
 from __future__ import annotations
 
 import time
@@ -46,6 +47,7 @@ class Admission:
         self._admitted: set[str] = set()
         self._allow: dict[str, list[float | None]] = {}   # hk -> [current, moved_at]
         self._cutoff: float | None = None
+        self.first_to: float | None = None                # the dearest offer served first (``first``)
 
     # ---- offers ----------------------------------------------------------------------------------------------
     def post(self, hotkey: str, usd_per_munits: float) -> str | None:
@@ -110,6 +112,15 @@ class Admission:
                 covered += rate(o.hotkey)
         self._admitted = {o.hotkey for o in admitted}
         self._cutoff = admitted[-1].usd_per_munits if admitted else None
+        # Who is served first is read from verified work only: a newcomer's offer covers demand on paper, and the
+        # miners it would push behind the others are the ones that serve it. The cheapest of them whatever the demand
+        # is now: it holds until the next tick, and an order may start before.
+        first, covered = [], 0.0
+        for o in live:
+            if (covered < admit_to or not first) and self.trust.proven(o.hotkey):
+                first.append(o.usd_per_munits)
+                covered += rate(o.hotkey)
+        self.first_to = max(first, default=None)
         for o in live:
             raw = self.trust.allowance(o.hotkey, inflight.get(o.hotkey, 0.0)) if o.hotkey in self._admitted else 0.0
             self._move(o.hotkey, raw, now)
@@ -126,32 +137,36 @@ class Admission:
         self._allow[hk] = [max(raw, cur * (1 - self.drop_fraction)), now]
 
     # ---- reads -----------------------------------------------------------------------------------------------
+    def first(self, hotkey: str) -> bool:
+        """Served before the others: a miner with verified work whose offer is among the cheapest of such miners that
+        cover the demand, at the last tick; or everyone, when no miner with verified work has an offer."""
+        usd = self.offer_of(hotkey)
+        return self.first_to is None or (usd is not None and usd <= self.first_to and self.trust.proven(hotkey))
+
     def allowance(self, hotkey: str) -> float:
         if self.offer_of(hotkey) is None:
             return 0.0
         cur = self._allow.get(hotkey, [None, None])[0]
         return float(cur or 0.0)
 
-    def refusal(self, hotkey: str) -> dict:
-        if self.offer_of(hotkey) is None:
-            return {"error": "no_offer"}
-        return {"error": "not_admitted", "cutoff_usd_per_munits": self._cutoff}
-
     def view(self) -> dict:
         now = self.clock()
-        return {"cutoff_usd_per_munits": self._cutoff, "ceiling_usd_per_munits": self.ceiling_usd,
+        return {"cutoff_usd_per_munits": self._cutoff, "first_usd_per_munits": self.first_to,
+                "ceiling_usd_per_munits": self.ceiling_usd,
                 "admitted": len(self._admitted), "offers": sum(1 for o in self._offers.values() if self._live(o, now)),
                 "probation_open": bool(self.probation_open())}
 
     def snapshot(self) -> dict:
         return {"offers": {hk: [o.usd_per_munits, o.posted_at, o.priced_at] for hk, o in self._offers.items()},
                 "allow": {hk: list(v) for hk, v in self._allow.items()}, "admitted": sorted(self._admitted),
-                "cutoff": self._cutoff, "seasoned": sorted(self._seasoned), "trust": self.trust.snapshot()}
+                "cutoff": self._cutoff, "first_to": self.first_to, "seasoned": sorted(self._seasoned),
+                "trust": self.trust.snapshot()}
 
     def restore(self, d: dict) -> None:
         self._offers = {hk: Offer(hk, float(v[0]), float(v[1]), float(v[2])) for hk, v in d.get("offers", {}).items()}
         self._allow = {hk: [v[0], v[1]] for hk, v in d.get("allow", {}).items()}
         self._admitted = set(d.get("admitted", ()))
         self._cutoff = d.get("cutoff")
+        self.first_to = d.get("first_to")
         self._seasoned = set(d.get("seasoned", ())) | {hk for hk, v in self._allow.items() if v[0]}
         self.trust.restore(d.get("trust", {}))

@@ -461,7 +461,8 @@ def test_usd_ask_route_posts_to_the_admission():
     assert reply.json()["accepted"] is True and posted == [("5Miner", 0.2)]
 
 
-def test_not_admitted_lease_names_the_cutoff():
+@pytest.mark.parametrize("wait_s", [0, 0.2])
+def test_a_refused_lease_says_why(wait_s):
     client, board, _ = _client()
 
     class Pricing:
@@ -470,13 +471,10 @@ def test_not_admitted_lease_names_the_cutoff():
         def admit(self, hk):
             return "not_admitted"
 
-        def refusal_detail(self, hk):
-            return {"error": "not_admitted", "cutoff_usd_per_munits": 0.1}
-
     board.pricing = Pricing()
     client.post("/rl/trainer/tinker/jobs", json=_job(), headers=AUTH)
-    reply = client.post("/rl/tinker/lease", json=_miner(max_jobs=1, wait_s=0)).json()
-    assert reply["jobs"] == [] and reply["reason"] == "not_admitted" and reply["cutoff_usd_per_munits"] == 0.1
+    reply = client.post("/rl/tinker/lease", json=_miner(max_jobs=1, wait_s=wait_s)).json()
+    assert reply == {"jobs": [], "reason": "not_admitted"}
 
 
 def test_a_poller_with_only_reserved_jobs_free_does_not_spin():

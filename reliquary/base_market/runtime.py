@@ -45,7 +45,8 @@ logger = logging.getLogger(__name__)
 CURRENT_ORDER: ContextVar[str | None] = ContextVar("base_market_order", default=None)
 RATE_WINDOW_S = 300.0      # measured units/s: units verified-delivered over this window
 DRAIN_S = 600.0            # queued units are wanted within this
-OPEN_AFTER_S = 450.0       # customers' work queued this long is open to every offer (an agentic turn waits 660 s)
+OFFERS_FIRST_S = 5.0       # from ``compat_until`` an order's question is kept this long for the miners served first
+OFFERS_HOLD_MAX = 1024     # what these may hold of an order beside its window (``_refill``)
 UPKEEP_EVERY_S, TICK_EVERY_S, SETTLE_EVERY_S, REFRESH_EVERY_S = 10.0, 30.0, 60.0, 60.0
 # Liveness beats on its own task: a slow upkeep (awaiting the bucket) is not downtime, a blocked loop is.
 ALIVE_EVERY_S = 5.0
@@ -246,7 +247,7 @@ class BaseBoard(JobBoard):
 class BasePricing:
     """The board's pricing hook (``JobBoard.pricing``) backed by ``Admission``. ``shadow``: everyone served at the
     ceiling, nothing refused; ``on``: a hotkey leases while its units in flight are under its allowance, each lease
-    at its own offer (a hotkey without one, at the ceiling until ``compat_until``)."""
+    at its own offer (a hotkey without one, at the ceiling). Who is served first: ``BaseMarket._rank``."""
 
     def __init__(self, market: "BaseMarket", mode: str) -> None:
         if mode not in ("shadow", "on"):
@@ -264,28 +265,22 @@ class BasePricing:
         kw = {"usd_per_alpha": m.usd_per_alpha, "miner_alpha_per_period": m.miner_alpha_per_period}
         if self.mode == "shadow":
             return Grant(usd_to_share(m.admission.ceiling_usd, **kw), m.admission.ceiling_usd)
-        compat = m.clock() < m.compat_until
-        terms = lease_terms(m.admission, hotkey, compat=compat, **kw)
-        if terms is None:
-            return "no_offer"
         held = m.board.inflight(background=False).get(hotkey, 0.0)     # the base task never holds back a client job
-        allowed = (m.admission.allowance(hotkey) if m.admission.offer_of(hotkey) is not None
-                   else m.admission.trust.allowance(hotkey, held))
-        if held >= allowed:
+        # An offer never holds its miner under what one without an offer may take.
+        if held >= max(m.admission.allowance(hotkey), m.admission.trust.allowance(hotkey, held)):
             return "not_admitted"
-        return Grant(terms[0], terms[1], compat=m.admission.offer_of(hotkey) is None)
+        share, usd = lease_terms(m.admission, hotkey, **kw)
+        return Grant(share, usd, compat=m.admission.offer_of(hotkey) is None)
 
     def admit_job(self, hotkey: str, job):
         """A client job: ``admit``. A background (base task) job, paid by the fixed share and not at an offer: any
-        hotkey on the market (``on``: a live offer, or served at the ceiling while ``compat_until``), admitted or
-        not, while its units in flight are under its trust allowance (``shadow`` too); leased at price 0."""
+        hotkey, with an offer or not, while its units in flight are under its trust allowance (``shadow`` too);
+        leased at price 0."""
         if job.job_class != "background":
             return self.admit(hotkey)
         from reliquary.tinker_market.pricing import Grant
 
         m = self.market
-        if self.mode == "on" and m.admission.offer_of(hotkey) is None and not m.clock() < m.compat_until:
-            return "no_offer"
         held = m.board.inflight().get(hotkey, 0.0)
         if held >= m.admission.trust.allowance(hotkey, held):
             return "not_admitted"
@@ -296,9 +291,6 @@ class BasePricing:
         if why is None:
             self.market.tick()                 # a new or changed offer counts now, not at the next tick
         return why
-
-    def refusal_detail(self, hotkey: str) -> dict:
-        return self.market.admission.refusal(hotkey)
 
     def granted(self, grant) -> None:
         pass
@@ -368,7 +360,7 @@ class BaseMarket:
         self._store = JobStore(self.state / "base-jobs.sqlite3")
         audit = family.moe_audit if family is not None else None
         self.board = BaseBoard(self, vocab_size=vocab_size, lease_s=lease_s, clock=clock, store=self._store,
-                               factors=factors, rank=self.scheduler, routing_shape=shape,
+                               factors=factors, rank=self._rank, routing_shape=shape,
                                **({"commitment_ttl_s": audit.commitment_ttl_s} if audit is not None else {}))
         self.pricing = BasePricing(self, pay_mode)
         self.board.pricing = self.pricing
@@ -508,6 +500,25 @@ class BaseMarket:
         seen = self.board._contact.get(miner)           # phase 1 liveness book
         return seen is not None and self.clock() - seen > MINER_SILENT_S
 
+    def _offers_first(self, now: float) -> bool:
+        """Whether some miners are served first (``Admission.first``): from ``compat_until``, while there are any."""
+        return self.pricing.applied and now >= self.compat_until and self.admission.first_to is not None
+
+    def _kept(self, job, now: float) -> bool:
+        """A queued question of an evaluation or a batch that only the miners served first may take for now, for
+        ``OFFERS_FIRST_S``. A training step's sampling and an agent's turns are open to all at once: the run and the
+        sandbox wait for them."""
+        return (job.leased_by is None and job.job_class == "elastic" and not job.episode_id
+                and now - job.created < OFFERS_FIRST_S and self._offers_first(now))
+
+    def _rank(self, free: list, miner: str, held_adapters: set[str], free_tokens: float | None) -> list:
+        """The scheduler's order, less the jobs kept for the miners served first. Left out without a word: a miner told
+        why it gets nothing stays away for a while, and the job would wait for it."""
+        if not self.admission.first(miner):
+            now = self.clock()
+            free = [j for j in free if not self._kept(j, now)]
+        return self.scheduler(free, miner, held_adapters, free_tokens)
+
     def _lease_paces(self) -> dict[str, OrderPace]:
         """``paces`` for ranking a lease: counting an order's slots on every lease call held the event loop, so its
         remaining units are up to ``LEASE_PACE_STALE_S`` old."""
@@ -553,10 +564,8 @@ class BaseMarket:
     def tick(self) -> None:
         now = self.clock()
         paces = self.paces()
-        # Work still queued past OPEN_AFTER_S: the offers that cover the demand on paper do not do it, so every offer
-        # is admitted. Background asks for no miner.
-        queued = sum(math.inf if now - j.created > OPEN_AFTER_S else j.units for j in self.board._jobs.values()
-                     if j.leased_by is None and j.job_class != "background")
+        queued = sum(j.units for j in self.board._jobs.values()
+                     if j.leased_by is None and j.job_class != "background")      # background asks for no miner
         demand = sum(floors(paces, now).values()) + queued / DRAIN_S
         measured = {hk: r for hk in list(self._rates) if (r := self._rate(self._rates, hk, now)) > 0}
         self.admission.tick(demand, measured, self.board.inflight(), silent=self._miner_silent)
@@ -948,11 +957,16 @@ class BaseMarket:
                 self.board._leave(job.job_id, failure=UNSERVED)
 
     def _refill(self, task_id: str, runtime: OrderRuntime) -> int:
-        """Up to the order's window of jobs on the board (leased ones included): the jobs queued."""
-        source = runtime.source
-        held = sum(1 for j in self.board._jobs.values() if j.order_id == task_id and not j.episode_id)
+        """Up to the order's window of jobs on the board: the jobs queued. Leased ones are counted, but not those kept
+        for the miners served first, nor what these hold: however slow they are, the others go on at the order's usual
+        pace."""
+        source, now = runtime.source, self.clock()
+        held = [j.leased_by for j in self.board._jobs.values()
+                if j.order_id == task_id and not j.episode_id and not self._kept(j, now)]
         window = self._background_window() if runtime.background else source.window_jobs
-        jobs = source.pending_jobs(max(0, window - held))
+        beside = 0 if runtime.background or not self._offers_first(now) else min(
+            OFFERS_HOLD_MAX, sum(1 for miner in held if miner is not None and self.admission.first(miner)))
+        jobs = source.pending_jobs(max(0, window + beside - len(held)))
         for i, job in enumerate(jobs):
             try:
                 self.board.submit(job, order=task_id, job_class=job.job_class)

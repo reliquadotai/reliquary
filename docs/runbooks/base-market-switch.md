@@ -13,7 +13,7 @@ orders keep one market process each, as before. Eval and batch orders on a base 
 | `RELIQUARY_BASE_MARKET_PAY` | `shadow` (default) or `on` |
 | `RELIQUARY_BASE_MARKET_CEILING_USD` | ceiling in USD per million work units; unset: the lowest `max_price_usd_per_mtoken` of the base's orders |
 | `RELIQUARY_ROUTING_STRIKES` | `enforce` (default), or `observe`: routing window failures are logged and counted (`routing_strikes_observed`), not struck |
-| `RELIQUARY_BASE_MARKET_COMPAT_UNTIL` | epoch seconds; before it a miner without a USD offer is served at the ceiling, after it refused with `no_offer` |
+| `RELIQUARY_BASE_MARKET_COMPAT_UNTIL` | epoch seconds; before it all miners are served alike, at the ceiling without a USD offer; from it, a question of an evaluation or a batch is kept 5 s for the cheapest offers with verified work |
 
 `usd_per_alpha` and the miners' alpha per period come from the orders' registry params.
 
@@ -28,11 +28,15 @@ orders keep one market process each, as before. Eval and batch orders on a base 
 3. **On.** After miners post USD offers, set `RELIQUARY_BASE_MARKET_PAY=on` and restart the supervisor.
    - Each lease is paid its miner's own offer per work unit, on the collector rail, bounded by the ceiling.
    - Check the first settled archive of each order: `pricing` and `payout_rail: collector`, rewards = units x each lease's price.
-4. **After the compat date** miners without an offer get `no_offer`.
+4. **From the compat date** offers come first. Customers' orders go on even if nobody has one: what they leave for 5 s is
+   open to every miner. What the miners served first hold does not count in an order's window of 64 jobs, so slow ones
+   do not slow the order. An agent's turns, a training run's jobs and the base task are open to all.
 
 ## Rollback
 
 - Pay: set `RELIQUARY_BASE_MARKET_PAY=shadow` and restart.
+- Image: one from before the offers-first rule refuses every miner without an offer once the compat date has passed.
+  To put it back after that date, set `RELIQUARY_BASE_MARKET_COMPAT_UNTIL` to a later one in the same restart.
 - Process: remove the base from `RELIQUARY_BASE_MARKETS` and restart. Each order gets its own market again (state in
   `<state_dir>/<task>/`). Jobs leased on the base market at that moment expire and are re-submitted by the gateway.
 

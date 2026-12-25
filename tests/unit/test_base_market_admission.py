@@ -52,6 +52,79 @@ def test_all_admitted_when_demand_exceeds_supply():
     assert a.allowance("a") > 0 and a.allowance("b") > 0
 
 
+def test_first_are_the_cheapest_offers_that_cover_the_demand_or_everyone_without_one():
+    a, _ = _adm()
+    assert a.first("none"), "nobody has an offer: nobody waits for one"
+    for hk, p in (("a", 0.10), ("same", 0.10), ("new", 0.10), ("dear", 0.20)):
+        a.post(hk, p)
+        if hk != "new":
+            a.trust.verified(hk)
+    a.tick(demand_units_s=100.0, measured_units_s={"a": 200.0}, inflight={})
+    assert a.view()["admitted"] == 1, "the one posted first covers the demand"
+    assert a.first("a") and a.first("same"), "but an offer at the same price comes with it"
+    assert not a.first("new"), "nothing it did is verified yet"
+    assert not a.first("dear") and not a.first("none")
+    a.tick(demand_units_s=0.0, measured_units_s={"a": 200.0}, inflight={})
+    assert a.view()["admitted"] == 0
+    assert a.first("a") and not a.first("dear") and not a.first("none"), "an order may start before the next tick"
+    a.tick(demand_units_s=100.0, measured_units_s={"a": 50.0, "same": 50.0}, inflight={})
+    assert a.first("a") and a.first("dear") and not a.first("none"), "the cheapest do not cover the demand alone"
+
+
+def test_an_offer_with_no_verified_work_does_not_decide_who_is_first():
+    """A newcomer's offer covers the demand on paper; the miners with verified work still come before the others."""
+    a, _ = _adm()
+    a.post("new", 0.05)
+    a.post("worker", 0.30)
+    a.trust.verified("worker")
+
+    def tick():
+        a.tick(demand_units_s=10.0, measured_units_s={"worker": 200.0}, inflight={})
+
+    tick()
+    assert a.view()["cutoff_usd_per_munits"] == 0.05, "admitted, and enough alone on paper"
+    assert a.view()["first_usd_per_munits"] == 0.30
+    assert a.first("worker") and not a.first("new") and not a.first("none")
+    b, _ = _adm()
+    b.restore(a.snapshot())
+    assert b.first("worker") and not b.first("none"), "kept across a restart"
+    a.trust.failed("worker")
+    tick()
+    assert a.first("new") and a.first("none"), "no miner with verified work is left to wait for"
+
+
+def test_an_offer_that_ran_out_is_not_served_first():
+    a, clock = _adm()
+    for hk in ("gone", "worker"):
+        a.post(hk, 0.10)
+        a.trust.verified(hk)
+    a.tick(demand_units_s=100.0, measured_units_s={}, inflight={})
+    clock.t += a.offer_ttl_s - 60.0
+    a.post("worker", 0.10)
+    a.tick(demand_units_s=100.0, measured_units_s={}, inflight={})
+    assert a.first("gone") and a.first("worker")
+    clock.t += 61.0                                    # before the next tick
+    assert a.first("worker") and not a.first("gone")
+
+
+def test_a_silent_miner_does_not_decide_who_is_first():
+    a, _ = _adm()
+    for hk, usd in (("gone", 0.10), ("worker", 0.30)):
+        a.post(hk, usd)
+        a.trust.verified(hk)
+
+    def tick(*silent):
+        a.tick(demand_units_s=10.0, measured_units_s={"gone": 200.0, "worker": 200.0}, inflight={},
+               silent=silent.__contains__)
+
+    tick()
+    assert a.view()["first_usd_per_munits"] == 0.10 and not a.first("worker")
+    tick("gone")
+    assert a.view()["first_usd_per_munits"] == 0.30 and a.first("worker") and not a.first("none")
+    tick("gone", "worker")
+    assert a.first("none"), "nobody is left to wait for"
+
+
 def test_last_admitted_kept_by_hysteresis():
     a, _ = _adm()
     for hk, p in (("a", 0.10), ("b", 0.20)):
@@ -100,15 +173,7 @@ def test_expired_offer_not_admitted():
     a.post("a", 0.10)
     clock.t += 3601
     a.tick(demand_units_s=1e9, measured_units_s={"a": 10.0}, inflight={})
-    assert a.allowance("a") == 0 and a.refusal("a") == {"error": "no_offer"}
-
-
-def test_refusal_names_cutoff_price():
-    a, _ = _adm()
-    for hk, p in (("a", 0.10), ("b", 0.30)):
-        a.post(hk, p)
-    a.tick(demand_units_s=10.0, measured_units_s={"a": 100.0, "b": 100.0}, inflight={})
-    assert a.refusal("b") == {"error": "not_admitted", "cutoff_usd_per_munits": 0.10}
+    assert a.allowance("a") == 0 and a.offer_of("a") is None
 
 
 def test_snapshot_restore_keeps_offers_and_allowances():
@@ -118,6 +183,10 @@ def test_snapshot_restore_keeps_offers_and_allowances():
     b = Admission(ceiling_usd=0.5, reliability=lambda hk: 1.0, trust=TrustRamp(start_units=1000.0), clock=clock)
     b.restore(a.snapshot())
     assert b.offer_of("a") == 0.10 and b.allowance("a") == a.allowance("a")
+    older = a.snapshot()
+    del older["first_to"]                              # written before some offers were served first
+    b.restore(older)
+    assert b.offer_of("a") == 0.10 and b.first_to is None
 
 
 def test_probation_slots_per_coldkey():

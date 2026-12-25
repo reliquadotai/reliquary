@@ -313,8 +313,7 @@ class TinkerMiner:
         self._contacted[url] = self._now()
         if reply.get("reason") in ("not_admitted", "no_offer"):
             self._backoff_until[url] = self._now() + NOT_ADMITTED_BACKOFF_S
-            logger.info("market %s: %s (cutoff %s USD per M units)", url, reply["reason"],
-                        reply.get("cutoff_usd_per_munits"))
+            logger.info("market %s: %s", url, reply["reason"])
         if reply.get("error"):
             if self._refused.get(url) != reply["error"]:
                 logger.warning("market %s refused the lease: %s", url, reply["error"])

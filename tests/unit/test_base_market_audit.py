@@ -1363,11 +1363,13 @@ def test_the_audit_sweeps_on_its_own_loop_whatever_the_upkeep(monkeypatch):
 
     async def run():
         loop = asyncio.create_task(runtime.BaseMarket.audit_forever(market))
-        await asyncio.sleep(0.1)
+        async with asyncio.timeout(10):          # a loaded machine takes longer than the loop's period
+            while len(sweeps) < 3:
+                await asyncio.sleep(0.01)
         loop.cancel()
 
     asyncio.run(run())
-    assert len(sweeps) >= 3 and not any(sweeps)
+    assert not any(sweeps)
 
 
 def test_an_items_lateness_starts_when_a_card_can_take_it(tmp_path):

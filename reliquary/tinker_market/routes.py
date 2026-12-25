@@ -150,14 +150,11 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
                                max_context=ctx, max_images=images)
             remaining = deadline - time.monotonic()
             refusal = board.refusal
-            detail = getattr(board.pricing, "refusal_detail", None)
-            extra = ({k: v for k, v in detail(body["miner_hotkey"]).items() if k != "error"}
-                     if refusal is not None and detail is not None else {})
             if jobs or remaining <= 0:
-                return {"jobs": jobs} | ({"reason": refusal} | extra if refusal is not None and not jobs else {})
-            if refusal is not None:             # jobs are free, but none for this offer now (the auction)
+                return {"jobs": jobs} | ({"reason": refusal} if refusal is not None and not jobs else {})
+            if refusal is not None:             # jobs are free, but none for this miner now
                 await asyncio.sleep(min(remaining, REFUSED_WAIT_S))
-                return {"jobs": [], "reason": refusal} | extra
+                return {"jobs": [], "reason": refusal}
             if board._new_job.is_set():         # free jobs exist but none for this miner (e.g. reserved): no spin
                 await asyncio.sleep(min(remaining, 1.0))
             else:
