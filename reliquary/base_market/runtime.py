@@ -114,6 +114,7 @@ class OrderRuntime:
     source_factory: Callable[[], Awaitable[Any]] | None = None
     background: bool = False                  # the base task: class background, paid by the fixed share
     finish: Callable[[], Awaitable[None]] | None = None    # called once its source is drained (the base task: retire)
+    past_stop: Callable[[], Awaitable[float | None]] | None = None   # when a market before this one saw it stop
     finished: bool = False
 
     def check_stop(self, now: float) -> bool:
@@ -459,9 +460,12 @@ class BaseMarket:
             if runtime is None and task_id in self.detached:     # back in the registry: the same runtime
                 runtime = self.orders[task_id] = self.detached.pop(task_id)
             if runtime is None:
-                runtime = self.orders[task_id] = self.make_order(task)
+                runtime = self.make_order(task)
                 if task_id in stops:
                     runtime.stopped_at, runtime.stop_reason = stops[task_id]
+                elif not task.active and runtime.past_stop is not None:
+                    await self._recall_stop(task_id, runtime)
+                self.orders[task_id] = runtime
             else:
                 runtime.task = task
                 # Terms never change under a settlement in progress: the next refresh brings them.
@@ -483,6 +487,17 @@ class BaseMarket:
                 self._bound_price(runtime, ceiling)
             if runtime.check_stop(now):
                 self.board.fail_order(task_id)
+
+    async def _recall_stop(self, task_id: str, runtime: OrderRuntime) -> None:
+        """A retired order this market has no state of keeps the stop it had: stopped now, a bill already final
+        would open again for a pay period."""
+        try:
+            stopped_at = await runtime.past_stop()
+        except Exception:  # noqa: BLE001 - it stops now, as an order nobody saw stop
+            logger.exception("base market: order %s: its past stop is unreadable; stopped now", task_id)
+            return
+        if stopped_at is not None:
+            runtime.stopped_at, runtime.stop_reason = float(stopped_at), "retired"
 
     def _bound_price(self, runtime: OrderRuntime, ceiling: float) -> None:
         if self.pricing.applied and runtime.pay is not None and not runtime.background:

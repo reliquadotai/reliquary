@@ -3,6 +3,8 @@ given back to the hierarchy so operator ALERTs reach the logs."""
 
 import logging
 
+import pytest
+
 from reliquary.shared.log_levels import unmute_reliquary_loggers
 
 
@@ -26,8 +28,6 @@ def test_muted_reliquary_loggers_are_given_back_and_others_left_alone():
 
 def test_bittensors_default_logging_mutes_what_was_imported_before_it():
     """The mechanism, as bittensor runs it (skipped without bittensor)."""
-    import pytest
-
     btlogging = pytest.importorskip("bittensor.utils.btlogging")
     probe = logging.getLogger("reliquary.validator.test_log_levels_order")
     every = [l for l in logging.root.manager.loggerDict.values() if isinstance(l, logging.Logger)]
@@ -40,3 +40,39 @@ def test_bittensors_default_logging_mutes_what_was_imported_before_it():
     finally:
         for logger, level in saved:                 # the rest of the session is untouched
             logger.setLevel(level)
+
+
+def test_the_rl_supervisor_logs_a_bill_still_open_a_day_after_though_a_registry_read_loads_bittensor(tmp_path):
+    """The command in its own process, with its own supervisor: bittensor's import, at the first registry read,
+    muted every line, and an alert that is not given the retirement time says nothing either."""
+    import subprocess
+    import sys
+
+    pytest.importorskip("bittensor")
+    script = """
+import sys, time
+from types import SimpleNamespace
+from reliquary.cli import main as cli
+from reliquary.infrastructure import drand
+from reliquary.validator import rl_supervisor
+
+order = SimpleNamespace(task_id="order-a", status="retired", params={"training_order": {}}, retired_at=1)
+
+
+def read_registry():
+    import bittensor
+    return {"order-a": order}
+
+
+def one_tick(seconds):
+    raise SystemExit
+
+
+drand.get_current_chain = lambda: {"genesis_time": time.time() - 30 * 3600, "period": 3}
+rl_supervisor.read_registry_entries, rl_supervisor.admin_final = read_registry, lambda entry: False
+time.sleep = one_tick
+sys.argv = ["reliquary", "rl", "supervise", "--map", sys.argv[1] + "/map.json", "--state-dir", sys.argv[1]]
+cli.app()
+"""
+    run = subprocess.run([sys.executable, "-c", script, str(tmp_path)], capture_output=True, text=True, timeout=300)
+    assert "order-a retired 30 h ago and its bill is still not final" in run.stderr, run.stderr[-2000:]

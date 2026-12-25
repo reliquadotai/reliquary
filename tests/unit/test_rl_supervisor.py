@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from reliquary.validator.rl_supervisor import Supervisor, subprocess_spawn  # noqa: F401
 
 
@@ -48,8 +50,6 @@ class Rig:
 
 
 def test_a_second_supervisor_on_the_same_state_dir_is_refused(tmp_path):
-    import pytest
-
     from reliquary.validator.rl_supervisor import StateLocked, lock_state_dir
 
     first = lock_state_dir(tmp_path)
@@ -119,6 +119,44 @@ def test_base_market_command(tmp_path, monkeypatch):
     assert cmd[cmd.index("--port") + 1] == "9100" and cmd[cmd.index("--wallet-name") + 1] == "w"
 
 
+def test_only_a_listed_bases_market_may_open_sandbox_sessions(tmp_path, monkeypatch):
+    """A base off the list has a market only to close its retired orders' bills: it plays no episode."""
+    from reliquary.sandbox.orchestrator import orchestrator_status
+
+    env = {"RELIQUARY_BASE_MARKETS": "Qwen/Qwen4-35B-A3B", "RELIQUARY_SANDBOX_VALIDATOR_KEY_FILE": "/keys/sandbox.pem",
+           "RELIQUARY_SANDBOX_VALIDATOR_KEY_ID": "k1", "R2_BUCKET_ID": "bucket"}
+    given = {}
+    for base in ("Qwen/Qwen4-35B-A3B@c93e", "Qwen/Qwen3-8B@b968"):
+        monkeypatch.setattr("subprocess.Popen", lambda cmd, **kw: given.update({base: kw["env"]}) or Proc())
+        subprocess_spawn(["reliquary", "validate"], tmp_path, env)(f"base:{base}", 9100, None)
+    listed, unlisted = given.values()
+    assert listed == env
+    assert unlisted["R2_BUCKET_ID"] == "bucket", "all it settles with"
+    assert orchestrator_status(unlisted, hotkey="5V") == (None, {"enabled": False, "reason": "no sandbox key settings"})
+
+
+def test_the_default_task_is_an_active_one_before_a_retired_one_still_closing(tmp_path):
+    rig = Rig(tmp_path, standing_bases=("base:Q4@r",),
+              base_market_of=lambda e: "base:old@r" if e.task_id.startswith("old") else "base:Q4@r")
+    rig.add("old", status="retired")           # the first task seen, closing: its base has left the list
+    rig.add("other", status="retired")         # closing too, on a served base
+    rig.add("today")
+    rig.add("tomorrow")
+    rig.sup.tick()
+    assert rig.map()["default"] == "today" and "old" in rig.map()["tasks"]
+    rig.add("today", status="retired")
+    rig.sup.tick()
+    assert rig.map()["default"] == "today", "kept while it closes"
+    rig.final.add("today")
+    rig.sup.tick()
+    assert rig.map()["default"] == "tomorrow"
+    rig.add("tomorrow", status="retired")
+    rig.final.add("tomorrow")
+    rig.sup.tick()
+    assert set(rig.map()["tasks"]) == {"old", "other"}
+    assert rig.map()["default"] == "other", "none active: a served base's first"
+
+
 def test_base_markets_from_env_only_lists_named_bases():
     from reliquary.tinker_market.task import build_tinker_task_entry
     from reliquary.validator.rl_supervisor import base_market_from_env
@@ -130,6 +168,77 @@ def test_base_markets_from_env_only_lists_named_bases():
     of = base_market_from_env({"RELIQUARY_BASE_MARKETS": "Qwen/Qwen4-35B-A3B"})
     assert of(q4) == "base:Qwen/Qwen4-35B-A3B@c93e" and of(q8) is None
     assert base_market_from_env({})(q4) is None
+
+
+@pytest.mark.parametrize("listed", ["Qwen/Qwen4-35B-A3B", ""])
+@pytest.mark.parametrize("kind", ["tinker", "market"])
+def test_a_retired_order_keeps_its_market_until_its_bill_is_final_though_its_base_left_the_list(
+        tmp_path, monkeypatch, listed, kind):
+    # Without it nobody writes the order's spend summary any more: its bill never turns final, and what its
+    # customer reserved stays held.
+    from dataclasses import replace
+
+    from reliquary.tinker_market.task import build_tinker_task_entry
+    from reliquary.validator import rl_supervisor
+    from reliquary.validator.rl_supervisor import base_market_from_env
+
+    rig = Rig(tmp_path, base_market_of=base_market_from_env({"RELIQUARY_BASE_MARKETS": listed}))
+    task_id, key = f"order-{kind}-a", "base:Qwen/Qwen3-8B@b968"
+    if kind == "tinker":
+        entry = build_tinker_task_entry(task_id=task_id, job_id=task_id, model_id="Qwen/Qwen3-8B",
+                                        model_revision="b968", cap=0.05)
+        rig.entries[task_id] = replace(entry, params={**entry.params, "training_order": {}})
+    else:
+        monkeypatch.setattr(rl_supervisor, "task_model", lambda e: getattr(e, "model", None))
+        rig.add(task_id, training=False)
+        rig.entries[task_id].params["base_market"] = True
+        rig.entries[task_id].model = {"id": "Qwen/Qwen3-8B", "revision": "b968"}
+    rig.sup.tick()
+    assert rig.spawned == [], "an active order runs on a listed base only"
+    rig.entries[task_id] = (replace(rig.entries[task_id], status="retired") if kind == "tinker"
+                            else SimpleNamespace(**{**vars(rig.entries[task_id]), "status": "retired"}))
+    rig.sup.tick()
+    rig.sup.tick()
+    assert rig.spawned == [(key, 9100)] and rig.map()["tasks"][task_id]["port"] == 9100
+    assert rig.procs[key].signals == [], "its bill is not final yet"
+    rig.final.add(task_id)
+    rig.sup.tick()
+    assert rig.procs[key].signals == ["term"] and rig.map()["tasks"] == {}
+    rig.procs[key].code = 0
+    rig.now += 3600
+    rig.sup.tick()
+    assert len(rig.spawned) == 1, "a final bill starts nothing"
+
+
+def test_a_bill_still_open_a_day_after_the_order_retired_is_logged_every_hour(tmp_path, caplog):
+    # bittensor's import leaves loggers that exist then at CRITICAL (shared/log_levels.py): ask for ERROR here.
+    caplog.set_level("ERROR", logger="reliquary.validator.rl_supervisor")
+    rig = Rig(tmp_path, base_market_of=lambda e: _q4(e) or ("base:Q4@r" if e.task_id == "old" else None),
+              retired_time=lambda e: e.retired)
+    for task_id, hours in (("q4-recent", 2), ("old", 30), ("off-market", 48)):
+        rig.add(task_id, status="retired")
+        rig.entries[task_id].retired = rig.now - hours * 3600
+    rig.add("q4-running")
+
+    def alerts():
+        said = [r.getMessage() for r in caplog.records if "its bill is still not final" in r.getMessage()]
+        caplog.clear()
+        return said
+
+    rig.sup.tick()
+    first = alerts()
+    assert [m.split()[2] for m in first] == ["off-market", "old"], "on a market or not; a recent one is only closing"
+    assert "retired 30 h ago" in first[1]
+    rig.now += 60
+    rig.sup.tick()
+    assert alerts() == []
+    rig.now += 3600
+    rig.final.add("old")
+    rig.sup.tick()
+    assert [m.split()[2] for m in alerts()] == ["off-market"], "a final bill is no longer logged"
+    rig.now += 23 * 3600
+    rig.sup.tick()
+    assert [m.split()[2] for m in alerts()] == ["off-market", "q4-recent"]
 
 
 def test_a_market_order_alone_starts_its_base_market(tmp_path, monkeypatch):

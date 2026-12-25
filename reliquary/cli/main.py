@@ -2399,10 +2399,15 @@ def rl_supervise(
     import time
 
     from reliquary.customer_env import registry_watch
+    from reliquary.rl_orders.lora_delivery import entry_retired_time
     from reliquary.rl_orders.pod_delivery import PodDeliveries
+    from reliquary.shared.log_levels import unmute_reliquary_loggers
     from reliquary.validator import rl_supervisor as sup
 
     setup_logging(log_level)
+    import bittensor  # noqa: F401 - loaded now, not at the first tick: its import mutes our loggers
+
+    unmute_reliquary_loggers()
     _raise_open_file_limit()            # the markets it starts inherit it
     low, _, high = ports.partition("-")
     try:
@@ -2423,7 +2428,7 @@ def rl_supervise(
     supervisor = sup.Supervisor(
         sup.read_registry_entries, sup.subprocess_spawn(command, state_dir, child_env), ports=port_range,
         map_path=map_path, final_of=sup.admin_final, default_task=os.getenv(sup.DEFAULT_TASK_ENV),
-        order_path=state_dir / "task-order.json", has_spend=sup.has_spend, deliveries=PodDeliveries(),
+        order_path=state_dir / "task-order.json", retired_time=entry_retired_time, deliveries=PodDeliveries(),
         registry_watch=watch, base_market_of=sup.base_market_from_env(os.environ),
         standing_bases=sup.standing_bases_from_env(os.environ))
     try:

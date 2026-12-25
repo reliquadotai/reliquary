@@ -309,6 +309,8 @@ def serve(args) -> None:
     if args.lab_task:
         serve_lab(args)
         return
+    import json
+
     import uvicorn
 
     from reliquary.base_market.runtime import BaseMarket, OrderRuntime, build_base_app
@@ -328,6 +330,7 @@ def serve(args) -> None:
     from reliquary.validator.corpus_registration import RegisteredHotkeys, load_registered_hotkeys
     from reliquary.validator.rl_async_service import executor_trainer_auth
     from reliquary.validator.rl_observations import bucket_io
+    from reliquary.validator.rl_spend import spend_key
 
     args.validator_hotkey = args.validator_hotkey or os.environ.get("RELIQUARY_SIGNER_EXPECTED_HOTKEY", "").strip()
     if not args.validator_hotkey:
@@ -336,7 +339,7 @@ def serve(args) -> None:
         wallet = (bt.Wallet(name=args.wallet_name, hotkey=args.hotkey, path=args.wallet_path)
                   if args.wallet_path else bt.Wallet(name=args.wallet_name, hotkey=args.hotkey))
         args.validator_hotkey = wallet.hotkey.ss58_address
-    put, _get = bucket_io(public_checkpoint_client(), public_checkpoint_bucket())
+    put, get = bucket_io(public_checkpoint_client(), public_checkpoint_bucket())
     holder: dict = {}
 
     async def read_tasks():
@@ -388,7 +391,11 @@ def serve(args) -> None:
                 pending={"open_jobs": open_jobs, "unwritten": market.ledger.unwritten(task.task_id)}, now=now,
                 final_saves=final)
 
-        runtime.spend = TinkerSpendPublisher(summary, put, task_id=task.task_id)
+        async def past_stop() -> float | None:
+            last = json.loads(await get(spend_key(task.task_id)) or "{}")
+            return last.get("stopped_at") if last.get("stopped") else None
+
+        runtime.spend, runtime.past_stop = TinkerSpendPublisher(summary, put, task_id=task.task_id), past_stop
         return runtime
 
     entries, _ = asyncio.run(task_registry_store.read_registry(strict=False))

@@ -23,7 +23,8 @@ Restart the admin and the supervisor. Checks:
   control does not serve it.
 
 Off: remove the base from `RELIQUARY_BASE_MARKETS` on the admin: new orders go the corpus path. Keep it on the
-supervisor until the base's market orders are final.
+supervisor until the base has no active order and its agentic ones are drained
+([taking a base off the list](base-market-switch.md#taking-a-base-off-the-list)).
 
 ## 2. Audit executors
 
