@@ -94,7 +94,7 @@ class Supervisor:
         self._order_path = None if order_path is None else Path(order_path)
         self._order: list[str] = self._load_order()
         self._final_path = None if final_path is None else Path(final_path)
-        self._final: dict[str, int] = self._load_final()           # task -> the round it retired at, its bill final
+        self._final: dict[str, int] = self._load_final()           # task -> the round it retired at (``_for_good``)
         self._final_written = dict(self._final)
         self._retired_time = retired_time
         self._deliveries = deliveries
@@ -212,9 +212,19 @@ class Supervisor:
             logger.warning("rl supervisor: finality of %s unknown (%r)", task_id, exc)
             return False
         (self._open_bills.discard if final else self._open_bills.add)(task_id)
-        if final and retired_at is not None:
+        if final and self._for_good(entry):
             self._final[task_id] = retired_at
         return final
+
+    def _for_good(self, entry: Any) -> bool:
+        """A bill final now stays final: the order retired long enough ago for every job held then to be over. Not a
+        training order's: the delivery of its model drops files that its bill is read from."""
+        if self._retired_time is None or getattr(entry, "retired_at", None) is None or TRAINING_PARAM in entry.params:
+            return False
+        try:
+            return self._clock() - float(self._retired_time(entry)) >= RETIRED_ROUTE_S
+        except Exception:
+            return False
 
     def _load_final(self) -> dict[str, int]:
         if self._final_path is None:
@@ -224,7 +234,7 @@ class Supervisor:
             return {str(t): int(r) for t, r in final.items()}
         except FileNotFoundError:
             return {}
-        except (OSError, ValueError, TypeError, AttributeError) as exc:
+        except Exception as exc:                       # whatever it holds, the supervisor starts
             logger.warning("rl supervisor: %s unreadable (%r); every bill is checked again", self._final_path, exc)
             return {}
 

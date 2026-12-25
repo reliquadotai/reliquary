@@ -44,8 +44,8 @@ def test_bittensors_default_logging_mutes_what_was_imported_before_it():
 
 def test_the_rl_supervisor_logs_a_bill_still_open_a_day_after_though_a_registry_read_loads_bittensor(tmp_path):
     """The command in its own process, with its own supervisor: bittensor's import, at the first registry read,
-    muted every line, and an alert that is not given the retirement time says nothing either. The bill it saw final is
-    kept in its state directory."""
+    muted every line, and an alert that is not given the retirement time says nothing either. The final bill of an
+    evaluation or a batch is kept in its state directory."""
     import json
     import subprocess
     import sys
@@ -58,8 +58,8 @@ from reliquary.cli import main as cli
 from reliquary.infrastructure import drand
 from reliquary.validator import rl_supervisor
 
-orders = {t: SimpleNamespace(task_id=t, status="retired", params={"training_order": {}}, retired_at=1)
-          for t in ("order-a", "order-b")}
+orders = {t: SimpleNamespace(task_id=t, status="retired", params=params, retired_at=1)
+          for t, params in (("order-a", {"training_order": {}}), ("order-b", {"base_market": True}))}
 
 
 def read_registry():

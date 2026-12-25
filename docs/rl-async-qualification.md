@@ -201,10 +201,11 @@ that `reliquary rl front --map <path>` reads. The default task is `RELIQUARY_RL_
 the one already chosen while its controller runs or restarts (bare paths answer 503 meanwhile), else the first
 training task the supervisor saw (`<state-dir>/task-order.json`), an active one before one that is only closing. A
 retired task's controller keeps running until the admin's `final` for it is true, then gets SIGTERM (SIGKILL after
-60 s). Bills seen final are kept in `<state-dir>/final-bills.json` and not checked again after a restart; delete the
-file, then restart, to check them all. A task whose bill is still not final a day after it retired is logged as an
-error every hour. A dead controller restarts after 30 s, doubling up to 10 min. The supervisor needs the host's wallet
-and R2 environment, and the same registry and public-bucket access as the admin.
+60 s). The bill of an evaluation or a batch seen final three hours or more after the order retired is kept in
+`<state-dir>/final-bills.json` and not checked again after a restart; delete the file, then restart, to check them all.
+A task whose bill is still not final a day after it retired is logged as an error every hour. A dead controller restarts
+after 30 s, doubling up to 10 min. The supervisor needs the host's wallet and R2 environment, and the same registry and
+public-bucket access as the admin.
 
 A deploy that restarts the supervisor restarts every training controller (they are its children); the front
 answers connection refused for the few seconds a controller takes to start. A retired task whose bill is not yet

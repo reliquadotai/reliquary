@@ -400,14 +400,15 @@ class _Checked:
         from reliquary.validator import rl_supervisor
 
         self.rig, self.path, self.checks = Rig(tmp_path), tmp_path / "final-bills.json", []
-        self.elapsed = 0.0
+        self.elapsed, self.ago = 0.0, {}
         monkeypatch.setattr(rl_supervisor.time, "monotonic", lambda: self.elapsed)
         self.restart()
 
     def restart(self) -> None:
         self.rig.sup = Supervisor(lambda: self.rig.entries, self.rig.spawn, ports=range(9100, 9103),
                                   map_path=self.rig.map_path, clock=lambda: self.rig.now, final_of=self.final_of,
-                                  base_market_of=_q4, final_path=self.path)
+                                  base_market_of=_q4, final_path=self.path,
+                                  retired_time=lambda e: self.rig.now - self.ago[e.task_id])
         self.checks.clear()
 
     def final_of(self, entry) -> bool:
@@ -419,9 +420,11 @@ class _Checked:
             raise OSError("storage down")
         return entry.task_id in self.rig.final
 
-    def retire(self, task_id: str, retired_at: int | None, *, final: bool = True) -> None:
+    def retire(self, task_id: str, retired_at: int | None, *, final: bool = True, training: bool = False,
+               ago_s: float = 3 * 3600.0) -> None:
         self.rig.add(task_id, status="retired")
-        self.rig.entries[task_id].retired_at = retired_at
+        self.rig.entries[task_id].retired_at, self.ago[task_id] = retired_at, ago_s
+        self.rig.entries[task_id].params = {"training_order": {}} if training else {"base_market": True}
         (self.rig.final.add if final else self.rig.final.discard)(task_id)
 
     def ticks(self, n: int) -> list[str]:
@@ -459,8 +462,22 @@ def test_only_a_bill_seen_final_at_its_retirement_is_kept(tmp_path, monkeypatch)
     assert "q4-final" in c.rig.map()["tasks"], "its new bill is open"
 
 
-@pytest.mark.parametrize("body", ["", "[1]", "null", '{"q4-old": "x"}', '{"q4-old": null}'])
+@pytest.mark.parametrize("why", [{"training": True}, {"ago_s": 3 * 3600.0 - 1}])
+def test_a_final_bill_that_may_open_again_is_checked_at_each_start(tmp_path, monkeypatch, why):
+    c = _Checked(tmp_path, monkeypatch)
+    c.retire("q4-old", 100, **why)
+    assert c.ticks(3) == ["q4-old"] and not c.path.exists()
+    c.restart()
+    c.rig.final.clear()                                    # a job held until then has been delivered, for example
+    c.ticks(1)
+    assert "q4-old" in c.rig.map()["tasks"], "its bill is open again"
+
+
+@pytest.mark.parametrize("body", ["", "[1]", "null", '{"q4-old": "x"}', '{"q4-old": null}', '{"q4-old": 1e999}',
+                                  "[" * 200_000])
 def test_unreadable_kept_bills_are_all_checked_again(tmp_path, monkeypatch, caplog, body):
+    # bittensor's import leaves loggers that exist then at CRITICAL (shared/log_levels.py): ask for WARNING here.
+    caplog.set_level("WARNING", logger="reliquary.validator.rl_supervisor")
     (tmp_path / "final-bills.json").write_text(body)
     c = _Checked(tmp_path, monkeypatch)
     assert "every bill is checked again" in caplog.text
