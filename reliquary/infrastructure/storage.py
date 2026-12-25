@@ -168,9 +168,10 @@ def r2_identity(access_key_id: str | None = None, secret_access_key: str | None 
 
 @lru_cache(maxsize=1)
 def _descriptions() -> Loader:
-    """botocore's JSON descriptions (the S3 API, every region's endpoints), parsed once per process and only read
-    after that: they hold no connection. A session that parses its own holds its caller's loop ~0.1 s and leaves
-    ~35,000 objects to the garbage collector."""
+    """botocore's JSON descriptions (the S3 API, every region's endpoints), parsed once per process. botocore completes
+    them while its first S3 client is built and used, and every later one writes the same values: for S3 clients only.
+    They hold no connection. A session that parses its own holds its caller's loop ~0.1 s and leaves ~35,000 objects
+    to the garbage collector."""
     return create_loader()
 
 

@@ -110,7 +110,7 @@ def test_open_file_limit_raise_is_best_effort(monkeypatch):
 
 @pytest.mark.parametrize("command", ["front", "supervise"])
 def test_the_rl_front_and_its_supervisor_raise_the_open_file_limit(monkeypatch, tmp_path, command):
-    # At Docker's 1024 the front answered 503 to the miners with ~500 calls in flight (two sockets each).
+    # Each miner's call holds two files open in the front: its own connection and the market's.
     import uvicorn
     from typer.testing import CliRunner
 

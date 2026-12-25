@@ -1,5 +1,5 @@
 """The executor registry reads through one long-lived client: the order control
-re-reads every registration every 30 s, and a client built per object (it parses
+re-reads every registration every 30 s, and a client built per object (each parsed
 botocore's service model) held the control's loop at a full core."""
 
 from __future__ import annotations

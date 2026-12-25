@@ -223,6 +223,7 @@ def test_the_orders_of_a_market_share_one_record_store_and_leave_the_collector_b
     import reliquary.base_market.__main__ as main
     from reliquary.base_market import runtime
     from reliquary.infrastructure import corpus_record_store, storage, task_registry_store
+    from reliquary.rl_orders import pod_delivery
     from reliquary.tinker_market import __main__ as tinker_main
 
     stores, orders, steps = [], [], []
@@ -242,7 +243,8 @@ def test_the_orders_of_a_market_share_one_record_store_and_leave_the_collector_b
             steps.append("loaded")
 
     async def read_registry(**kwargs):
-        return {name: _market_entry(name) for name in ("order-eval-a", "order-gen-b")}, None
+        entries = {name: _market_entry(name) for name in ("order-eval-a", "order-gen-b")}
+        return entries | {"order-tinker-c": _entry("order-tinker-c", usd=0.4)}, None
 
     _patch_model(monkeypatch)
     monkeypatch.setattr(corpus_record_store, "BucketRecordStore", Store)
@@ -254,10 +256,12 @@ def test_the_orders_of_a_market_share_one_record_store_and_leave_the_collector_b
     monkeypatch.setattr(main, "refresh_params", lambda *args: None)
     monkeypatch.setattr(main, "market_audit", lambda market: None)
     monkeypatch.setattr(main, "orchestrator_status", lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr(pod_delivery, "private_client", lambda: None)
+    monkeypatch.setattr(main.gc, "collect", lambda: steps.append("collected"))
     monkeypatch.setattr(main.gc, "freeze", lambda: steps.append("frozen"))
     monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: steps.append("served"))
     main.main(["serve", "--model-id", "Qwen/Qwen4-35B-A3B", "--revision", "c93e", "--validator-hotkey", "validator",
                "--state-dir", str(tmp_path)])
-    assert steps == ["loaded", "frozen", "served"]
-    assert len(orders) == 2 and orders[0].pay.records is orders[1].pay.records
+    assert steps == ["loaded", "collected", "frozen", "served"]
+    assert len(orders) == 3 and len({id(order.pay.records) for order in orders}) == 1
     assert stores == [{"max_pool_connections": main.STORE_CONNECTIONS}]

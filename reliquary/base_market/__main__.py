@@ -410,8 +410,8 @@ def serve(args) -> None:
 
     unmute_logs()                       # before the refresh: what a restart finds wrong is logged there
     asyncio.run(market.refresh())
-    # The orders just loaded stay for the life of the process: the collector's later passes, which stop the loop, no
-    # longer go through them.
+    # The orders just loaded stay for long: the collector's later passes, which stop the loop, no longer go through
+    # them. An order let go is still freed, by its reference count.
     gc.collect()
     gc.freeze()
     app = build_base_app(market, validator_hotkey=args.validator_hotkey, verify=not args.no_verify)
