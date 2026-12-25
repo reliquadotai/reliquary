@@ -69,7 +69,8 @@ A miner silent for a minute is taken for down, and its leases go back at once.
 **Lease what you can finish: your record says how much of the customers' work you are counted on for.** It is the work
 you delivered, less the work you let go: jobs whose lease ended without you and that another miner then delivered. Your
 first verified work adds 500,000 work units. A job that nobody delivers counts against nobody, the base task does not
-count, and what is a day old counts half as much.
+count, and what is a day old counts half as much. A confirmed failure takes away what you had delivered beyond
+what you let go, and the 500,000 units until your next verified work.
 
 - **Within your record**, customers' jobs come to you as to any miner. The jobs you hold count in it, and those you let
   go until another miner delivers them.
@@ -78,16 +79,17 @@ count, and what is a day old counts half as much.
   that has one. After that you can take it. Nothing tells you: your lease comes back with fewer jobs, or with the base
   task. You keep the jobs you hold beyond your record, and the miners that have delivered are given more of the same
   orders meanwhile.
-- **A job that came back** has waited a lease already: it is kept up to a quarter of its lease, for the miners that have
-  delivered customers' jobs since it was first leased. The first 500,000 units do not count for it. An agent's turn that
-  came back is kept for nobody: its episode does not wait that long.
+- **A job that came back** has waited a lease already: it is kept a minute, or up to a quarter of its lease if that is
+  longer, for the miners that have delivered customers' jobs since it was first leased. The first 500,000 units do not
+  count for it. An agent's turn that came back is kept for nobody: its episode does not wait that long.
 - **You are quiet** when you hold jobs, the base task's included, and deliver none for a minute, for three times your
   longest recent wait between two deliveries, and for the time your leases give you to finish four of them; with four
   jobs or fewer, you never are. You are then counted on for nothing until your next delivery: customers' jobs come to
-  you after the others. The base task goes on coming, and one job of it is enough. If your context is too short for it,
-  you get one customers' job all the same once the leases you held have ended, if you have verified work or delivered
-  more than you let go. Should its lease end too, the next one comes 20 minutes later, then 40, then an hour. An engine
-  that has just started again may be quiet until its first delivery.
+  you after the others. The base task goes on coming, and one job of it is enough. If no job of it is there for you
+  (your context is too short for it, for example), you get one customers' job all the same once the leases you held have
+  ended, if you have verified work or delivered more than you let go: never an agent's turn, nor a job that came back.
+  Should its lease end too, the next one comes 20 minutes later, then 40, then an hour. An engine that has just started
+  again may be quiet until its first delivery.
 - **A job is late** once you have held it for two thirds of its lease, and 15 minutes at least. With a late job and no
   delivery for 15 minutes, you are counted on for nothing until your next delivery.
 - **Letting your jobs go once does no more than that**, whatever your engine held. With verified work, you make up for
