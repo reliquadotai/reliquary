@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
 
 from reliquary.base_market.__main__ import base_params, base_tasks
 from reliquary.tinker_market.task import build_tinker_task_entry
@@ -267,9 +270,12 @@ def test_the_orders_of_a_market_share_one_record_store_and_leave_the_collector_b
     assert stores == [{"max_pool_connections": main.STORE_CONNECTIONS}]
 
 
-def test_a_market_makes_the_bill_of_a_retired_order_it_never_ran_final_from_the_orders_records(monkeypatch, tmp_path):
+@pytest.mark.parametrize("seen_stopping", [True, False])
+def test_a_market_makes_the_bill_of_a_retired_order_it_never_ran_final_from_the_orders_records(
+        monkeypatch, tmp_path, seen_stopping):
     """The supervisor starts a base's market again for a retired order whose bill is open. It may hold no state of
-    that order: every period must come from the order's records, and nothing may stay pending."""
+    that order: every period must come from the order's records, and nothing may stay pending. An order whose last
+    summary says when it stopped is billed at once (or stays so); one nobody saw stop waits for a pay period."""
     import asyncio
     import json
     import time
@@ -284,11 +290,16 @@ def test_a_market_makes_the_bill_of_a_retired_order_it_never_ran_final_from_the_
     from reliquary.tinker_market import __main__ as tinker_main
     from reliquary.validator import corpus_periods as cp
     from reliquary.validator.rl_spend import spend_key
-    from tests.unit.test_tinker_market_checkpoints import FakeS3
+    from tests.unit.test_tinker_market_checkpoints import FakeS3, _Err
     from tests.unit.test_tinker_market_ledger import Records
 
     order = replace(_entry("order-tinker-a", usd=0.4, status="retired"), retired_at=1)
     public, records = FakeS3(), Records()
+    public.exceptions = SimpleNamespace(NoSuchKey=_Err)
+    stopped_at = time.time() - 11 * cp.PERIOD_SECONDS
+    if seen_stopping:
+        public.put_object(Bucket="", Key=spend_key("order-tinker-a"), Body=json.dumps(
+            {"stopped": True, "stopped_at": stopped_at, "pending": {"open_jobs": 8, "unwritten": 0}}).encode())
     records.docs["settlement"] = {"settled": [], "pending": None, "period_paid": {"100": 0.01, "101": 0.02},
                                   "period_tokens": {"100": 1_000_000, "101": 2_000_000}}
     bills = []
@@ -321,7 +332,8 @@ def test_a_market_makes_the_bill_of_a_retired_order_it_never_ran_final_from_the_
     main.main(["serve", "--model-id", "Qwen/Qwen4-35B-A3B", "--revision", "c93e", "--validator-hotkey", "validator",
                "--state-dir", str(tmp_path)])
     first, last = bills
-    assert first["final"] is False, "the period it stopped in has not closed"
+    assert first["final"] is seen_stopping, "stopped just now, its period has not closed"
+    assert (last["stopped_at"] == stopped_at) is seen_stopping
     assert last["final"] is True and last["pending"] == {"open_jobs": 0, "unwritten": 0}
     assert [(p["period"], p["settled"], p["paid_alpha"]) for p in last["periods"]] == [
         (100, True, 72.0), (101, True, 144.0)]

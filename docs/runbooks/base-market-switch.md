@@ -41,7 +41,8 @@ a base that is not listed. Eval and batch orders on a base market, with uploaded
 ## Taking a base off the list
 
 1. Stop its new orders on the platform, then wait until none is active: from the next restart on nothing serves an
-   active order of the base (the supervisor logs `is on no base market; not started`).
+   active order of the base (the supervisor logs `is on no base market; not started`). Wait for its agentic orders to
+   be `drained` too (`GET /corpus/jobs/<job>/status`): a market of an unlisted base opens no sandbox session.
 2. Remove the base from `RELIQUARY_BASE_MARKETS` and restart the supervisor. The base's market still runs while a
    retired order's bill is not final, then stops: about 80 min after the last one retired.
 

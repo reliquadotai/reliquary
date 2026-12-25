@@ -119,6 +119,44 @@ def test_base_market_command(tmp_path, monkeypatch):
     assert cmd[cmd.index("--port") + 1] == "9100" and cmd[cmd.index("--wallet-name") + 1] == "w"
 
 
+def test_only_a_listed_bases_market_may_open_sandbox_sessions(tmp_path, monkeypatch):
+    """A base off the list has a market only to close its retired orders' bills: it plays no episode."""
+    from reliquary.sandbox.orchestrator import orchestrator_status
+
+    env = {"RELIQUARY_BASE_MARKETS": "Qwen/Qwen4-35B-A3B", "RELIQUARY_SANDBOX_VALIDATOR_KEY_FILE": "/keys/sandbox.pem",
+           "RELIQUARY_SANDBOX_VALIDATOR_KEY_ID": "k1", "R2_BUCKET_ID": "bucket"}
+    given = {}
+    for base in ("Qwen/Qwen4-35B-A3B@c93e", "Qwen/Qwen3-8B@b968"):
+        monkeypatch.setattr("subprocess.Popen", lambda cmd, **kw: given.update({base: kw["env"]}) or Proc())
+        subprocess_spawn(["reliquary", "validate"], tmp_path, env)(f"base:{base}", 9100, None)
+    listed, unlisted = given.values()
+    assert listed == env
+    assert unlisted["R2_BUCKET_ID"] == "bucket", "all it settles with"
+    assert orchestrator_status(unlisted, hotkey="5V") == (None, {"enabled": False, "reason": "no sandbox key settings"})
+
+
+def test_the_default_task_is_an_active_one_before_a_retired_one_still_closing(tmp_path):
+    rig = Rig(tmp_path, standing_bases=("base:Q4@r",),
+              base_market_of=lambda e: "base:old@r" if e.task_id.startswith("old") else "base:Q4@r")
+    rig.add("old", status="retired")           # the first task seen, closing: its base has left the list
+    rig.add("other", status="retired")         # closing too, on a served base
+    rig.add("today")
+    rig.add("tomorrow")
+    rig.sup.tick()
+    assert rig.map()["default"] == "today" and "old" in rig.map()["tasks"]
+    rig.add("today", status="retired")
+    rig.sup.tick()
+    assert rig.map()["default"] == "today", "kept while it closes"
+    rig.final.add("today")
+    rig.sup.tick()
+    assert rig.map()["default"] == "tomorrow"
+    rig.add("tomorrow", status="retired")
+    rig.final.add("tomorrow")
+    rig.sup.tick()
+    assert set(rig.map()["tasks"]) == {"old", "other"}
+    assert rig.map()["default"] == "other", "none active: a served base's first"
+
+
 def test_base_markets_from_env_only_lists_named_bases():
     from reliquary.tinker_market.task import build_tinker_task_entry
     from reliquary.validator.rl_supervisor import base_market_from_env

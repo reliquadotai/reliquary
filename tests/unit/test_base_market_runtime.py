@@ -114,6 +114,37 @@ def test_detached_order_fails_queued_keeps_leased(tmp_path):
     assert c.post("/rl/trainer/tinker/jobs", json=_job("c"), headers=_gw("o1")).status_code == 400   # no new jobs
 
 
+def test_a_retired_order_with_no_state_here_keeps_the_stop_it_had(tmp_path, monkeypatch, caplog):
+    """Its bill was final: stopped at this market's start instead, it would open again for a pay period."""
+    caplog.set_level("ERROR", logger="reliquary.base_market.runtime")
+    asked = []
+
+    def make_order(task):
+        async def past_stop():
+            asked.append(task.task_id)
+            if task.task_id == "unreadable":
+                raise OSError("storage down")
+            return {"known": 1000.0}.get(task.task_id)
+
+        return OrderRuntime(task=task, auth=_auth("t"), past_stop=past_stop)
+
+    monkeypatch.setitem(globals(), "_make_order", make_order)
+    clock = Clock()
+    names = ("known", "never-seen-stopping", "unreadable", "running")
+    m = _market(tmp_path, {n: _task(n, active=n == "running") for n in names}, clock=clock)
+    assert {n: o.stopped_at for n, o in m.orders.items()} == {
+        "known": 1000.0, "never-seen-stopping": clock.t, "unreadable": clock.t, "running": None}
+    assert asked == ["known", "never-seen-stopping", "unreadable"], "nothing is read for a running order"
+    assert "order unreadable: its past stop is unreadable" in caplog.text
+    m.save()
+    m.close()
+    clock.t += 3600
+    again = _market(tmp_path, {n: _task(n, active=False) for n in names}, clock=clock)
+    assert asked[3:] == ["running"], "the stops of its own state come first"
+    assert again.orders["known"].stopped_at == 1000.0
+    assert again.orders["never-seen-stopping"].stopped_at == clock.t - 3600
+
+
 def test_a_job_whose_lease_runs_out_after_its_order_stopped_is_failed_not_queued_for_ever(tmp_path):
     # Taken before the stop and never delivered, it goes back to a queue no miner may take from: left there, it
     # counts as open work and the order's bill never turns final.

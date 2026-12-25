@@ -42,32 +42,37 @@ def test_bittensors_default_logging_mutes_what_was_imported_before_it():
             logger.setLevel(level)
 
 
-def test_the_rl_supervisors_own_lines_are_logged_though_a_registry_read_loads_bittensor(tmp_path):
-    """The command in its own process, bittensor loaded by its first tick as the registry read does: a warning on an
-    order it does not serve reached no log."""
+def test_the_rl_supervisor_logs_a_bill_still_open_a_day_after_though_a_registry_read_loads_bittensor(tmp_path):
+    """The command in its own process, with its own supervisor: bittensor's import, at the first registry read,
+    muted every line, and an alert that is not given the retirement time says nothing either."""
     import subprocess
     import sys
 
     pytest.importorskip("bittensor")
     script = """
-import logging, sys
+import sys, time
+from types import SimpleNamespace
 from reliquary.cli import main as cli
+from reliquary.infrastructure import drand
 from reliquary.validator import rl_supervisor
 
-
-class OneTick:
-    def __init__(self, *args, **kwargs):
-        pass
-
-    def tick(self):
-        import bittensor
-        rl_supervisor.logger.warning("a line of the supervisor")
-        raise SystemExit
+order = SimpleNamespace(task_id="order-a", status="retired", params={"training_order": {}}, retired_at=1)
 
 
-rl_supervisor.Supervisor = OneTick
+def read_registry():
+    import bittensor
+    return {"order-a": order}
+
+
+def one_tick(seconds):
+    raise SystemExit
+
+
+drand.get_current_chain = lambda: {"genesis_time": time.time() - 30 * 3600, "period": 3}
+rl_supervisor.read_registry_entries, rl_supervisor.admin_final = read_registry, lambda entry: False
+time.sleep = one_tick
 sys.argv = ["reliquary", "rl", "supervise", "--map", sys.argv[1] + "/map.json", "--state-dir", sys.argv[1]]
 cli.app()
 """
     run = subprocess.run([sys.executable, "-c", script, str(tmp_path)], capture_output=True, text=True, timeout=300)
-    assert "a line of the supervisor" in run.stderr, run.stderr[-2000:]
+    assert "order-a retired 30 h ago and its bill is still not final" in run.stderr, run.stderr[-2000:]

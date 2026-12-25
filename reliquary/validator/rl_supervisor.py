@@ -8,7 +8,7 @@ with a doubling delay.
 
 The default task (bare paths) is ``RELIQUARY_RL_DEFAULT_TASK`` when kept, else the one already chosen while it is
 kept (running or restarting: the front answers 503 meanwhile), else the first task seen (``order_path`` keeps that
-order across supervisor restarts).
+order across supervisor restarts), an active one before one that is only closing.
 
 ``registry_watch`` (``customer_env.registry_watch``): checks the registry snapshot against the code each tick it is
 due; serving from it, no controller starts before its catalog is written, and all restart when it changes."""
@@ -328,7 +328,14 @@ class Supervisor:
         elif not self._kept(self._chosen, entries):
             rank = {t: i for i, t in enumerate(self._order)}
             visible = self._visible()
-            self._chosen = min(visible, key=lambda t: (rank.get(t, len(rank)), visible[t].started, t), default=None)
+
+            def last(task_id: str) -> int:
+                """Active tasks first, then retired ones, those of a base that is not served at the end."""
+                retired = getattr((entries or {}).get(task_id), "status", None) == "retired"
+                return retired + (retired and self._aliases.get(task_id) not in self._standing)
+
+            self._chosen = min(visible, key=lambda t: (last(t), rank.get(t, len(rank)), visible[t].started, t),
+                               default=None)
 
     def _alert_open_bills(self, entries: Mapping[str, Any], now: float) -> None:
         """Each bill still not final a day after its task retired, logged hourly: until it is, the platform neither
@@ -409,6 +416,8 @@ def task_model(entry: Any) -> dict | None:
 
 
 CHILD_DROPPED_ENV = ("RELIQUARY_RL_TRAINER_TOKEN", "RELIQUARY_RL_TRAINER_BIND")
+# A listed base's market only: one started to close its orders' bills plays no episode, and opens no session.
+SANDBOX_KEY_ENV = ("RELIQUARY_SANDBOX_VALIDATOR_KEY_FILE", "RELIQUARY_SANDBOX_VALIDATOR_KEY_ID")
 PROFILE_ENV = ("RELIQUARY_PROTOCOL_PROFILE", "RELIQUARY_TASK_CONTRACT")
 
 
@@ -420,12 +429,13 @@ def subprocess_spawn(command: list[str], state_dir: Path, env: Mapping[str, str]
         if task_id.startswith("base:"):
             # A base's market: every Tinker order of the base, on one loopback port behind the front.
             model, _, revision = task_id[len("base:"):].rpartition("@")
+            dropped = CHILD_DROPPED_ENV + (() if model in listed_bases(env) else SANDBOX_KEY_ENV)
             log = open(state_dir / f"{task_id.replace('/', '_')}.log", "ab")
             try:
                 return subprocess.Popen(
                     base_market_command(command, model_id=model, revision=revision, port=port,
                                         state_dir=state_dir / task_id.replace("/", "_")),
-                    env={k: v for k, v in env.items() if k not in CHILD_DROPPED_ENV},
+                    env={k: v for k, v in env.items() if k not in dropped},
                     stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
             finally:
                 log.close()
@@ -436,12 +446,16 @@ def subprocess_spawn(command: list[str], state_dir: Path, env: Mapping[str, str]
 BASE_MARKETS_ENV = "RELIQUARY_BASE_MARKETS"     # comma list of base model ids served by one market per base
 
 
+def listed_bases(env: Mapping[str, str]) -> set[str]:
+    return {b.strip() for b in str(env.get(BASE_MARKETS_ENV, "")).split(",") if b.strip()}
+
+
 def base_market_from_env(env: Mapping[str, str]) -> Callable[[Any], str | None]:
     """The supervisor's ``base_market_of``: a Tinker order, or an eval or batch order intake gave a market
     (``params.base_market``, its model from its contract), on a listed base runs in its base's market process.
     A retired one does on any base: only that market can make its bill final, and its base may have left the list
     since (the supervisor asks only while the bill is not final)."""
-    bases = {b.strip() for b in str(env.get(BASE_MARKETS_ENV, "")).split(",") if b.strip()}
+    bases = listed_bases(env)
 
     def of(entry: Any) -> str | None:
         from reliquary.tinker_market.task import tinker_model
@@ -462,7 +476,7 @@ def standing_bases_from_env(env: Mapping[str, str]) -> tuple[str, ...]:
     from reliquary.models.registry import family_for_repo
 
     keys = []
-    for repo in sorted({b.strip() for b in str(env.get(BASE_MARKETS_ENV, "")).split(",") if b.strip()}):
+    for repo in sorted(listed_bases(env)):
         family = family_for_repo(repo)
         base = next((b for b in (family.bases if family is not None else ()) if b.repo == repo), None)
         if base is not None:
