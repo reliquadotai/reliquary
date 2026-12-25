@@ -156,7 +156,7 @@ train them. [Read the vision →](VISION.md)
 
 Set your price in USD per million work units, up to the market's ceiling (0.6
 today). From the cut-off date announced to miners, the cheapest offers get
-evaluation and batch jobs first. Keep the context length below: with the default
+evaluation and batch questions first. Keep the context length below: with the default
 one, you get neither the base task nor agentic work.
 
 ```sh

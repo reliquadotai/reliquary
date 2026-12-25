@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 CURRENT_ORDER: ContextVar[str | None] = ContextVar("base_market_order", default=None)
 RATE_WINDOW_S = 300.0      # measured units/s: units verified-delivered over this window
 DRAIN_S = 600.0            # queued units are wanted within this
-OFFERS_FIRST_S = 5.0       # from ``compat_until`` an order's job is kept this long for the miners served first
+OFFERS_FIRST_S = 5.0       # from ``compat_until`` an order's question is kept this long for the miners served first
 UPKEEP_EVERY_S, TICK_EVERY_S, SETTLE_EVERY_S, REFRESH_EVERY_S = 10.0, 30.0, 60.0, 60.0
 # Liveness beats on its own task: a slow upkeep (awaiting the bucket) is not downtime, a blocked loop is.
 ALIVE_EVERY_S = 5.0
@@ -356,7 +356,6 @@ class BaseMarket:
         self.admission = Admission(ceiling_usd=ceiling_usd, reliability=reliability, trust=trust or TrustRamp(),
                                    coldkey_of=coldkey_of, clock=clock)
         self.admission.probation_open = lambda: self._audit_demand()["probation_open"]
-        self._held_back: dict[str, float] = {}      # miner -> since when it gets no base task (``_rank``)
         self._lease_remaining: dict[str, tuple[object, float, float]] = {}     # order -> source, read at, units
         self.scheduler = Scheduler(self._lease_paces, clock=clock, silent=self._miner_silent)
         self.continuations = Continuations(clock=clock)     # the gateway's delivered sequences (prefix continuation)
@@ -503,29 +502,24 @@ class BaseMarket:
         seen = self.board._contact.get(miner)           # phase 1 liveness book
         return seen is not None and self.clock() - seen > MINER_SILENT_S
 
+    def _offers_first(self, now: float) -> bool:
+        """Whether some miners are served first (``Admission.first``): from ``compat_until``, while there are any."""
+        return self.pricing.applied and now >= self.compat_until and self.admission.first_to is not None
+
     def _kept(self, job, now: float) -> bool:
-        """A queued job of an evaluation or a batch that only the miners served first (``Admission.first``) may take for
-        now: from ``compat_until``, for ``OFFERS_FIRST_S``, and while there are any. Not one somebody waits for
-        (``pressed``: a training step's sampling, an agent's next turn), open to all at once."""
-        return (job.leased_by is None and job.job_class == "elastic" and now - job.created < OFFERS_FIRST_S
-                and self.pricing.applied and now >= self.compat_until and self.admission.first_to is not None)
+        """A queued question of an evaluation or a batch that only the miners served first may take for now, for
+        ``OFFERS_FIRST_S``. A training step's sampling and an agent's turns are open to all at once: the run and the
+        sandbox wait for them."""
+        return (job.leased_by is None and job.job_class == "elastic" and not job.episode_id
+                and now - job.created < OFFERS_FIRST_S and self._offers_first(now))
 
     def _rank(self, free: list, miner: str, held_adapters: set[str], free_tokens: float | None) -> list:
         """The scheduler's order, less the jobs kept for the miners served first. Left out without a word: a miner told
-        why it gets nothing stays away for a while, and the job would wait for it. When some are about to open to this
-        miner it gets no base task either, which would take the room they need: for ``OFFERS_FIRST_S`` and no more, since
-        in a steady flow there is always one about to open, and the first miners take most of them before."""
-        ranked = self.scheduler(free, miner, held_adapters, free_tokens)
-        if self.admission.first(miner):
-            return ranked
-        now = self.clock()
-        opened = [j for j in ranked if not self._kept(j, now)]
-        if len(opened) == len(ranked):
-            self._held_back.pop(miner, None)
-            return ranked
-        if now - self._held_back.setdefault(miner, now) >= OFFERS_FIRST_S:
-            return opened
-        return [j for j in opened if j.job_class != "background"]
+        why it gets nothing stays away for a while, and the job would wait for it."""
+        if not self.admission.first(miner):
+            now = self.clock()
+            free = [j for j in free if not self._kept(j, now)]
+        return self.scheduler(free, miner, held_adapters, free_tokens)
 
     def _lease_paces(self) -> dict[str, OrderPace]:
         """``paces`` for ranking a lease: counting an order's slots on every lease call held the event loop, so its
@@ -965,13 +959,16 @@ class BaseMarket:
                 self.board._leave(job.job_id, failure=UNSERVED)
 
     def _refill(self, task_id: str, runtime: OrderRuntime) -> int:
-        """Up to the order's window of jobs on the board: the jobs queued. Leased ones are counted, those still kept for
-        the miners served first are not: the wait would come off the order's pace."""
+        """Up to the order's window of jobs on the board: the jobs queued. Leased ones are counted. Those kept for the
+        miners served first are not, and what these hold comes on top, up to as much again: however slow they are, the
+        others go on at the order's usual pace."""
         source, now = runtime.source, self.clock()
-        held = sum(1 for j in self.board._jobs.values()
-                   if j.order_id == task_id and not j.episode_id and not self._kept(j, now))
+        held = [j.leased_by for j in self.board._jobs.values()
+                if j.order_id == task_id and not j.episode_id and not self._kept(j, now)]
         window = self._background_window() if runtime.background else source.window_jobs
-        jobs = source.pending_jobs(max(0, window - held))
+        on_top = 0 if runtime.background or not self._offers_first(now) else min(
+            window, sum(1 for miner in held if miner is not None and self.admission.first(miner)))
+        jobs = source.pending_jobs(max(0, window + on_top - len(held)))
         for i, job in enumerate(jobs):
             try:
                 self.board.submit(job, order=task_id, job_class=job.job_class)

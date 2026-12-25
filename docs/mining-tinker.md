@@ -76,11 +76,11 @@ that it costs (see [Pay](#pay)): do not stop your GPU right after a burst.
 Your offer is `--usd-per-munits`, in USD per million work units: above 0 and at most the market's ceiling, 0.6 on
 Qwen4-35B-A3B today.
 
-**From the cut-off date announced to miners, offers come first.** An evaluation's or a batch's job goes to the
+**From the cut-off date announced to miners, offers come first.** A question of an evaluation or a batch goes to the
 cheapest offers that cover the demand, from miners with verified work. What they leave for 5 seconds is open to every
-miner, paid its own offer, or the ceiling without one. A training run's job is open to all at once: the run waits for
-it. Until that date all miners are served alike: have your offer in place by then. An episode's next turn always goes
-first to the miner that played the one before.
+miner, paid its own offer, or the ceiling without one. An agent's turns and a training run's jobs are open to all at
+once, since somebody waits for them; an episode's next turn goes first to the miner that played the one before. Until
+that date all miners are served alike: have your offer in place by then.
 
 The miner posts its offer at start and every 10 minutes. An offer lives an hour, and its price can change once every
 10 minutes. An offer above the ceiling is refused (`over_ceiling`), and so is one in alpha (`--ask-alpha-per-mtoken`,
@@ -96,10 +96,9 @@ to 32,768, 3.06 up to 65,536 and 5.45 beyond, plus 0.076 for each prompt token t
 `GET /rl/<task>/auction` shows the ceiling, the number of offers, the number that cover the demand (`admitted`) and
 `first_usd_per_munits`: with verified work, an offer at that price or under comes first.
 
-When no customer job waits for you, the market gives you the subnet's base task: up to 5 seconds later if a customer's
-job is about to open to you. The base task needs no offer and has no price: it is paid through the chain's weights, from
-the fixed share of the miners' emission. That share is 10 %, split by verified work: output tokens for the base task,
-work units for customers' jobs.
+When no customer job waits for you, the market gives you the subnet's base task. It needs no offer and has no price: it
+is paid through the chain's weights, from the fixed share of the miners' emission. That share is 10 %, split by verified
+work: output tokens for the base task, work units for customers' jobs.
 
 ## Pay
 

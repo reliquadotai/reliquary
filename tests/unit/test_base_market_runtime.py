@@ -223,10 +223,7 @@ def _customers_job(name, job_class="elastic", **kw):
     return SampleJob(name, (1, 2), 1, 4, 1.0, (), None, "cd" * 16, **kw), {"order": "o1", "job_class": job_class}
 
 
-@pytest.mark.parametrize("kw", [{}, {"episode_id": "e1", "turn": 0}])
-def test_from_the_date_an_orders_job_goes_first_to_the_cheapest_offers(tmp_path, kw):
-    from reliquary.base_market.runtime import OFFERS_FIRST_S
-
+def test_from_the_date_an_orders_question_goes_first_to_the_cheapest_offers(tmp_path):
     clock = Clock()
     m = _market(tmp_path, {"o1": _task("o1")}, clock=clock, mode="on")
     m.compat_until = clock.t + 10
@@ -236,7 +233,7 @@ def test_from_the_date_an_orders_job_goes_first_to_the_cheapest_offers(tmp_path,
 
     def put(*names):
         for name in names:
-            job, where = _customers_job(name, **kw)
+            job, where = _customers_job(name)
             m.board.submit(job, **where)
 
     def paid(hotkey):                                 # USD per million units of the job it gets, if any
@@ -252,28 +249,27 @@ def test_from_the_date_an_orders_job_goes_first_to_the_cheapest_offers(tmp_path,
     put("c", "d", "e")
     assert (paid("5Old"), paid("5Dear")) == ([], [])
     assert paid("5Cheap") == [0.10]
-    clock.t += OFFERS_FIRST_S
+    clock.t += 5.0
     assert (paid("5Old"), paid("5Dear")) == ([0.50], [0.40]), "what the admitted offer left"
 
 
-def test_a_training_steps_sampling_is_open_to_all_at_once(tmp_path):
-    """The run waits for it: kept for the offers, it would slow the run."""
+@pytest.mark.parametrize("job_class, kw", [("pressed", {}), ("elastic", {"episode_id": "e1", "turn": 0})])
+def test_what_somebody_waits_for_is_open_to_all_at_once(tmp_path, job_class, kw):
+    """A training step's sampling, an agent's turn: kept for the offers, it would slow the run or hold the sandbox."""
     m = _market(tmp_path, {"o1": _task("o1")}, mode="on")
     m.compat_until = 0.0
     m.admission.post("5Cheap", 0.10)
     m.admission.trust.verified("5Cheap")
-    for name, job_class in (("base", "background"), ("step", "pressed")):
-        job, where = _customers_job(name, job_class)
-        m.board.submit(job, **where)
+    job, where = _customers_job("waited for", job_class, **kw)
+    m.board.submit(job, **where)
     m.tick()
     assert not m.admission.first("5Old")
     [got] = m.board.lease("5Old", max_jobs=1)
-    assert got["job_id"] == "step" and m.board._jobs["step"].offer == 0.50
+    assert m.board._jobs[got["job_id"]].offer == 0.50
 
 
-def test_the_others_are_held_back_from_the_base_task_for_some_seconds_and_no_more(tmp_path):
-    """They keep room for a burst. In a steady flow there is always a job about to open, and here the first miner takes
-    each before it does."""
+def test_the_base_task_stays_open_to_all_while_a_job_is_kept(tmp_path):
+    """In a steady flow there is always a job kept: without the base task the miners it is kept from would be idle."""
     from reliquary.base_market.runtime import OFFERS_FIRST_S
 
     clock = Clock()
@@ -281,24 +277,13 @@ def test_the_others_are_held_back_from_the_base_task_for_some_seconds_and_no_mor
     m.compat_until = clock.t
     m.admission.post("5Cheap", 0.10)
     m.admission.trust.verified("5Cheap")
+    for name, job_class in (("base1", "background"), ("base2", "background"), ("a", "elastic")):
+        job, where = _customers_job(name, job_class)
+        m.board.submit(job, **where)
     m.tick()
-
-    def served(name, *classes):                       # which kind of job a miner without an offer gets, second by second
-        got = []
-        for second in range(2 * int(OFFERS_FIRST_S)):
-            for job_class in ("background", *classes):
-                job, where = _customers_job(f"{name}-{job_class}-{second}", job_class)
-                m.board.submit(job, **where)
-            got += [j["job_class"] for j in m.board.lease("5Old", max_jobs=1)] or [None]
-            assert m.board.refusal is None
-            m.board.lease("5Cheap", max_jobs=1)
-            clock.t += 1.0
-        return got
-
-    held, base = [None] * int(OFFERS_FIRST_S), ["background"] * int(OFFERS_FIRST_S)
-    assert served("flow", "elastic") == held + base
-    assert served("quiet") == base + base
-    assert served("next flow", "elastic") == held + base
+    assert [j["job_id"] for j in m.board.lease("5Old", max_jobs=1)] == ["base1"]
+    clock.t += OFFERS_FIRST_S
+    assert [j["job_id"] for j in m.board.lease("5Old", max_jobs=1)] == ["a"], "a customer's job before the base task"
 
 
 def test_the_next_turn_goes_to_its_miner_with_or_without_an_offer(tmp_path):
@@ -327,36 +312,6 @@ def test_nobody_waits_without_an_offer_to_wait_for(tmp_path, mode, offer, verifi
     m.board.submit(job, **where)
     m.tick()
     assert len(m.board.lease("5Old", max_jobs=1)) == 1
-
-
-def test_a_miner_full_of_the_base_task_is_not_sent_away_from_a_job_about_to_open(tmp_path):
-    """Told why it gets nothing, it would not ask again before a while. Another miner's next turn is not such a job."""
-    from reliquary.base_market.runtime import OFFERS_FIRST_S
-
-    clock = Clock()
-    m = _market(tmp_path, {"o1": _task("o1")}, clock=clock, mode="on")
-    m.compat_until = clock.t
-    m.admission.trust.start_units = 1.0                       # trusted with one job at a time
-    m.admission.post("5Cheap", 0.10)
-    m.admission.trust.verified("5Cheap")
-
-    def put(name, job_class, **kw):
-        job, where = _customers_job(name, job_class, **kw)
-        m.board.submit(job, **where)
-
-    def ask():
-        got = m.board.lease("5Old", max_jobs=1)
-        return [j["job_id"] for j in got] or m.board.refusal
-
-    put("base1", "background")
-    put("base2", "background")
-    put("turn", "pressed", episode_id="e1", turn=1, prev_miner="5Other")
-    m.tick()
-    assert (ask(), ask()) == (["base1"], "not_admitted")
-    put("a", "elastic")
-    assert ask() is None, "it asks again at once"
-    clock.t += OFFERS_FIRST_S
-    assert ask() == ["a"]
 
 
 def test_a_waiting_miner_gets_the_job_the_offers_leave(tmp_path, monkeypatch):
