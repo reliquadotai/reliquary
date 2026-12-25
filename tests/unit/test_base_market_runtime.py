@@ -270,12 +270,15 @@ def test_the_next_turn_goes_to_its_miner_with_or_without_an_offer(tmp_path):
     assert len(m.board.lease("5Old", max_jobs=1)) == 1
 
 
-@pytest.mark.parametrize("mode, offers", [("on", ()), ("shadow", ("5Cheap",))])
-def test_nobody_waits_without_an_offer_to_wait_for(tmp_path, mode, offers):
+@pytest.mark.parametrize("mode, offer, verified", [("on", False, False), ("on", True, False), ("shadow", True, True)])
+def test_nobody_waits_without_an_offer_to_wait_for(tmp_path, mode, offer, verified):
+    """No offer; one with no verified work behind it; or a market that does not pay by offer yet."""
     m = _market(tmp_path, {"o1": _task("o1")}, mode=mode)
     m.compat_until = 0.0
-    for hotkey in offers:
-        m.admission.post(hotkey, 0.10)
+    if offer:
+        m.admission.post("5Cheap", 0.10)
+    if verified:
+        m.admission.trust.verified("5Cheap")
     job, where = _customers_job("a")
     m.board.submit(job, **where)
     m.tick()
@@ -289,9 +292,11 @@ def test_a_waiting_miner_gets_the_job_the_offers_leave(tmp_path, monkeypatch):
     m = _market(tmp_path, {"o1": _task("o1")}, mode="on")
     m.compat_until = 0.0
     m.admission.post("5Cheap", 0.10)
+    m.admission.trust.verified("5Cheap")
     c = _client(m)
     c.post("/rl/trainer/tinker/jobs", json=_job("a"), headers=_gw("o1"))
     m.tick()
+    assert not m.admission.first("5Old")
     reply = c.post("/rl/tinker/lease", json=_miner("5Old", max_jobs=1, wait_s=10)).json()
     assert [j["job_id"] for j in reply["jobs"]] == ["a"], "within its long poll"
 
