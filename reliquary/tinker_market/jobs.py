@@ -23,7 +23,7 @@ them (the gateway's sample registry), and the miner is paid from that verdict.
   liveness (``note_alive``, called by its upkeep) longer than ``DOWNTIME_GAP_S`` is ours: every lease it found open is
   extended by it, and if such a lease still expires its miner is not refused that job nor counted an attempt.
 * **The gateway's heartbeat** (``note_gateway``: each authenticated gateway call, the pod reads its config every
-  minute): ``outage()`` while it is older than ``GATEWAY_QUIET_S`` (a lease ending then is not its miner's fault).
+  minute): ``outage()`` while it is older than ``GATEWAY_QUIET_S``. A miner delivers without it.
 """
 from __future__ import annotations
 
@@ -526,8 +526,8 @@ class JobBoard:
                 else:
                     job.refused_by.add(job.leased_by)
                     job.let_go.append([job.leased_by, job.leased_at, job.lease_expires])
-                    if self.pricing is not None and not self.outage(now):
-                        self.pricing.lapsed(job.leased_by, job.price)
+                    if self.pricing is not None and not down:
+                        self.pricing.lapsed(job)
                 job.leased_by, job.free_expiry = None, False
                 if job.attempts >= self.max_attempts:
                     self._leave(job.job_id, failure="no miner completed the job")

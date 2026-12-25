@@ -165,6 +165,11 @@ def _free_since(job) -> float:
     return job.let_go[-1][2] if job.let_go else job.created
 
 
+def _lease_passed(job, since: float, until: float) -> float:
+    """The share of a leased job's lease that passed between ``since`` and ``until``."""
+    return max(0.0, until - max(job.leased_at, since)) / max(1.0, job.lease_expires - job.leased_at)
+
+
 @dataclass
 class InHand:
     """The customers' jobs one miner holds, and those it let go that nobody has delivered yet."""
@@ -391,8 +396,8 @@ class BasePricing:
     def delivered(self, hotkey: str, **kw) -> None:
         pass
 
-    def lapsed(self, hotkey: str, price, held_fraction: float = 1.0) -> None:
-        pass
+    def lapsed(self, job) -> None:
+        self.market.on_lapsed(job)
 
     def take_debit(self, hotkey: str, value: float) -> float:
         return 0.0
@@ -459,6 +464,7 @@ class BaseMarket:
         self._started = clock()
         self._rates: dict[str, deque] = {}
         self._waits: dict[str, tuple[float, float]] = {}   # each miner's last delivery, its longest wait for one
+        self._ended: dict[str, float] = {}                  # the leases each miner let end since its last delivery
         self._silent: dict[str, tuple[float, int]] = {}     # the quiet miners: a job is tried on them from then, how
                                                             # many were
         self._served: dict[str, deque] = {}
@@ -631,10 +637,10 @@ class BaseMarket:
     def _shown(self, free: list, miner: str, held_adapters: set[str], free_tokens: float | None) -> Iterable:
         """What the board may lease ``miner``, in this order: ``_rank``, less the client jobs left for others
         (``_awaits``). Beyond what it can be counted on for, they are left for a while; in a pause, all of those that
-        the others should have room for within ``PAUSE_S``. An episode gives up on a turn that waits too long: one is
-        left no longer in a pause, and one that came back not at all. One job is left for nobody when the miner has no
-        other way to show that its engine works (``_starts``, ``_tries``). The board leases a job, or does not, before
-        it asks for the next."""
+        the others should have room for within ``PAUSE_S``. So is a training run's job when the miner is quiet: the run
+        waits for each of them. An episode gives up on a turn that waits too long: one is left no longer in a pause, and
+        one that came back not at all. One job is left for nobody when the miner has no other way to show that its
+        engine works (``_starts``, ``_tries``). The board leases a job, or does not, before it asks for the next."""
         now, in_hand, rooms, too_big, trust = self.clock(), self._in_hand(), None, math.inf, self.admission.trust
         held, record = in_hand[miner].held, self._record(miner, in_hand)
         spare, tries = record - in_hand[miner].units, self._tries(miner, in_hand[miner].leased, free)
@@ -648,7 +654,8 @@ class BaseMarket:
                                              or (record > -math.inf and trust.makes_up(miner, held)))
                 if paused or (j.units > spare - credit and not one_more):
                     rooms = self._rooms(in_hand) if rooms is None else rooms
-                    waited_s = -PAUSE_S if paused and not j.episode_id else now - _free_since(j)
+                    longer = paused or (miner in self._silent and j.job_class == "pressed")
+                    waited_s = -PAUSE_S if longer and not j.episode_id else now - _free_since(j)
                     if self._awaits(j, rooms, waited_s=waited_s, miner=miner,
                                     than=-math.inf if paused or record <= credit else spare - credit):
                         continue
@@ -691,22 +698,26 @@ class BaseMarket:
 
     def _quiet(self, miner: str, leased: list) -> bool:
         """It holds jobs (``leased``) and delivers none, of any class, for much longer than it lately took between two,
-        and than its leases leave it: its engine may have lost them. The next one it delivers ends that, not the end of
-        its leases. A long wait counts as its pace once it delivers again: an engine that stops twice has longer the
-        second time."""
+        and than its leases leave it: its engine may have lost them. The leases that ended meanwhile count too
+        (``on_lapsed``). The next one it delivers ends that, not the end of its leases. A long wait counts as its pace
+        once it delivers again: an engine that stops twice has longer the second time."""
         if miner in self._silent:
             return True
         now, (last, longest) = self.clock(), self._waits.get(miner, (self._started, 0.0))
         after = max(QUIET_S, QUIET_TIMES * longest)
-        if now - last > after:
-            leases = 0.0
+        if now - last > after and len(leased) > QUIET_JOBS:
+            leases = self._ended.get(miner, 0.0)
             for j in leased:                                # one that it has only just got says nothing yet
-                lease_s, had_s = max(1.0, j.lease_expires - j.leased_at), now - j.leased_at
-                if had_s > min(after, LATE_SHARE * lease_s):
-                    leases += min(1.0, min(had_s, now - last) / lease_s)
+                if now - j.leased_at > min(after, LATE_SHARE * (j.lease_expires - j.leased_at)):
+                    leases += _lease_passed(j, last, now)
             if leases > QUIET_JOBS:
                 self._silent[miner] = now, 0
         return miner in self._silent
+
+    def on_lapsed(self, job) -> None:
+        """A lease ran to its end, and its miner went on calling."""
+        last, _ = self._waits.get(job.leased_by, (self._started, 0.0))
+        self._ended[job.leased_by] = self._ended.get(job.leased_by, 0.0) + _lease_passed(job, last, job.lease_expires)
 
     def _tries(self, miner: str, leased: list, free: list) -> bool:
         """A quiet miner with no job left, and none of the base task it may take, gets one customers' job all the same:
@@ -936,6 +947,7 @@ class BaseMarket:
             for miner, leased_at, ended_at in job.let_go:
                 trust.let_go(miner, job.units, leased_at, ended_at, now)
         self._silent.pop(result.miner, None)
+        self._ended.pop(result.miner, None)
         last, longest = self._waits.get(result.miner, (self._started, 0.0))
         self._waits[result.miner] = now, max(now - max(last, job.leased_at or 0.0),
                                              longest * 0.5 ** ((now - last) / QUIET_HALF_LIFE_S))
