@@ -82,9 +82,12 @@ count, and what is a day old counts half as much.
   delivered customers' jobs since it was first leased. The first 500,000 units do not count for it. An agent's turn that
   came back is kept for nobody: its episode does not wait that long.
 - **You are quiet** when you hold jobs, the base task's included, and deliver none for a minute, for three times your
-  longest recent wait between two deliveries, and for the time your leases give you to finish four of them. You are then
-  counted on for nothing until your next delivery: customers' jobs come to you after the others. An engine that has just
-  started again may be quiet until its first delivery; the base task goes on coming.
+  longest recent wait between two deliveries, and for the time your leases give you to finish four of them; with four
+  jobs or fewer, you never are. You are then counted on for nothing until your next delivery: customers' jobs come to
+  you after the others. The base task goes on coming, and one job of it is enough. If your context is too short for it,
+  you get one customers' job all the same once the leases you held have ended, if you have verified work or delivered
+  more than you let go. Should its lease end too, the next one comes 20 minutes later, then 40, then an hour. An engine
+  that has just started again may be quiet until its first delivery.
 - **A job is late** once you have held it for two thirds of its lease, and 15 minutes at least. With a late job and no
   delivery for 15 minutes, you are counted on for nothing until your next delivery.
 - **Letting your jobs go once does no more than that**, whatever your engine held. With verified work, you make up for

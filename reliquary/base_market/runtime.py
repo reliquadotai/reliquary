@@ -54,6 +54,7 @@ CALLS_S = 20.0             # a miner with room calls at least this often
 QUIET_S, QUIET_TIMES, QUIET_JOBS = 60.0, 3.0, 4.0      # a miner is quiet once it has delivered none for this long, this
                            # many times its longest recent wait, and this many leases' time over the jobs it holds
 QUIET_HALF_LIFE_S = 600.0  # a wait counts half as much this much later
+TRY_S, TRY_MAX_S = 1200.0, 3600.0      # between two jobs tried on a quiet miner, doubled each time
 UPKEEP_EVERY_S, TICK_EVERY_S, SETTLE_EVERY_S, REFRESH_EVERY_S = 10.0, 30.0, 60.0, 60.0
 # Liveness beats on its own task: a slow upkeep (awaiting the bucket) is not downtime, a blocked loop is.
 ALIVE_EVERY_S = 5.0
@@ -170,7 +171,7 @@ class InHand:
     held: float = 0.0         # the units of those it holds
     late: bool = False        # it has, or had, one of them for longer than ``LATE_S`` and ``LATE_SHARE`` of its lease
     jobs: dict[str, list] = field(default_factory=dict)      # those it holds, by order
-    idle: bool = True         # no job, not even the base task's
+    leased: list = field(default_factory=list)              # all its jobs, the base task's included
 
 
 def _uncounted(job, gave: float, credit: float) -> float:
@@ -457,6 +458,8 @@ class BaseMarket:
         self._started = clock()
         self._rates: dict[str, deque] = {}
         self._waits: dict[str, tuple[float, float]] = {}   # each miner's last delivery, its longest wait for one
+        self._silent: dict[str, tuple[float, int]] = {}     # the quiet miners: a job is tried on them from then, how
+                                                            # many were
         self._served: dict[str, deque] = {}
         self._delivered_units: dict[str, float] = {}
         from reliquary.tinker_market.__main__ import routing_books, routing_strike_mode
@@ -632,13 +635,14 @@ class BaseMarket:
         asks for the next."""
         now, in_hand, rooms, too_big, trust = self.clock(), self._in_hand(), None, math.inf, self.admission.trust
         held, record = in_hand[miner].held, self._record(miner, in_hand)
-        spare = record - in_hand[miner].units
+        spare, tries = record - in_hand[miner].units, self._tries(miner, in_hand[miner].leased, free)
         for j in self._rank(free, miner, held_adapters, free_tokens):
             if (j.job_class != "background" and j.prev_miner != miner and _need(j) < too_big
                     and not (j.episode_id and j.let_go)):
                 paused, credit = trust.paused(miner, now, held), _uncounted(j, trust.gave(miner), trust.credit(miner))
-                makes_up = record > -math.inf and not j.let_go and trust.makes_up(miner, held)
-                if paused or (j.units > spare - credit and not makes_up):
+                one_more = not j.let_go and ((tries and not j.episode_id)
+                                             or (record > -math.inf and trust.makes_up(miner, held)))
+                if paused or (j.units > spare - credit and not one_more):
                     rooms = self._rooms(in_hand) if rooms is None else rooms
                     waited_s = -PAUSE_S if paused and not j.episode_id else now - _free_since(j)
                     if self._awaits(j, rooms, waited_s=waited_s, miner=miner,
@@ -646,7 +650,10 @@ class BaseMarket:
                         continue
             yield j
             if j.leased_by == miner:
-                held, spare = held + j.units, spare - j.units
+                if tries:
+                    _, times = self._silent[miner]
+                    self._silent[miner] = j.lease_expires + min(TRY_S * 2.0 ** min(times, 10), TRY_MAX_S), times + 1
+                held, spare, tries = held + j.units, spare - j.units, False
             else:
                 too_big = min(too_big, _need(j))
 
@@ -655,7 +662,7 @@ class BaseMarket:
         now, out = self.clock(), defaultdict(InHand)
         for j in self.board._jobs.values():
             if j.leased_by is not None:
-                out[j.leased_by].idle = False
+                out[j.leased_by].leased.append(j)
             elif not j.let_go:
                 continue
             if j.job_class == "background":
@@ -674,20 +681,37 @@ class BaseMarket:
     def _record(self, miner: str, in_hand: Mapping[str, InHand]) -> float:
         """The units of customers' jobs ``miner`` can be counted on for: none while it is quiet. With more in its hands,
         it is in doubt."""
-        if self._quiet(miner):
+        if self._quiet(miner, in_hand[miner].leased):
             return -math.inf
         return self.admission.trust.counted_on(miner, self.clock(), in_hand[miner].late)
 
-    def _quiet(self, miner: str) -> bool:
-        """It holds jobs and delivers none, of any class, for much longer than it lately took between two, and than its
-        leases leave it: its engine may have lost them. The next one it delivers ends that."""
-        now, (last, longest) = self.clock(), self._waits.get(miner, (math.inf, 0.0))
+    def _quiet(self, miner: str, leased: list) -> bool:
+        """It holds jobs (``leased``) and delivers none, of any class, for much longer than it lately took between two,
+        and than its leases leave it: its engine may have lost them. The next one it delivers ends that, not the end of
+        its leases. A long wait counts as its pace once it delivers again: an engine that stops twice has longer the
+        second time."""
+        if miner in self._silent:
+            return True
+        now, (last, longest) = self.clock(), self._waits.get(miner, (self._started, 0.0))
         after = max(QUIET_S, QUIET_TIMES * longest)
-        if now - last <= after:                   # most miners, on every lease call: their jobs are not looked at
-            return False
-        jobs = [j for j in self.board._jobs.values() if j.leased_by == miner]
-        leases = sum((now - max(last, j.leased_at)) / max(1.0, j.lease_expires - j.leased_at) for j in jobs)
-        return leases > QUIET_JOBS and now - min(j.leased_at for j in jobs) > after
+        if now - last > after:
+            leases = 0.0
+            for j in leased:                                # one that it has only just got says nothing yet
+                lease_s, had_s = max(1.0, j.lease_expires - j.leased_at), now - j.leased_at
+                if had_s > min(after, LATE_SHARE * lease_s):
+                    leases += min(1.0, min(had_s, now - last) / lease_s)
+            if leases > QUIET_JOBS:
+                self._silent[miner] = now, 0
+        return miner in self._silent
+
+    def _tries(self, miner: str, leased: list, free: list) -> bool:
+        """A quiet miner with no job left, and none of the base task it may take, gets one customers' job all the same:
+        it could not deliver again. The next one waits longer each time. Not for one that has no verified work and
+        delivered no more than it let go. Any other miner shows with the base task that its engine works."""
+        now, trust = self.clock(), self.admission.trust
+        return (miner in self._silent and not leased and now >= self._silent[miner][0]
+                and (trust.proven(miner) or trust.counted_on(miner, now) > 0)
+                and not any(j.job_class == "background" for j in free))
 
     def _rooms(self, in_hand: Mapping[str, InHand]) -> deque[tuple[str, Room]]:
         """The room of each miner in contact that may hold more."""
@@ -698,7 +722,7 @@ class BaseMarket:
                     and hand.held < self.pricing.allowed(hk, hand.held)
                     and not self.admission.trust.paused(hk, now, hand.held)):
                 record = self._record(hk, in_hand)
-                out.append((hk, replace(room, jobs=room.jobs if now - room.at <= CALLS_S else 0, idle=hand.idle,
+                out.append((hk, replace(room, jobs=room.jobs if now - room.at <= CALLS_S else 0, idle=not hand.leased,
                                         ends=self._rate(self._rates, hk, now, of=3),
                                         soon=self._rate(self._rates, hk, now, of=2), record=record,
                                         credit=self.admission.trust.credit(hk), spare=record - hand.units,
@@ -900,7 +924,8 @@ class BaseMarket:
             trust.delivered(result.miner, job.units, now)
             for miner, leased_at, ended_at in job.let_go:
                 trust.let_go(miner, job.units, leased_at, ended_at, now)
-        last, longest = self._waits.get(result.miner, (0.0, 0.0))
+        self._silent.pop(result.miner, None)
+        last, longest = self._waits.get(result.miner, (self._started, 0.0))
         self._waits[result.miner] = now, max(now - max(last, job.leased_at or 0.0),
                                              longest * 0.5 ** ((now - last) / QUIET_HALF_LIFE_S))
         self._rates.setdefault(result.miner, deque()).append((now, total, len(counts), 1))
