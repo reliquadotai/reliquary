@@ -520,8 +520,18 @@ class AuditCoordinator:
             item["state"], item["outcome"] = "verdict", outcome
             decided.append(item)
         self._dirty = True
+        self._log_scored(lease["executor"], counts, decided)
         await self._finish_all(decided)
         return counts
+
+    @staticmethod
+    def _log_scored(executor_id: str, counts: Mapping[str, int], decided: list[dict]) -> None:
+        """One line per lease scored: two cards' verdicts compared, whatever audit env each booted."""
+        draws = [o["forced_draw"] for i in decided for o in i["outcome"].get("spans") or [i["outcome"]]
+                 if o.get("forced_draw")]
+        logger.info("base market audit: card %s: %d passed, %d refused, %d requeued; %d misses in %d positions",
+                    executor_id, counts["passed"], counts["refused"], counts["requeued"],
+                    sum(d["misses"] for d in draws), sum(d["positions"] for d in draws))
 
     @staticmethod
     def _leased_by(item: dict | None, part: int | None, lease_id: str) -> bool:

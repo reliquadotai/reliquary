@@ -287,12 +287,15 @@ def test_pass_writes_verdict_and_pays(tmp_path):
     assert env.ledger.unwritten() == 0
 
 
-def test_fail_writes_verdict_strikes_and_reissues(tmp_path):
+def test_fail_writes_verdict_strikes_and_reissues(tmp_path, caplog):
     env = Env(tmp_path, kind="eval", samples=2)
     [(job, sids)] = env.deliver()
     env.trust.verified("5Miner")
     env.sweep()
-    assert env.score(env.claim(), [GOOD, CHEAT]) == {"passed": 1, "refused": 1, "requeued": 0}
+    with caplog.at_level("INFO", logger="reliquary.base_market.audit"):
+        assert env.score(env.claim(), [GOOD, CHEAT]) == {"passed": 1, "refused": 1, "requeued": 0}
+    [line] = [r.getMessage() for r in caplog.records if "card ex1" in r.getMessage()]
+    assert "1 passed, 1 refused, 0 requeued" in line, "two cards' verdicts are compared from the log"
     assert env.verdicts == [(sids[0], True), (sids[1], False)]
     v = env.records.verdicts[sids[1]]
     assert v["passed"] is False and v["audited"] is True and v["reason"] == "draw_mismatch"
