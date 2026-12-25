@@ -695,6 +695,7 @@ def test_the_end_of_its_leases_does_not_end_a_miners_silence(tmp_path):
     f.wait(60, "5Quiet")
     assert not f.m._in_hand()["5Quiet"].leased and _quiet(f)
     _new_jobs(f)
+    f.m._silent["5Quiet"] = f.clock.t + 1e6, 1            # none is tried on it
     assert f.ask("5Quiet", 8) == []
     f.wait(61, "5Quiet")                                  # nobody has taken them: it may have them
     f.deliver("5Quiet", f.ask("5Quiet", 1))
@@ -714,16 +715,28 @@ def _silent_with_nothing_left(f, proven=True):
     return [job for job in f.m.board._jobs.values() if job.leased_by is None]
 
 
-def test_a_quiet_miner_with_no_job_left_gets_one_at_a_time_until_it_delivers(tmp_path):
+def test_one_job_is_tried_on_a_quiet_miner_and_the_next_waits_longer_each_time(tmp_path):
     f = Fleet(tmp_path, window=8)
     _silent_with_nothing_left(f)
-    assert len(f.ask("5Quiet", 8)) == 1 and f.ask("5Quiet", 8) == [], "whether or not its engine is back"
-    f.wait(101, "5Quiet")                                 # that lease ends
-    _new_jobs(f)
-    second = f.ask("5Quiet", 8)
-    assert len(second) == 1 and f.ask("5Quiet", 8) == []
-    f.deliver("5Quiet", second)
-    assert not _quiet(f) and len(f.ask("5Quiet", 8)) > 1
+    for waits_s in (1200, 2400, 3600, 3600):
+        assert len(f.ask("5Quiet", 8)) == 1 and f.ask("5Quiet", 8) == [], "whether or not its engine is back"
+        f.wait(100 + waits_s - 1, "5Quiet")
+        _new_jobs(f)
+        assert f.ask("5Quiet", 8) == []
+        f.wait(2, "5Quiet")
+        _new_jobs(f)
+    tried = f.ask("5Quiet", 8)
+    f.deliver("5Quiet", tried)
+    assert len(tried) == 1 and not _quiet(f) and len(f.ask("5Quiet", 8)) > 1
+
+
+@pytest.mark.parametrize("proven, let_go, tried", [(True, 1e6, 1), (False, 0.0, 1), (False, 1e6, 0)])
+def test_a_job_is_tried_on_one_with_verified_work_or_that_delivered_more_than_it_let_go(
+        tmp_path, proven, let_go, tried):
+    f = Fleet(tmp_path, window=8)
+    _silent_with_nothing_left(f, proven=proven)
+    f.m.admission.trust.let_go("5Quiet", let_go, f.clock.t, f.clock.t, f.clock.t)
+    assert len(f.ask("5Quiet", 8)) == tried
 
 
 def test_no_customers_job_is_tried_on_a_quiet_miner_that_may_take_the_base_task(tmp_path):
@@ -736,15 +749,15 @@ def test_no_customers_job_is_tried_on_a_quiet_miner_that_may_take_the_base_task(
     assert not _quiet(f) and len(f.ask("5Quiet", 8)) > 1
 
 
-@pytest.mark.parametrize("why", ["came back", "an agent's turn", "no verified work"])
+@pytest.mark.parametrize("why", ["came back", "an agent's turn"])
 def test_what_is_not_tried_on_a_quiet_miner(tmp_path, why):
     f = Fleet(tmp_path, window=8)
-    jobs = _silent_with_nothing_left(f, proven=why != "no verified work")
+    jobs = _silent_with_nothing_left(f)
     f.m.admission.trust.delivered("5Works", 1.0, f.clock.t)
     for job in jobs:
         if why == "came back":
             job.let_go = [["5Other", f.clock.t, f.clock.t]]
-        elif why == "an agent's turn":
+        else:
             job.episode_id = "e1"
     assert f.ask("5Quiet", 8) == []
 
@@ -759,6 +772,30 @@ def test_a_burst_of_jobs_does_not_make_a_miner_quiet_for_the_old_one_it_holds(tm
     assert not _quiet(f)
     f.wait(1, "5Quiet")
     assert _quiet(f)
+
+
+def test_an_engine_that_returns_all_its_jobs_at_once_is_quiet_when_it_stops(tmp_path):
+    f = Fleet(tmp_path, window=8)
+    held = _holding(f, 8, 570)
+    for _ in range(3):                                    # a wait of more than a third of its lease
+        f.wait(300, "5Quiet")
+        f.deliver("5Quiet", held)
+        assert not _quiet(f)
+        held = f.ask("5Quiet", 8)
+    f.wait(560, "5Quiet")
+    assert len(held) == 8 and not _quiet(f), "three times its longest wait"
+    f.wait(11, "5Quiet")
+    _new_jobs(f)
+    assert len(f.ask("5Quiet", 8)) == 8, "it goes on leasing"
+    f.wait(385, "5Quiet")
+    assert _quiet(f)
+
+
+def test_a_miner_with_four_jobs_is_never_quiet(tmp_path):
+    f = Fleet(tmp_path, window=4)
+    _holding(f, 4, 100)
+    f.clock.t += 101                                      # its leases have ended, and nobody has called since
+    assert len(f.m._in_hand()["5Quiet"].leased) == 4 and not _quiet(f)
 
 
 def test_after_a_restart_of_the_market_a_miner_is_quiet_again_in_time(tmp_path):
