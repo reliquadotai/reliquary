@@ -75,6 +75,37 @@ def test_an_expired_lease_goes_to_another_miner_with_the_same_nonce():
         board.submit_result("m1", "j1", _seqs())
 
 
+def test_a_job_keeps_who_let_it_go_but_not_through_our_downtime():
+    from reliquary.tinker_market.store import _job_body, _job_of
+
+    board, clock = _board()
+    board.submit(_job())
+    first = board.lease("m1", max_jobs=1)[0]
+    leased_at = clock.t
+    clock.t += 11
+    board.lease("m2", max_jobs=1)
+    job = board.job("j1")
+    assert job.let_go == [["m1", leased_at, first["lease_expires"]]]
+    assert _job_of("j1", _job_body(job), job.created).let_go == job.let_go
+    board.note_alive()
+    clock.t += 1000                                       # the market is down: m2 does not let it go
+    board.note_alive()
+    clock.t += 11
+    board.sweep()
+    assert job.leased_by is None and [who for who, _, _ in job.let_go] == ["m1"]
+
+
+def test_a_job_keeps_the_moment_a_silent_miner_let_it_go():
+    board, clock = _board()
+    board.lease_s = 600.0
+    board.submit(_job())
+    board.lease("m1", max_jobs=1, free_tokens=100)
+    leased_at = clock.t
+    clock.t += 61
+    board.sweep()
+    assert board.job("j1").let_go == [["m1", leased_at, clock.t]]
+
+
 def test_a_job_nobody_completes_fails():
     async def run():
         board, clock = _board(max_attempts=2)
