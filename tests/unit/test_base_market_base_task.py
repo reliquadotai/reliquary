@@ -225,13 +225,14 @@ def test_jobs_kept_for_the_offers_leave_their_room_in_the_orders_window(tmp_path
 def test_what_the_offers_hold_does_not_take_the_others_place(tmp_path):
     m, clock, on_board, take = _offer_first(tmp_path)
     m.tick()
-    assert on_board() == 64
-    take("5Cheap", 40)
+    for windows in (1, 2, 3, 4):
+        assert on_board() == windows * 64
+        take("5Cheap", 64)
     clock.t += 5.0
-    assert on_board() == 64 + 40, "24 were left to all"
+    assert on_board() == 5 * 64
     clock.t += 5.0
     take("5Old", 50)
-    assert on_board() == 104, "50 held by the others and 14 open: their window"
+    assert on_board() == 5 * 64, "50 held by the others and 14 open: their window"
     m.close()
 
 
