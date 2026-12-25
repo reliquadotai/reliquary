@@ -92,8 +92,8 @@ first and 20 % more after each verified delivery: a lower price changes nothing.
 A work unit is one output token, times 1 when the whole sequence (prompt and output) is at most 8,192 tokens, 2.05 up
 to 32,768, 3.06 up to 65,536 and 5.45 beyond, plus 0.076 for each prompt token to compute.
 
-`GET /rl/<task>/auction` shows the ceiling, the number of offers, the number that cover the demand (`admitted`) and the
-cutoff, the dearest price among them: an offer at that price or under comes first.
+`GET /rl/<task>/auction` shows the ceiling, the number of offers, the number that cover the demand (`admitted`) and
+`first_usd_per_munits`: with verified work, an offer at that price or under comes first.
 
 When no customer job waits, the market gives you the subnet's base task. It needs no offer and has no price: it is paid
 through the chain's weights, from the fixed share of the miners' emission. That share is 10 %, split by verified work:

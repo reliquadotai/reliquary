@@ -52,9 +52,9 @@ def test_all_admitted_when_demand_exceeds_supply():
     assert a.allowance("a") > 0 and a.allowance("b") > 0
 
 
-def test_first_are_the_offers_up_to_the_cutoff_or_everyone_without_one():
+def test_first_are_the_cheapest_offers_that_cover_the_demand_or_everyone_without_one():
     a, _ = _adm()
-    assert a.first("none"), "no offer was admitted: nobody waits for one"
+    assert a.first("none"), "nobody has an offer: nobody waits for one"
     for hk, p in (("a", 0.10), ("same", 0.10), ("new", 0.10), ("dear", 0.20)):
         a.post(hk, p)
         if hk != "new":
@@ -64,6 +64,28 @@ def test_first_are_the_offers_up_to_the_cutoff_or_everyone_without_one():
     assert a.first("a") and a.first("same"), "but an offer at the same price comes with it"
     assert not a.first("new"), "nothing it did is verified yet"
     assert not a.first("dear") and not a.first("none")
+
+
+def test_an_offer_with_no_verified_work_does_not_decide_who_is_first():
+    """A newcomer's offer covers the demand on paper; the miners with verified work still come before the others."""
+    a, _ = _adm()
+    a.post("new", 0.05)
+    a.post("worker", 0.30)
+    a.trust.verified("worker")
+
+    def tick():
+        a.tick(demand_units_s=10.0, measured_units_s={"worker": 200.0}, inflight={})
+
+    tick()
+    assert a.view()["cutoff_usd_per_munits"] == 0.05, "admitted, and enough alone on paper"
+    assert a.view()["first_usd_per_munits"] == 0.30
+    assert a.first("worker") and not a.first("new") and not a.first("none")
+    b, _ = _adm()
+    b.restore(a.snapshot())
+    assert b.first("worker") and not b.first("none"), "kept across a restart"
+    a.trust.failed("worker")
+    tick()
+    assert a.first("new") and a.first("none"), "no miner with verified work is left to wait for"
 
 
 def test_last_admitted_kept_by_hysteresis():
