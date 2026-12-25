@@ -34,7 +34,8 @@ a base that is not listed. Eval and batch orders on a base market, with uploaded
 
 At any date, a miner's record of delivered work counts too ([Leases](../mining-tinker.md#leases)). The records are saved
 with the offers. A miner that starts a pause is logged: `let its customers' jobs go N times in a row: it pauses`. The
-pause counts from the end of the first of those leases: a short one may be over when the line is written.
+pause counts from the end of the first of those leases: one already over when another miner delivers the jobs is not
+logged.
 
 ## Rollback
 

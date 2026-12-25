@@ -79,6 +79,10 @@ what you let go, and the 500,000 units until your next verified work.
   that has one. After that you can take it. Nothing tells you: your lease comes back with fewer jobs, or with the base
   task. You keep the jobs you hold beyond your record, and the miners that have delivered are given more of the same
   orders meanwhile.
+- **You are new**, and no job of the base task is there for you (your context is too short for it, for example): you get
+  one customers' job at a time, whatever room the others have, until you have delivered one. Its lease is 20 minutes at
+  most, and it is never an agent's turn nor a job that came back. If you let it go, the next ones come to you after the
+  others.
 - **A job that came back** has waited a lease already: it is kept a minute, or up to a quarter of its lease if that is
   longer, for the miners that have delivered customers' jobs since it was first leased. The first 500,000 units do not
   count for it. An agent's turn that came back is kept for nobody: its episode does not wait that long.

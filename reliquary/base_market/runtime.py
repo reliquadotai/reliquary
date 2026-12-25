@@ -55,6 +55,7 @@ QUIET_S, QUIET_TIMES, QUIET_JOBS = 60.0, 3.0, 4.0      # a miner is quiet once i
                            # many times its longest recent wait, and this many leases' time over the jobs it holds
 QUIET_HALF_LIFE_S = 600.0  # a wait counts half as much this much later
 TRY_S, TRY_MAX_S = 1200.0, 3600.0      # between two jobs tried on a quiet miner, doubled each time
+START_LEASE_S = 1200.0     # a new miner's first customers' job has a lease of this at most: it may never deliver it
 UPKEEP_EVERY_S, TICK_EVERY_S, SETTLE_EVERY_S, REFRESH_EVERY_S = 10.0, 30.0, 60.0, 60.0
 # Liveness beats on its own task: a slow upkeep (awaiting the bucket) is not downtime, a blocked loop is.
 ALIVE_EVERY_S = 5.0
@@ -631,16 +632,19 @@ class BaseMarket:
         """What the board may lease ``miner``, in this order: ``_rank``, less the client jobs left for others
         (``_awaits``). Beyond what it can be counted on for, they are left for a while; in a pause, all of those that
         the others should have room for within ``PAUSE_S``. An episode gives up on a turn that waits too long: one is
-        left no longer in a pause, and one that came back not at all. The board leases a job, or does not, before it
-        asks for the next."""
+        left no longer in a pause, and one that came back not at all. One job is left for nobody when the miner has no
+        other way to show that its engine works (``_starts``, ``_tries``). The board leases a job, or does not, before
+        it asks for the next."""
         now, in_hand, rooms, too_big, trust = self.clock(), self._in_hand(), None, math.inf, self.admission.trust
         held, record = in_hand[miner].held, self._record(miner, in_hand)
         spare, tries = record - in_hand[miner].units, self._tries(miner, in_hand[miner].leased, free)
+        starts = self._starts(miner, in_hand[miner], record, free)
         for j in self._rank(free, miner, held_adapters, free_tokens):
             if (j.job_class != "background" and j.prev_miner != miner and _need(j) < too_big
                     and not (j.episode_id and j.let_go)):
                 paused, credit = trust.paused(miner, now, held), _uncounted(j, trust.gave(miner), trust.credit(miner))
-                one_more = not j.let_go and ((tries and not j.episode_id)
+                first = tries or (starts and self.board.lease_seconds(j) <= START_LEASE_S)
+                one_more = not j.let_go and ((first and not j.episode_id)
                                              or (record > -math.inf and trust.makes_up(miner, held)))
                 if paused or (j.units > spare - credit and not one_more):
                     rooms = self._rooms(in_hand) if rooms is None else rooms
@@ -653,7 +657,7 @@ class BaseMarket:
                 if tries:
                     _, times = self._silent[miner]
                     self._silent[miner] = j.lease_expires + min(TRY_S * 2.0 ** min(times, 10), TRY_MAX_S), times + 1
-                held, spare, tries = held + j.units, spare - j.units, False
+                held, spare, tries, starts = held + j.units, spare - j.units, False, False
             else:
                 too_big = min(too_big, _need(j))
 
@@ -711,6 +715,13 @@ class BaseMarket:
         now, trust = self.clock(), self.admission.trust
         return (miner in self._silent and not leased and now >= self._silent[miner][0]
                 and (trust.proven(miner) or trust.counted_on(miner, now) > 0)
+                and not any(j.job_class == "background" for j in free))
+
+    def _starts(self, miner: str, hand: InHand, record: float, free: list) -> bool:
+        """A new miner that may take none of the base task gets one customers' job at a time, with a lease of
+        ``START_LEASE_S`` at most, until it has delivered one: while the others have room, it could not start. Not once
+        it has let one go, nor while it is quiet."""
+        return (hand.units == 0 and record > -math.inf and self.admission.trust.new(miner)
                 and not any(j.job_class == "background" for j in free))
 
     def _rooms(self, in_hand: Mapping[str, InHand]) -> deque[tuple[str, Room]]:
