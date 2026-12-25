@@ -9,6 +9,8 @@ import json
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from reliquary.base_market.orders import CorpusJobView, OrderSource
 from reliquary.base_market.runtime import BaseMarket, OrderRuntime
 from reliquary.tinker_market.task import TinkerTask
@@ -162,9 +164,9 @@ def test_a_background_delivery_is_recorded_in_output_tokens_at_no_price(tmp_path
     m.close()
 
 
-def test_from_the_date_the_base_task_needs_an_offer_admitted_or_not(tmp_path):
-    clock = Clock()
-    m = _market(tmp_path, Records(), clock=clock, mode="on", client_prompts=2)
+@pytest.mark.parametrize("hotkey", ["5Dear", "5NoOffer"])
+def test_the_base_task_is_for_all_while_customers_jobs_are_kept_for_an_offer(tmp_path, hotkey):
+    m = _market(tmp_path, Records(), mode="on", client_prompts=2)
     m.compat_until = 0.0
     asyncio.run(m.upkeep_once())
     m.admission.post("5Cheap", 0.10)
@@ -172,31 +174,12 @@ def test_from_the_date_the_base_task_needs_an_offer_admitted_or_not(tmp_path):
     m.admission.post("5Dear", 0.40)
     m.tick()
     assert m.admission.allowance("5Cheap") > 0 and m.admission.allowance("5Dear") == 0, "the client demand: one miner"
-    assert m.board.lease("5NoOffer", max_jobs=1, free_tokens=100_000) == [] and m.board.refusal is None
-    [lease] = m.board.lease("5Dear", max_jobs=1, free_tokens=100_000)
+    [lease] = m.board.lease(hotkey, max_jobs=1, free_tokens=100_000)
     job = m.board._jobs[lease["job_id"]]
     assert job.job_class == "background" and job.price == 0.0, "the client's jobs are for 5Cheap first"
     m.admission.trust.allowance = lambda hk, inflight: inflight    # its trust is all in flight
-    assert m.board.lease("5Dear", max_jobs=1, free_tokens=100_000) == []
+    assert m.board.lease(hotkey, max_jobs=1, free_tokens=100_000) == []
     assert m.board.refusal == "not_admitted"
-    m.close()
-
-
-def test_without_an_offer_only_the_customers_jobs_from_the_date(tmp_path):
-    m = _market(tmp_path, Records(), mode="on", client_prompts=2)
-    asyncio.run(m.upkeep_once())
-    assert len(m.board.lease("5Old", max_jobs=1, free_tokens=100_000)) == 1
-
-    def classes():
-        got = m.board.lease("5NoOffer", max_jobs=10, free_tokens=100_000)
-        assert m.board.refusal is None
-        return {m.board._jobs[j["job_id"]].job_class for j in got}
-
-    m.compat_until = 0.0
-    assert classes() == {"elastic"}, "no offer is admitted: nobody waits"
-    assert classes() == set(), "the base task needs an offer"
-    m.compat_until = float("inf")
-    assert classes() == {"background"}
     m.close()
 
 

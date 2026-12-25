@@ -13,7 +13,7 @@ orders keep one market process each, as before. Eval and batch orders on a base 
 | `RELIQUARY_BASE_MARKET_PAY` | `shadow` (default) or `on` |
 | `RELIQUARY_BASE_MARKET_CEILING_USD` | ceiling in USD per million work units; unset: the lowest `max_price_usd_per_mtoken` of the base's orders |
 | `RELIQUARY_ROUTING_STRIKES` | `enforce` (default), or `observe`: routing window failures are logged and counted (`routing_strikes_observed`), not struck |
-| `RELIQUARY_BASE_MARKET_COMPAT_UNTIL` | epoch seconds; before it all miners are served alike, at the ceiling without a USD offer; from it, a customer's job goes first to the admitted offers, for 5 s, and the base task needs a live offer |
+| `RELIQUARY_BASE_MARKET_COMPAT_UNTIL` | epoch seconds; before it all miners are served alike, at the ceiling without a USD offer; from it, a customer's job goes first to the admitted offers, for 5 s |
 
 `usd_per_alpha` and the miners' alpha per period come from the orders' registry params.
 
@@ -29,8 +29,7 @@ orders keep one market process each, as before. Eval and batch orders on a base 
    - Each lease is paid its miner's own offer per work unit, on the collector rail, bounded by the ceiling.
    - Check the first settled archive of each order: `pricing` and `payout_rail: collector`, rewards = units x each lease's price.
 4. **From the compat date** offers come first. Customers' orders go on even if nobody has one: what the admitted offers
-   leave for 5 s is open to every miner. The base task then runs only on miners with a live offer: before the date,
-   compare the number of offers (`GET /rl/<task>/auction`) with the number of miners that deliver.
+   leave for 5 s is open to every miner. The base task stays open to all.
 
 ## Rollback
 

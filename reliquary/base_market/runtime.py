@@ -273,8 +273,8 @@ class BasePricing:
 
     def admit_job(self, hotkey: str, job):
         """A client job: ``admit``. A background (base task) job, paid by the fixed share and not at an offer: any
-        hotkey it is shown to (``BaseMarket._rank``), admitted or not, while its units in flight are under its trust
-        allowance (``shadow`` too); leased at price 0."""
+        hotkey, with an offer or not, while its units in flight are under its trust allowance (``shadow`` too);
+        leased at price 0."""
         if job.job_class != "background":
             return self.admit(hotkey)
         from reliquary.tinker_market.pricing import Grant
@@ -503,15 +503,15 @@ class BaseMarket:
         return seen is not None and self.clock() - seen > MINER_SILENT_S
 
     def _rank(self, free: list, miner: str, held_adapters: set[str], free_tokens: float | None) -> list:
-        """The scheduler's order, less what offers get first from ``compat_until``: the base task, only for a miner
-        with one; a customer's job, for ``OFFERS_FIRST_S`` and while there are any, only for the admitted ones (but an
-        episode's next turn goes to the miner that holds its context). Left out without a word: a miner told why it
-        gets nothing stays away for a while, and the next customer's job would wait for it."""
-        now, admission = self.clock(), self.admission
-        if self.pricing.applied and now >= self.compat_until:
-            offer, first = admission.offer_of(miner) is not None, admission.first(miner)
-            free = [j for j in free if (offer if j.job_class == "background"
-                                        else first or j.prev_miner == miner or now - j.created >= OFFERS_FIRST_S)]
+        """The scheduler's order, less the customers' jobs kept for the admitted offers: from ``compat_until``, for
+        ``OFFERS_FIRST_S`` and while there are any (but an episode's next turn goes to the miner that holds its
+        context). Left out without a word: a miner told why it gets nothing stays away for a while, and the next
+        customer's job would wait for it. The base task is for all: miners kept from it would be the idle ones, and
+        take most of what the busy ones with an offer leave."""
+        now = self.clock()
+        if self.pricing.applied and now >= self.compat_until and not self.admission.first(miner):
+            free = [j for j in free if j.job_class == "background" or j.prev_miner == miner
+                    or now - j.created >= OFFERS_FIRST_S]
         return self.scheduler(free, miner, held_adapters, free_tokens)
 
     def _lease_paces(self) -> dict[str, OrderPace]:

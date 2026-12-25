@@ -3544,8 +3544,8 @@ def mine_tinker(
     ask_capacity: int = typer.Option(16, "--ask-capacity", min=1, help="Jobs you hold at once under your offer"),
     usd_per_munits: float = typer.Option(
         0.0, "--usd-per-munits", min=0.0,
-        help="Your offer: USD per million work units, at most the market's ceiling. The cheapest get customers' jobs "
-             "first, and the base task needs one, from the cut-off date (0: none)"),
+        help="Your offer: USD per million work units, at most the market's ceiling. From the cut-off date the "
+             "cheapest get customers' jobs first (0: none)"),
     max_context: int = typer.Option(0, "--max-context", min=0, help="Longest job context you take (0: max-model-len)"),
     max_images: int = typer.Option(0, "--max-images", min=0,
                                    help="Take jobs whose prompts hold up to this many images (image envs; 0: text "

@@ -156,8 +156,8 @@ train them. [Read the vision →](VISION.md)
 
 Set your price in USD per million work units, up to the market's ceiling (0.6
 today). From the cut-off date announced to miners, the cheapest offers get
-customers' jobs first, and the base task needs an offer. Keep the context length
-below: with the default one, you get neither the base task nor agentic work.
+customers' jobs first. Keep the context length below: with the default one, you
+get neither the base task nor agentic work.
 
 ```sh
 reliquary mine-tinker --validator-url https://api.reliqua.ai \
