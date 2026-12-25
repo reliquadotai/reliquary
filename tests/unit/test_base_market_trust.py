@@ -132,7 +132,7 @@ def test_a_pause_is_logged_only_while_it_lasts(caplog, late_s, logged):
     """What it let go counts once another miner has delivered it, whenever that is."""
     t = TrustRamp()
     end = _wave(t, "a", at=0.0)
-    with caplog.at_level("INFO"):
+    with caplog.at_level("INFO", logger="reliquary.base_market.trust"):
         t.let_go("a", 100.0, leased_at=end, ended_at=end + 60, now=end + 60 + late_s)
     assert ("it pauses" in caplog.text) == logged
 

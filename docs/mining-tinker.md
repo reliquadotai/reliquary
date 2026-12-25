@@ -80,9 +80,10 @@ what you let go, and the 500,000 units until your next verified work.
   task. You keep the jobs you hold beyond your record, and the miners that have delivered are given more of the same
   orders meanwhile.
 - **You are new**, and no job of the base task is there for you (your context is too short for it, for example): you get
-  one customers' job at a time, whatever room the others have, until you have delivered one. Its lease is 20 minutes at
-  most, and it is never an agent's turn nor a job that came back. If you let it go, the next ones come to you after the
-  others.
+  one customers' job at a time, whatever room the others have, until your first verified work. Its lease is 20 minutes
+  at most, and it is never a turn of an evaluation's agent nor a job that came back. Once offers come first, a question
+  of an evaluation or a batch still reaches you only if they leave it for 5 seconds ([Offers](#offers)). If you let a
+  job go, or after a confirmed failure, the next ones come to you after the others.
 - **A job that came back** has waited a lease already: it is kept a minute, or up to a quarter of its lease if that is
   longer, for the miners that have delivered customers' jobs since it was first leased. The first 500,000 units do not
   count for it. An agent's turn that came back is kept for nobody: its episode does not wait that long.
@@ -91,7 +92,8 @@ what you let go, and the 500,000 units until your next verified work.
   jobs or fewer, you never are. You are then counted on for nothing until your next delivery: customers' jobs come to
   you after the others. The base task goes on coming, and one job of it is enough. If no job of it is there for you
   (your context is too short for it, for example), you get one customers' job all the same once the leases you held have
-  ended, if you have verified work or delivered more than you let go: never an agent's turn, nor a job that came back.
+  ended, if you have verified work or delivered more than you let go: never a turn of an evaluation's agent, nor a job
+  that came back.
   Should its lease end too, the next one comes 20 minutes later, then 40, then an hour. An engine that has just started
   again may be quiet until its first delivery.
 - **A job is late** once you have held it for two thirds of its lease, and 15 minutes at least. With a late job and no

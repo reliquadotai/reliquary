@@ -644,7 +644,7 @@ class BaseMarket:
                     and not (j.episode_id and j.let_go)):
                 paused, credit = trust.paused(miner, now, held), _uncounted(j, trust.gave(miner), trust.credit(miner))
                 first = tries or (starts and self.board.lease_seconds(j) <= START_LEASE_S)
-                one_more = not j.let_go and ((first and not j.episode_id)
+                one_more = not j.let_go and ((first and not (j.episode_id or j.turn))
                                              or (record > -math.inf and trust.makes_up(miner, held)))
                 if paused or (j.units > spare - credit and not one_more):
                     rooms = self._rooms(in_hand) if rooms is None else rooms
@@ -719,8 +719,8 @@ class BaseMarket:
 
     def _starts(self, miner: str, hand: InHand, record: float, free: list) -> bool:
         """A new miner that may take none of the base task gets one customers' job at a time, with a lease of
-        ``START_LEASE_S`` at most, until it has delivered one: while the others have room, it could not start. Not once
-        it has let one go, nor while it is quiet."""
+        ``START_LEASE_S`` at most, until its first verified work: while the others have room, it could not start. Not
+        once it has let one go, nor while it is quiet."""
         return (hand.units == 0 and record > -math.inf and self.admission.trust.new(miner)
                 and not any(j.job_class == "background" for j in free))
 

@@ -286,16 +286,21 @@ def test_a_miner_with_verified_work_first_takes_a_few_jobs(tmp_path, monkeypatch
     assert len(f.ask("5New", 8)) == 2
 
 
-def test_a_new_miner_gets_one_customers_job_at_a_time_until_it_delivers_one(tmp_path):
+def test_a_new_miner_gets_one_customers_job_at_a_time_until_its_first_verified_work(tmp_path):
     f = Fleet(tmp_path)
     f.deliver("5Works", f.ask("5Works", 8))               # room for four more
     first = f.ask("5First", 8)
     assert len(first) == 1 and f.ask("5First", 8) == [] and len(f.ask("5Second", 8)) == 1
+    for _ in range(2):
+        f.deliver("5First", first)
+        f.wait(1, "5Works")                               # its record is worth a little less than one job by now
+        _new_jobs(f)
+        first = f.ask("5First", 1)
+        assert len(first) == 1, "it holds none: one more, whatever room the others have"
     f.deliver("5First", first)
-    second = f.ask("5First", 8)
-    assert len(second) == 1, "it is counted on for one"
-    f.deliver("5First", second)
-    assert len(f.ask("5First", 8)) == 2
+    f.m.admission.trust.failed("5First")
+    _new_jobs(f)
+    assert f.ask("5First", 8) == [], "after a confirmed failure, it comes after the others"
 
 
 @pytest.mark.parametrize("delivered", [False, True])
@@ -311,7 +316,8 @@ def test_a_new_miner_that_lets_its_first_job_go_comes_after_the_others(tmp_path,
     assert f.ask("5First", 8) == []
 
 
-@pytest.mark.parametrize("why", ["came back", "an agent's turn", "a long lease", "it is quiet"])
+@pytest.mark.parametrize("why", ["came back", "an agent's turn", "a run's next turn", "a long lease", "it is quiet",
+                                 "it failed"])
 def test_what_a_new_miner_does_not_get_first(tmp_path, why):
     f = Fleet(tmp_path)
     f.deliver("5Works", f.ask("5Works", 8))
@@ -321,6 +327,10 @@ def test_what_a_new_miner_does_not_get_first(tmp_path, why):
             f.m.admission.trust.delivered("5Works", 1.0, f.clock.t)
         elif why == "an agent's turn":
             job.episode_id = "e1"
+        elif why == "a run's next turn":
+            job.turn = 1                                  # through the gateway: no episode, its miner gone
+    if why == "it failed":
+        f.m.admission.trust.failed("5First")              # on the base task: it never had a customers' job
     if why == "a long lease":
         f.m.board.lease_s = 1199.6                        # over 20 minutes with the time for the tokens
     elif why == "it is quiet":

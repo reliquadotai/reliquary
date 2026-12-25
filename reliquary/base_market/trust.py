@@ -49,8 +49,9 @@ class TrustRamp:
 
     def failed(self, hk: str) -> None:
         self._level.pop(hk, None)            # back to the start, whatever start a later run is given
-        if (work := self._work.get(hk)) is not None:      # its deliveries make up for what it let go, no more
-            work.delivered, work.since = min(work.delivered, work.let_go), 0.0
+        work = self._work.setdefault(hk, Work(at=0.0))    # known from now on: no longer ``new``
+        # its deliveries make up for what it let go, no more
+        work.delivered, work.since = min(work.delivered, work.let_go), 0.0
 
     def proven(self, hk: str) -> bool:
         """Verified work since its last failure."""
@@ -97,8 +98,10 @@ class TrustRamp:
         return work is not None and work.times > 0 and self.proven(hk) and held <= work.since
 
     def new(self, hk: str) -> bool:
-        """It has delivered no customer's job yet, and let none go."""
-        return hk not in self._work
+        """It has delivered no customer's job yet, or none of its work is verified yet; it let none go and has no
+        confirmed failure."""
+        work = self._work.get(hk)
+        return work is None or (not self.proven(hk) and work.let_go == 0 and work.delivered > 0)
 
     def gave(self, hk: str) -> float:
         """When it last delivered a customer's job."""
