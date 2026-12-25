@@ -1,0 +1,86 @@
+name: Build the qwen4 audit env
+
+# The env an audit card boots from (docker/audit-boot.sh), always from a clean checkout. Nothing is published here:
+# download the artifact, then run scripts/audit_env_publish.py with a Hugging Face token.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "docker/Dockerfile.audit-env-qwen4"
+      - "docker/audit-boot.sh"
+      - "scripts/audit_env_compare.py"
+      - ".github/workflows/audit-env-qwen4.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-env-qwen4-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      PUBLISHED: ReliquaryForge/reliquary-audit-env      # scripts/audit_env_publish.py, REPO
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Build the env (the Dockerfile's import checks gate it)
+        run: |
+          docker build --platform linux/amd64 -f docker/Dockerfile.audit-env-qwen4 -t audit-env-qwen4 .
+          container="$(docker create audit-env-qwen4)"
+          mkdir out && docker cp "$container:/out/audit-env.tar.zst" out/
+          docker rm "$container" && docker image rm audit-env-qwen4 && docker builder prune -af >/dev/null
+          (cd out && sha256sum audit-env.tar.zst | tee audit-env.sha256)
+      - name: Boot it with the cards' own script, without a GPU or the network
+        run: |
+          cat > hf <<'SH'
+          #!/bin/sh
+          case "$*" in *audit-env.tar.zst*) cp /out/audit-env.* /tmp/audit-boot/ ;; *) exit 1 ;; esac
+          SH
+          cat > check.sh <<'SH'
+          set -e
+          /opt/av/bin/reliquary corpus audit-executor --help > /dev/null
+          /opt/av/bin/python -c "import flash_attn, fla, causal_conv1d, torchvision"
+          echo BOOT_OK
+          SH
+          chmod +x hf
+          printf 'FROM ubuntu:24.04\nRUN apt-get update -qq && apt-get install -y -qq zstd\n' |
+            docker build -q -t boot -
+          docker run --rm --network none -v "$PWD:/src:ro" -v "$PWD/out:/out:ro" -v "$PWD/hf:/usr/local/bin/hf:ro" \
+            -e AUDIT_ENV_REPO=local/env -e AUDIT_ENV_REVISION=local -e RELIQUARY_MODEL=local/model@main \
+            -e AUDIT_BOOT_EXEC="bash /src/check.sh" boot bash /src/docker/audit-boot.sh | tee boot.log
+          grep -q BOOT_OK boot.log
+      - name: List what changes from the last published env
+        run: |
+          curl -fsSL --retry 3 -o published.tar.zst "https://huggingface.co/$PUBLISHED/resolve/main/audit-env.tar.zst"
+          python3 scripts/audit_env_compare.py published.tar.zst out/audit-env.tar.zst | tee out/changes.md
+          {
+            printf 'Source revision: `%s`\n\nDigest: `%s`\n\n' "$SOURCE_SHA" "$(cut -d' ' -f1 out/audit-env.sha256)"
+            cat out/changes.md
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audit-env-qwen4-${{ env.SOURCE_SHA }}
+          path: out/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
