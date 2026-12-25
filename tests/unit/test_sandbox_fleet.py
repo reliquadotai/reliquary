@@ -429,7 +429,26 @@ def test_http_fetch_report_reads_the_capacity_path(tmp_path):
     assert got == report and seen == [ADDRESS + "/capacity"]
 
 
-def test_http_fetch_report_caps_the_body_it_reads():
+def test_a_gateway_listing_thousands_of_images_is_heard_and_gets_sessions(tmp_path):
+    """An environment that builds one image a task makes the list long: 8,000 images are over 1 MiB of report."""
+    import httpx
+
+    fleet, machine, _, _ = make(tmp_path)
+    images = [f"registry.example/harbor/some-environment-of-four-thousand-tasks/env-{i:016x}@sha256:{i:064x}"
+              for i in range(8_000)]
+    body = json.dumps(capacity_report(machine, at=NOW, images=images)).encode()
+    assert len(body) > 1024 * 1024
+
+    async def fetch(address):
+        return await fleet_module.http_fetch_report(address, transport=_mock_transport(
+            lambda request: httpx.Response(200, content=_streamed(body))))
+
+    fleet._fetch = fetch
+    asyncio.run(fleet.poll_once())
+    assert fleet.pick(now=NOW, **{**PICK, "image": images[-1]}) == Placement(MACHINE, ADDRESS)
+
+
+def test_http_fetch_report_caps_the_body_it_reads(caplog):
     import httpx
 
     produced = []
@@ -446,9 +465,11 @@ def test_http_fetch_report_caps_the_body_it_reads():
     got = asyncio.run(fleet_module.http_fetch_report(ADDRESS, transport=_mock_transport(handler)))
     assert got is None
     assert len(produced) * 65536 <= fleet_module.MAX_REPORT_BYTES + 2 * 65536
+    assert [r.getMessage() for r in caplog.records if "capacity report" in r.getMessage()] == [
+        f"the capacity report of {ADDRESS} is larger than {fleet_module.MAX_REPORT_BYTES} bytes; refused"]
 
 
-def test_http_fetch_report_refuses_an_announced_oversized_body():
+def test_http_fetch_report_refuses_an_announced_oversized_body(caplog):
     import httpx
 
     def handler(request):
@@ -457,6 +478,7 @@ def test_http_fetch_report_refuses_an_announced_oversized_body():
 
     assert asyncio.run(fleet_module.http_fetch_report(
         ADDRESS, transport=_mock_transport(handler))) is None
+    assert f"the capacity report of {ADDRESS} is larger than" in caplog.text
 
 
 @pytest.mark.parametrize("response", [
