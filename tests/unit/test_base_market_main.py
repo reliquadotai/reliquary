@@ -238,7 +238,7 @@ def test_the_orders_of_a_market_share_one_record_store_and_leave_the_collector_b
             stores.append(kwargs)
 
     class Market:
-        pricing, ledger, clock = SimpleNamespace(applied=False), None, None
+        pricing, ledger, clock = SimpleNamespace(applied=True), None, None
 
         def __init__(self, *args, read_tasks, make_order, **kwargs):
             self.read_tasks, self.make_order = read_tasks, make_order
@@ -269,6 +269,7 @@ def test_the_orders_of_a_market_share_one_record_store_and_leave_the_collector_b
                "--state-dir", str(tmp_path)])
     assert steps == ["loaded", "collected", "frozen", "served by asyncio"]
     assert len(orders) == 3 and len({id(order.pay.records) for order in orders}) == 1
+    assert all(order.pay.settler._pay_as_bid for order in orders), "eval, batch and training orders alike"
     assert stores == [{"max_pool_connections": main.STORE_CONNECTIONS}]
 
 
@@ -355,3 +356,18 @@ market.main(["serve", "--model-id", "m", "--revision", "r"])
 """], capture_output=True, text=True, timeout=120)
     assert died.returncode < 0
     assert "Fatal Python error: Aborted" in died.stderr and "in serve" in died.stderr
+
+
+def test_the_registry_says_which_periods_the_collector_pays():
+    from types import SimpleNamespace
+
+    from reliquary.base_market.__main__ import market_settler_kw
+
+    def kw(params, applied=True):
+        return market_settler_kw(SimpleNamespace(params=params), SimpleNamespace(
+            pricing=SimpleNamespace(applied=applied)))
+
+    on_rail = {"payout_rail": "collector", "payout_rail_from": 100}
+    assert kw(on_rail) == {"pay_as_bid": True, "collector_from": 100, "residual": dict}
+    assert kw({})["collector_from"] is None, "an order the weights pay is never the collector's"
+    assert kw(on_rail, applied=False) is None

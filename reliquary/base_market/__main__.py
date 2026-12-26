@@ -231,6 +231,17 @@ def serve_lab(args) -> None:
     uvicorn.run(app, host=args.host, port=args.port, log_level="info", loop=LOOP)
 
 
+def market_settler_kw(task, market) -> dict | None:
+    """How a priced order's periods are settled on a market that pays; None in shadow (as a market of its own). Which
+    periods the collector pays is read from the registry (``payout_rail_from``), as the weights and the payer read it:
+    an archive naming another rail is paid by neither."""
+    from reliquary.shared.task_registry import payout_rail_from
+
+    if not market.pricing.applied:
+        return None
+    return {"pay_as_bid": True, "collector_from": payout_rail_from(task.params), "residual": dict}
+
+
 def r2_archives(task):
     """An order's settled-period archives in R2, scoped to the order."""
     from reliquary.infrastructure.corpus_period_store import R2PeriodArchives
@@ -256,7 +267,6 @@ def make_market_order(task, *, market, jobs, decoder, registry=None, archives=r2
         from reliquary.infrastructure.corpus_record_store import BucketRecordStore
 
         records = BucketRecordStore()
-    on = market.pricing.applied
     background = base_task.is_base_task(task)
 
     def oldest_pending():
@@ -267,7 +277,7 @@ def make_market_order(task, *, market, jobs, decoder, registry=None, archives=r2
                                       archives=archives(task))
     else:
         pay = Pay(task, records=records, clock=market.clock, oldest_pending=oldest_pending, archives=archives(task),
-                  settler_kw={"pay_as_bid": True, "collector_from": market.pay_on_from_period, "residual": dict} if on else None)
+                  settler_kw=market_settler_kw(task, market))
 
     async def no_gateway(token: str) -> bool:
         return False
@@ -371,12 +381,11 @@ def serve(args) -> None:
         if task.params.get("base_market") is True:
             return make_market_order(task, market=holder["market"], jobs=jobs, decoder=decoder, records=records)
         market = holder["market"]
-        on = market.pricing.applied
         pay = Pay(task, records=records,
                   oldest_pending=lambda: market.ledger.oldest_unwritten(order_id=task.task_id),
                   loop_secret=managed_loop_secret(task, os.environ),
                   archives=r2_archives(task),
-                  settler_kw={"pay_as_bid": True, "collector_from": market.pay_on_from_period, "residual": dict} if on else None)
+                  settler_kw=market_settler_kw(task, market))
         checkpoints = OrderCheckpoints(pod_delivery.private_client(), os.getenv("R2_BUCKET_ID", "reliquary"),
                                        task.task_id, managed=bool((task.params.get("training_order") or {}).get("lora")))
         runtime = OrderRuntime(task=task, auth=executor_trainer_auth(task.task_id), pay=pay, checkpoints=checkpoints)

@@ -523,6 +523,78 @@ def test_settler_pay_as_bid_pays_each_own_offer():
     assert doc["payout_rail"] == "collector"
 
 
+def _settle_market_order(verdicts, *, first=3, cap=1e-4):
+    """The archive of an order the registry gives to the collector from period ``first``, as its market settles it."""
+    from types import SimpleNamespace
+
+    from reliquary.base_market.__main__ import market_settler_kw
+
+    records, archives = Records(), Archives()
+    records.verdicts = verdicts
+    params = {"payout_rail": "collector", "payout_rail_from": first}
+    kw = market_settler_kw(SimpleNamespace(params=params), SimpleNamespace(pricing=SimpleNamespace(applied=True)))
+    asyncio.run(CorpusPeriodSettler(task_id="order-x", job_id="order-x", cap=cap, records=records, archives=archives,
+                                    oldest_pending=lambda: None, genesis=lambda: GENESIS, clock=lambda: at(9),
+                                    max_price=CEILING, **kw).settle_once())
+    return archives.docs
+
+
+BIDS = {"h1": pytest.approx(40_000_000 * 8.37e-9), "h2": pytest.approx(30_000_000 * 8.5e-9),
+        "h3": pytest.approx(8_913_538 * 4.2e-10)}
+
+
+def test_an_orders_first_period_is_paid_once_by_the_collector_at_its_leases_prices(monkeypatch):
+    """The market, the weights and the payer read the rail alike. The market dated it from its own switch to paying:
+    the period it switched in was marked for the weights, which give a collector order nothing, and the payer held it."""
+    from types import SimpleNamespace
+
+    from reliquary.ledger import obligations as ob
+    from reliquary.validator.weight_only import WeightOnlyValidator
+
+    monkeypatch.setattr(ob, "BID_PAID_FROM_ENTRY", 0)
+    docs = _settle_market_order(_replay_05175326())
+    ((work, entry), doc), = docs.items()
+    assert doc["payout_rail"] == "collector" and doc["rewards_by_hotkey"] == BIDS
+
+    class Entered:
+        async def list(self, task_id):
+            return sorted(docs)
+
+        async def read(self, task_id, work, entry):
+            return docs.get((work, entry))
+
+    def weights(params):
+        declared = {"order-x": SimpleNamespace(params={"settlement": cp.SETTLEMENT_PERIOD_EMA, "cap": 1.0, **params})}
+        return asyncio.run(WeightOnlyValidator._period_weights(declared, archives=Entered(), genesis=GENESIS,
+                                                               now=cp.period_end(entry, GENESIS) + 60))
+
+    assert not weights({"payout_rail": "collector", "payout_rail_from": work}).get("order-x")
+    assert weights({}).get("order-x"), "the same archive on the weights' own rail is read"
+    ledger = ob.build_ledger(
+        [ob.ArchiveRef(task_id="order-x", work_period=work, entry_period=entry, document=doc, settled_at=at(9))],
+        ceilings={"order-x": [ob.Ceiling(miner_alpha_per_period=100.0, max_price_pool_share_per_token=CEILING)]},
+        pay_ceilings={"order-x": 1e-4})
+    assert ledger.anomalies == () and {o.archived_rail for o in ledger.obligations} == {"collector"}
+    assert {o.hotkey: o.amount_rao for o in ledger.obligations} == {
+        h: ob.amount_rao(share, 100.0) for h, share in doc["rewards_by_hotkey"].items()}
+
+
+@pytest.mark.parametrize("beside", [
+    verdict("e", "h5", 0, at(3)),                   # an episode: its turns are paid under their own verdicts
+    verdict("e", "h5", 1_000_000, at(3)),           # delivered before the market paid
+    verdict("e", "h5", 1_000_000, at(3), passed=False)])
+def test_a_verdict_without_a_price_does_not_put_the_priced_work_beside_it_under_the_cap(beside):
+    (doc,) = _settle_market_order({**_replay_05175326(), "e": beside}).values()
+    assert {h: paid for h, paid in doc["rewards_by_hotkey"].items() if paid} == BIDS
+
+
+def test_work_a_market_did_not_price_stays_under_the_cap_in_any_period():
+    (doc,) = _settle_market_order({"a": verdict("a", "h1", 50_000_000, at(3)),
+                                   "b": verdict("b", "h2", 0, at(3))}, first=0).values()
+    assert doc["payout_rail"] == "collector" and doc["budget"] == pytest.approx(1e-4)
+    assert sum(doc["rewards_by_hotkey"].values()) == pytest.approx(1e-4)
+
+
 def test_the_payer_owes_a_market_period_what_the_settler_paid_past_its_cap(monkeypatch):
     # Settler to payer: the ledger must not cut what the market paid at its leases' prices.
     from reliquary.ledger import obligations as ob

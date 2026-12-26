@@ -496,7 +496,7 @@ class BaseMarket:
         if self.pay_on_from_period is None:
             from reliquary.validator import corpus_periods as cp
 
-            # pay as bid from the first whole period after the switch: earlier ones settle as they were worked
+            # Only saved: an earlier version put back on this state reads it as the first period the collector pays.
             self.pay_on_from_period = cp.period_of(self.clock(), cp.PERIOD_EPOCH) + 1
             self.save()
 
@@ -506,8 +506,8 @@ class BaseMarket:
             return
         self.pricing.mode = "on"
         self._pay_on_from_next_period()
-        logger.warning("base market %s: pay switched on, pay as bid from period %s", self.model_id,
-                       self.pay_on_from_period)
+        logger.warning("base market %s: pay switched on, what is delivered from now on is paid its lease's price",
+                       self.model_id)
 
     # ---- state -----------------------------------------------------------------------------------------------
     def _path(self) -> Path:

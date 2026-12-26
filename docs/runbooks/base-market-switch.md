@@ -28,6 +28,8 @@ a base that is not listed. Eval and batch orders on a base market, with uploaded
 3. **On.** After miners post USD offers, set `RELIQUARY_BASE_MARKET_PAY=on` and restart the supervisor.
    - Each lease is paid its miner's own offer per work unit, on the collector rail, bounded by the ceiling.
    - Check the first settled archive of each order: `pricing` and `payout_rail: collector`, rewards = units x each lease's price.
+   - The registry says which periods the collector pays (`payout_rail_from`), the order's first one included. What was
+     delivered before the switch carries no price: it is paid under the order's cap, and nothing beside work that has one.
 4. **From the compat date** offers come first. Customers' orders go on even if nobody has one: what they leave for 5 s is
    open to every miner. What the miners served first hold does not count in an order's window of 64 jobs, so slow ones
    do not slow the order. An agent's turns, a training run's jobs and the base task are open to all.
