@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from reliquary.base_market import batch
+from reliquary.base_market import batch as batch_module
 from reliquary.base_market.batch import (
     FLOOR_SEQUENCES,
     HALF_LIFE_S,
@@ -194,7 +194,7 @@ def test_an_observed_limit_refuses_nothing_and_says_so(tmp_path, monkeypatch):
     f = _wide(Fleet(tmp_path, window=16))
     f.m.batches.mode = "observe"
     told = []
-    monkeypatch.setattr(batch.logger, "info", lambda text, *args: told.append(text % args))
+    monkeypatch.setattr(batch_module.logger, "info", lambda text, *args: told.append(text % args))
     assert len(f.ask("5Works", 16)) == 16
     assert any("observed, not refused" in line for line in told)
     with pytest.raises(ValueError):
