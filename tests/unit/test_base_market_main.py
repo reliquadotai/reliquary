@@ -1,6 +1,8 @@
 """The base market's process wiring: which registry entries it serves and its base parameters."""
 from __future__ import annotations
 
+import subprocess
+import sys
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -262,10 +264,10 @@ def test_the_orders_of_a_market_share_one_record_store_and_leave_the_collector_b
     monkeypatch.setattr(pod_delivery, "private_client", lambda: None)
     monkeypatch.setattr(main.gc, "collect", lambda: steps.append("collected"))
     monkeypatch.setattr(main.gc, "freeze", lambda: steps.append("frozen"))
-    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: steps.append("served"))
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: steps.append(f"served by {kwargs['loop']}"))
     main.main(["serve", "--model-id", "Qwen/Qwen4-35B-A3B", "--revision", "c93e", "--validator-hotkey", "validator",
                "--state-dir", str(tmp_path)])
-    assert steps == ["loaded", "collected", "frozen", "served"]
+    assert steps == ["loaded", "collected", "frozen", "served by asyncio"]
     assert len(orders) == 3 and len({id(order.pay.records) for order in orders}) == 1
     assert stores == [{"max_pool_connections": main.STORE_CONNECTIONS}]
 
@@ -338,3 +340,18 @@ def test_a_market_makes_the_bill_of_a_retired_order_it_never_ran_final_from_the_
     assert [(p["period"], p["settled"], p["paid_alpha"]) for p in last["periods"]] == [
         (100, True, 72.0), (101, True, 144.0)]
     assert [n for p in last["periods"] for _, n in p["buckets"]["tinker"]] == [1_000_000.0, 2_000_000.0]
+
+
+def test_a_market_that_dies_in_native_code_says_where_its_threads_were():
+    died = subprocess.run([sys.executable, "-c", """
+import os
+from reliquary.base_market import __main__ as market
+
+def serve(args):
+    os.abort()
+
+market.serve = serve
+market.main(["serve", "--model-id", "m", "--revision", "r"])
+"""], capture_output=True, text=True, timeout=120)
+    assert died.returncode < 0
+    assert "Fatal Python error: Aborted" in died.stderr and "in serve" in died.stderr

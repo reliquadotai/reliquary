@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import faulthandler
 import gc
 import logging
 import math
@@ -37,6 +38,9 @@ CEILING_ENV, PAY_ENV, COMPAT_ENV = ("RELIQUARY_BASE_MARKET_CEILING_USD", "RELIQU
 TRUST_ENV = "RELIQUARY_BASE_MARKET_TRUST_START"     # units in flight a new (hotkey, base) starts with
 MULTIPLE_ENV = "RELIQUARY_BASE_MARKET_BATCH_MULTIPLE"    # times what an operator runs that it may hold (0: no limit)
 CONTEXT_ENV = "RELIQUARY_BASE_MARKET_MAX_CONTEXT"
+# Python's own event loop: uvloop up to 0.23 may close twice a connection given up, or reset by the other side, while
+# it opens (MagicStack/uvloop#738, #785). By the second time, its number may belong to another connection.
+LOOP = "asyncio"
 STORE_CONNECTIONS = 128     # to the bucket, for every order together (an order's flush writes 16 records at once)
 
 
@@ -228,7 +232,7 @@ def serve_lab(args) -> None:
         market.on_verdicts = logged
     asyncio.run(market.refresh())
     app = build_base_app(market, validator_hotkey=args.validator_hotkey or "5Lab", verify=not args.no_verify)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info", loop=LOOP)
 
 
 def r2_archives(task):
@@ -426,7 +430,7 @@ def serve(args) -> None:
     gc.collect()
     gc.freeze()
     app = build_base_app(market, validator_hotkey=args.validator_hotkey, verify=not args.no_verify)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info", loop=LOOP)
 
 
 def drand_randomness():
@@ -470,6 +474,7 @@ def market_audit(market, *, registry=None, randomness=None):
 
 
 def main(argv=None) -> None:
+    faulthandler.enable()     # a death in native code says in the log where each thread was
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(prog="python -m reliquary.base_market")
     sub = parser.add_subparsers(dest="command", required=True)

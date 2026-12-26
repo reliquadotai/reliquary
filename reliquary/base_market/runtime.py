@@ -166,6 +166,11 @@ def _free_since(job) -> float:
     return job.let_go[-1][2] if job.let_go else job.created
 
 
+def _lease_passed(job, since: float, until: float) -> float:
+    """The share of a leased job's lease that passed between ``since`` and ``until``."""
+    return max(0.0, until - max(job.leased_at, since)) / max(1.0, job.lease_expires - job.leased_at)
+
+
 @dataclass
 class InHand:
     """The customers' jobs one miner holds, and those it let go that nobody has delivered yet."""
@@ -319,6 +324,11 @@ class BaseBoard(JobBoard):
             self._leave(job_id, failure="order_closed")
         return len(queued)
 
+    def held_by(self, miner: str, *, background: bool = True) -> float:
+        """``inflight`` of one miner."""
+        return sum((j.units for j in self._jobs.values()
+                    if j.leased_by == miner and (background or j.job_class != "background")), 0.0)
+
     def inflight(self, *, background: bool = True) -> dict[str, float]:
         """Units leased per miner; ``background`` False: client jobs only (what a client allowance bounds)."""
         out: dict[str, float] = {}
@@ -371,7 +381,7 @@ class BasePricing:
         kw = {"usd_per_alpha": m.usd_per_alpha, "miner_alpha_per_period": m.miner_alpha_per_period}
         if self.mode == "shadow":
             return Grant(usd_to_share(m.admission.ceiling_usd, **kw), m.admission.ceiling_usd)
-        held = m.board.inflight(background=False).get(hotkey, 0.0)     # the base task never holds back a client job
+        held = m.board.held_by(hotkey, background=False)               # the base task never holds back a client job
         if held >= self.allowed(hotkey, held):
             return "not_admitted"
         share, usd = lease_terms(m.admission, hotkey, **kw)
@@ -390,7 +400,7 @@ class BasePricing:
         from reliquary.tinker_market.pricing import Grant
 
         m = self.market
-        held = m.board.inflight().get(hotkey, 0.0)
+        held = m.board.held_by(hotkey)
         if held >= m.admission.trust.allowance(hotkey, held):
             return "not_admitted"
         return Grant(0.0, 0.0)
@@ -421,8 +431,8 @@ class BasePricing:
     def delivered(self, hotkey: str, **kw) -> None:
         pass
 
-    def lapsed(self, hotkey: str, price, held_fraction: float = 1.0) -> None:
-        pass
+    def lapsed(self, job) -> None:
+        self.market.on_lapsed(job)
 
     def take_debit(self, hotkey: str, value: float) -> float:
         return 0.0
@@ -491,6 +501,7 @@ class BaseMarket:
         self._started = clock()
         self._rates: dict[str, deque] = {}
         self._waits: dict[str, tuple[float, float]] = {}   # each miner's last delivery, its longest wait for one
+        self._ended: dict[str, float] = {}                  # the leases each miner let end since its last delivery
         self._silent: dict[str, tuple[float, int]] = {}     # the quiet miners: a job is tried on them from then, how
                                                             # many were
         self._served: dict[str, deque] = {}
@@ -659,22 +670,26 @@ class BaseMarket:
         why it gets nothing stays away for a while, and the job would wait for it."""
         if not self.admission.first(miner):
             now = self.clock()
-            free = [j for j in free if not self._kept(j, now)]
+            free = [j for j in free if j.job_class != "elastic" or not self._kept(j, now)]
         return self.scheduler(free, miner, held_adapters, free_tokens)
 
     def _shown(self, free: list, miner: str, held_adapters: set[str], free_tokens: float | None) -> Iterable:
         """What the board may lease ``miner``, in this order: ``_rank``, less the client jobs left for others
         (``_awaits``). Beyond what it can be counted on for, they are left for a while; in a pause, all of those that
-        the others should have room for within ``PAUSE_S``. An episode gives up on a turn that waits too long: one is
-        left no longer in a pause, and one that came back not at all. One job is left for nobody when the miner has no
-        other way to show that its engine works (``_starts``, ``_tries``). The board leases a job, or does not, before
-        it asks for the next."""
+        the others should have room for within ``PAUSE_S``. So is a training run's job when the miner is quiet: the run
+        waits for each of them, and one that came back has waited enough. An episode gives up on a turn that waits too
+        long: one is left no longer in a pause, and one that came back not at all. One job is left for nobody when the
+        miner has no other way to show that its engine works (``_starts``, ``_tries``). The board leases a job, or does
+        not, before it asks for the next."""
         now, in_hand, rooms, too_big, trust = self.clock(), self._in_hand(), None, math.inf, self.admission.trust
         held, record = in_hand[miner].held, self._record(miner, in_hand)
         spare, tries = record - in_hand[miner].units, self._tries(miner, in_hand[miner].leased, free)
         starts = self._starts(miner, in_hand[miner], record, free)
         for j in self._rank(free, miner, held_adapters, free_tokens):
-            if (j.job_class != "background" and j.prev_miner != miner and _need(j) < too_big
+            if j.job_class == "background":           # the last ones: left for nobody
+                yield j
+                continue
+            if (j.prev_miner != miner and _need(j) < too_big
                     and not (j.episode_id and j.let_go)):
                 paused, credit = trust.paused(miner, now, held), _uncounted(j, trust.gave(miner), trust.credit(miner))
                 first = tries or (starts and self.board.lease_seconds(j) <= START_LEASE_S)
@@ -682,7 +697,8 @@ class BaseMarket:
                                              or (record > -math.inf and trust.makes_up(miner, held)))
                 if paused or (j.units > spare - credit and not one_more):
                     rooms = self._rooms(in_hand) if rooms is None else rooms
-                    waited_s = -PAUSE_S if paused and not j.episode_id else now - _free_since(j)
+                    longer = paused or (miner in self._silent and j.job_class == "pressed" and not j.let_go)
+                    waited_s = -PAUSE_S if longer and not j.episode_id else now - _free_since(j)
                     if self._awaits(j, rooms, waited_s=waited_s, miner=miner,
                                     than=-math.inf if paused or record <= credit else spare - credit):
                         continue
@@ -701,9 +717,9 @@ class BaseMarket:
         for j in self.board._jobs.values():
             if j.leased_by is not None:
                 out[j.leased_by].leased.append(j)
-            elif not j.let_go:
-                continue
-            if j.job_class == "background":
+                if j.job_class == "background":
+                    continue
+            elif j.job_class == "background" or not j.let_go:
                 continue
             leases = list(j.let_go)
             if j.leased_by is not None:
@@ -725,22 +741,30 @@ class BaseMarket:
 
     def _quiet(self, miner: str, leased: list) -> bool:
         """It holds jobs (``leased``) and delivers none, of any class, for much longer than it lately took between two,
-        and than its leases leave it: its engine may have lost them. The next one it delivers ends that, not the end of
-        its leases. A long wait counts as its pace once it delivers again: an engine that stops twice has longer the
-        second time."""
+        and than its leases leave it: its engine may have lost them. The leases that ended meanwhile count too
+        (``on_lapsed``). The next one it delivers ends that, not the end of its leases. A long wait counts as its pace
+        once it delivers again: an engine that stops twice has longer the second time."""
         if miner in self._silent:
             return True
         now, (last, longest) = self.clock(), self._waits.get(miner, (self._started, 0.0))
         after = max(QUIET_S, QUIET_TIMES * longest)
-        if now - last > after:
-            leases = 0.0
+        if now - last > after and len(leased) > QUIET_JOBS:
+            leases = self._ended.get(miner, 0.0)
             for j in leased:                                # one that it has only just got says nothing yet
-                lease_s, had_s = max(1.0, j.lease_expires - j.leased_at), now - j.leased_at
-                if had_s > min(after, LATE_SHARE * lease_s):
-                    leases += min(1.0, min(had_s, now - last) / lease_s)
+                if now - j.leased_at > min(after, LATE_SHARE * (j.lease_expires - j.leased_at)):
+                    leases += _lease_passed(j, last, now)
             if leases > QUIET_JOBS:
                 self._silent[miner] = now, 0
         return miner in self._silent
+
+    def on_lapsed(self, job) -> None:
+        """A lease ran to its end. It says nothing of the engine of a miner that had stopped calling: the board knows
+        that only of those that send their free tokens."""
+        room = self.rooms.get(job.leased_by)
+        if room is None or self.clock() - room.at > MINER_SILENT_S:
+            return
+        last, _ = self._waits.get(job.leased_by, (self._started, 0.0))
+        self._ended[job.leased_by] = self._ended.get(job.leased_by, 0.0) + _lease_passed(job, last, job.lease_expires)
 
     def _tries(self, miner: str, leased: list, free: list) -> bool:
         """A quiet miner with no job left, and none of the base task it may take, gets one customers' job all the same:
@@ -820,8 +844,9 @@ class BaseMarket:
     def paces(self, remaining_of: Callable[[str, object], float] | None = None) -> dict[str, OrderPace]:
         now = self.clock()
         queued: dict[str, float] = {}
-        for j in self.board._jobs.values():
-            queued[j.order_id] = queued.get(j.order_id, 0.0) + j.units
+        if any(o.kind != "order" and o.task.max_tokens is None for o in self.orders.values()):
+            for j in self.board._jobs.values():
+                queued[j.order_id] = queued.get(j.order_id, 0.0) + j.units
         out = {}
         for task_id, o in self.orders.items():
             t = o.task
@@ -972,6 +997,7 @@ class BaseMarket:
             for miner, leased_at, ended_at in job.let_go:
                 trust.let_go(miner, job.units, leased_at, ended_at, now)
         self._silent.pop(result.miner, None)
+        self._ended.pop(result.miner, None)
         last, longest = self._waits.get(result.miner, (self._started, 0.0))
         self._waits[result.miner] = now, max(now - max(last, job.leased_at or 0.0),
                                              longest * 0.5 ** ((now - last) / QUIET_HALF_LIFE_S))
@@ -1229,7 +1255,7 @@ class BaseMarket:
             self.save_source(task_id)
 
     def _live_miners(self, now: float) -> set[str]:
-        """Miners around now: heartbeating ones not silent, and those that delivered within the spend limit."""
+        """Miners around now: heartbeating ones not silent, and those that delivered in the last few minutes."""
         from reliquary.base_market.orders import UNSERVED_SPEND_S
 
         live = {m for m, seen in self.board._contact.items() if now - seen <= MINER_SILENT_S}
@@ -1237,18 +1263,22 @@ class BaseMarket:
         return live
 
     def _spend_unserved(self, task_id: str) -> None:
-        """An order's queued redo jobs no eligible miner can take (every live miner refused) past
-        ``UNSERVED_SPEND_S``: failed, their slots spent, so the order can turn final."""
+        """An order's queued redo jobs no eligible miner can take past ``UNSERVED_SPEND_S`` (every miner heard from in
+        that time refused): failed, their slots spent, so the order can turn final. None is given up before the market
+        has been up that long, as it has not heard from all its miners yet, nor while it hears from nobody."""
         from reliquary.base_market.orders import UNSERVED, UNSERVED_SPEND_S
 
         now = self.clock()
+        if now - self._started < UNSERVED_SPEND_S:
+            return
         stale = [j for j in self.board._jobs.values() if j.order_id == task_id and j.leased_by is None
                  and not j.episode_id and j.refused_by and now - j.created >= UNSERVED_SPEND_S]
         if not stale:
             return
-        live = self._live_miners(now)
+        heard = {m for m, seen in self.board._contact.items() if now - seen <= UNSERVED_SPEND_S}
+        heard |= self._live_miners(now)
         for job in stale:
-            if not live - set(job.refused_by):
+            if heard and not heard - set(job.refused_by):
                 logger.warning("base market: order %s job %s: no eligible miner for %.0f s; its slots spent",
                                task_id, job.job_id, now - job.created)
                 self.board._leave(job.job_id, failure=UNSERVED)

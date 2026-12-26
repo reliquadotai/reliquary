@@ -23,7 +23,7 @@ them (the gateway's sample registry), and the miner is paid from that verdict.
   liveness (``note_alive``, called by its upkeep) longer than ``DOWNTIME_GAP_S`` is ours: every lease it found open is
   extended by it, and if such a lease still expires its miner is not refused that job nor counted an attempt.
 * **The gateway's heartbeat** (``note_gateway``: each authenticated gateway call, the pod reads its config every
-  minute): ``outage()`` while it is older than ``GATEWAY_QUIET_S`` (a lease ending then is not its miner's fault).
+  minute): ``outage()`` while it is older than ``GATEWAY_QUIET_S``. A miner delivers without it.
 """
 from __future__ import annotations
 
@@ -175,6 +175,7 @@ class JobBoard:
         # or passed over
         self.rank = rank
         self._contact: dict[str, float] = {}  # heartbeating miners' last contact
+        self._alive_at: float | None = None   # the last ``note_alive``
         self.routing_shape = routing_shape
         self.commitment_ttl_s = commitment_ttl_s
         self.lease_s = lease_s
@@ -247,7 +248,7 @@ class JobBoard:
         """The market is up at ``now`` (its upkeep). A silence since the last call longer than ``DOWNTIME_GAP_S``
         (a restart, a stall) is ours: the open leases are extended by it and marked free. Returns the gap taken."""
         now = self._clock() if now is None else now
-        last = self._store.last_alive() if self._store is not None else getattr(self, "_alive_at", None)
+        last = self._store.last_alive() if self._store is not None else self._alive_at
         gap = 0.0 if last is None else max(0.0, now - last)
         downtime = None
         if gap > DOWNTIME_GAP_S:
@@ -259,8 +260,8 @@ class JobBoard:
                     touched.append(job)
             self._save(*touched)
             downtime = (last, now)
-            for miner in self._contact:                 # silence during our downtime is not theirs
-                self._contact[miner] = now
+            for miner, seen in self._contact.items():   # silence during our downtime is not theirs, what came before is
+                self._contact[miner] = min(now, seen + gap)
             logger.warning("tinker market: down %.0f s; %d leases extended", gap, len(touched))
         else:
             gap = 0.0
@@ -370,24 +371,26 @@ class JobBoard:
         free = [j for j in self._jobs.values() if j.leased_by is None and miner not in j.refused_by]
         if max_context is not None:
             free = [j for j in free if len(j.prompt_tokens) + j.max_tokens <= max_context]
-        free = [j for j in free if len(j.images) <= int(max_images or 0)]
+        most_images = int(max_images or 0)
+        free = [j for j in free if len(j.images) <= most_images]
         if self.rank is not None:
             free = self.rank(free, miner, held, free_tokens)
         else:
             free.sort(key=lambda j: (j.adapter is not None and j.adapter.sha256 not in held, j.created))
         room = None if free_tokens is None else int(free_tokens)
-        idle = room is not None and not any(j.leased_by == miner for j in self._jobs.values())
+        held_now = sum(1 for j in self._jobs.values() if j.leased_by == miner)
+        idle = room is not None and not held_now
         out, samples, leased = [], 0, []
         self.refusal = None                       # why the auction gave this call nothing (routes: its answer)
         pricing = self.pricing
-        held_now = self.holdings().get(miner, 0) if pricing is not None else 0
         # A pricing with ``admit_job`` decides per job class (the per-base market's background): a refusal skips that
         # class for the rest of the call, not the call.
         per_job = getattr(pricing, "admit_job", None) if pricing is not None else None
         refused: dict[str, str] = {}
         client = False                            # a client job this miner may take: no background job with it
-        for job in free:
-            if len(out) >= max(0, int(max_jobs)):
+        most = max(0, int(max_jobs))
+        for job in free if most else ():          # none asked for (a full miner's call): nothing to rank
+            if len(out) >= most:
                 break
             if job.job_class == "background":
                 if client:
@@ -398,8 +401,8 @@ class JobBoard:
                     refused[job.job_class] = why
                     continue
                 client = True
+            need = len(job.prompt_tokens) + job.max_tokens * job.num_samples
             if room is not None:
-                need = len(job.prompt_tokens) + job.max_tokens * job.num_samples
                 if need > room and not (idle and not out):     # an idle miner takes a job bigger than its space
                     continue
             elif out and samples + job.num_samples > LEASE_MAX_SAMPLES:
@@ -420,7 +423,7 @@ class JobBoard:
                     break
             samples += job.num_samples
             if room is not None:
-                room = max(0, room - (len(job.prompt_tokens) + job.max_tokens * job.num_samples))
+                room = max(0, room - need)
             default = self.lease_seconds(job)
             seconds = default if pricing is None else pricing.lease_seconds(miner, default, held_now + len(leased))
             job.leased_by, job.leased_at = miner, now
@@ -515,19 +518,21 @@ class JobBoard:
     # ---- upkeep ---------------------------------------------------------------------------------------------
     def sweep(self, now: float | None = None) -> None:
         now = self._clock() if now is None else now
-        for job in list(self._jobs.values()):
-            seen = self._contact.get(job.leased_by) if job.leased_by is not None else None
+        if self._alive_at is not None and now - self._alive_at > DOWNTIME_GAP_S:
+            return                                      # back from a stall: ``note_alive`` first extends the leases by it
+        for job in [j for j in self._jobs.values() if j.leased_by is not None]:
+            seen = self._contact.get(job.leased_by)
             down = seen is not None and now - seen > MINER_SILENT_S and now <= job.lease_expires
             if down:
                 job.lease_expires = now                 # its miner is down: the lease ends now
-            if job.leased_by is not None and (down or now > job.lease_expires):
+            if down or now > job.lease_expires:
                 if job.free_expiry:                 # lived through our downtime: not the miner's, not an attempt
                     job.attempts = max(0, job.attempts - 1)
                 else:
                     job.refused_by.add(job.leased_by)
                     job.let_go.append([job.leased_by, job.leased_at, job.lease_expires])
-                    if self.pricing is not None and not self.outage(now):
-                        self.pricing.lapsed(job.leased_by, job.price)
+                    if self.pricing is not None and not down:
+                        self.pricing.lapsed(job)
                 job.leased_by, job.free_expiry = None, False
                 if job.attempts >= self.max_attempts:
                     self._leave(job.job_id, failure="no miner completed the job")

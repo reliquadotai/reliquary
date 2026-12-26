@@ -638,6 +638,7 @@ def test_turn_jobs_are_not_counted_or_spent_as_order_jobs(tmp_path):
                     refused_by={"5A"})
     m.board.submit(job, order=ORDER, job_class="elastic")
     m.board._jobs[job.job_id].created -= UNSERVED_SPEND_S + 1
+    m._started -= UNSERVED_SPEND_S
     m._spend_unserved(ORDER)
     assert job.job_id in m.board._jobs and job.job_id not in m.board._failed
 
