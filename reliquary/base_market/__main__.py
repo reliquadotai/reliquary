@@ -234,7 +234,7 @@ def serve_lab(args) -> None:
 def market_settler_kw(task, market) -> dict | None:
     """How a priced order's periods are settled on a market that pays; None in shadow (as a market of its own). Which
     periods the collector pays is read from the registry (``payout_rail_from``), as the weights and the payer read it:
-    an archive naming another rail is paid by neither."""
+    one of those periods marked with another rail is paid by neither."""
     from reliquary.shared.task_registry import payout_rail_from
 
     if not market.pricing.applied:

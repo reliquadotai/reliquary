@@ -506,7 +506,7 @@ class BaseMarket:
             return
         self.pricing.mode = "on"
         self._pay_on_from_next_period()
-        logger.warning("base market %s: pay switched on, what is delivered from now on is paid its lease's price",
+        logger.warning("base market %s: pay switched on, customers' work delivered from now on carries its lease's price",
                        self.model_id)
 
     # ---- state -----------------------------------------------------------------------------------------------
