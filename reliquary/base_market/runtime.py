@@ -1219,7 +1219,7 @@ class BaseMarket:
             self.save_source(task_id)
 
     def _live_miners(self, now: float) -> set[str]:
-        """Miners around now: heartbeating ones not silent, and those that delivered within the spend limit."""
+        """Miners around now: heartbeating ones not silent, and those that delivered in the last few minutes."""
         from reliquary.base_market.orders import UNSERVED_SPEND_S
 
         live = {m for m, seen in self.board._contact.items() if now - seen <= MINER_SILENT_S}

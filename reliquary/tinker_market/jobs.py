@@ -259,8 +259,8 @@ class JobBoard:
                     touched.append(job)
             self._save(*touched)
             downtime = (last, now)
-            for miner in self._contact:                 # silence during our downtime is not theirs
-                self._contact[miner] = now
+            for miner, seen in self._contact.items():   # silence during our downtime is not theirs, what came before is
+                self._contact[miner] = min(now, seen + gap)
             logger.warning("tinker market: down %.0f s; %d leases extended", gap, len(touched))
         else:
             gap = 0.0

@@ -1089,12 +1089,17 @@ def test_no_job_is_given_up_while_the_miners_cannot_reach_the_market(tmp_path, c
     assert f.ask("5Works", 1) == [job]
 
 
-def test_a_job_is_given_up_once_the_last_miner_that_could_take_it_is_gone_for_long(tmp_path):
+@pytest.mark.parametrize("stall_s", [0.0, 100.0])
+def test_a_job_is_given_up_once_the_last_miner_that_could_take_it_is_gone_for_long(tmp_path, stall_s):
     f = Fleet(tmp_path, window=1)
     [job] = f.ask("5Lost", 1)
     f.wait(65)
-    for wait_s, there in ((UNSERVED_SPEND_S, True), (1.0, False)):
+    f.m.note_alive()
+    for wait_s, there in ((UNSERVED_SPEND_S - 20, True), (stall_s, True), (20.0, True), (1.0, False)):
         f.clock.t += wait_s
+        if wait_s == UNSERVED_SPEND_S - 20:
+            f.m.board._store.mark_alive(f.clock.t)        # up all this time
+        f.m.note_alive()                                  # a stall of the market says nothing of who is there
         f.ask("5Lost", 0)
         f.m._spend_unserved("o1")
         assert (f.m.board.job(job) is not None) == there
