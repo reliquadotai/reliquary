@@ -77,6 +77,15 @@ def test_all_background_when_no_client_job():
     assert len(s(jobs, "m", set(), 1000)) == 5
 
 
+def test_base_task_jobs_go_by_age_without_a_look_at_the_orders_paces():
+    def paces():
+        raise AssertionError("counted for every order, on a call that has no client job to rank")
+
+    s = Scheduler(paces, clock=Clock())
+    jobs = [_job(f"bg{i}", cls="background", created=t) for i, t in enumerate((30, 10, 20))]
+    assert _ids(s(jobs, "m", set(), None)) == ["bg1", "bg2", "bg0"]
+
+
 def test_floor_uses_min_time_left_past_deadline():
     f = floors({"a": OrderPace("a", remaining_units=600.0, deadline_at=0.0)}, now=1000.0)
     assert f["a"] == 600.0 / MIN_TIME_LEFT_S

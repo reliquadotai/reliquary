@@ -323,6 +323,11 @@ class BaseBoard(JobBoard):
             self._leave(job_id, failure="order_closed")
         return len(queued)
 
+    def held_by(self, miner: str, *, background: bool = True) -> float:
+        """``inflight`` of one miner."""
+        return sum((j.units for j in self._jobs.values()
+                    if j.leased_by == miner and (background or j.job_class != "background")), 0.0)
+
     def inflight(self, *, background: bool = True) -> dict[str, float]:
         """Units leased per miner; ``background`` False: client jobs only (what a client allowance bounds)."""
         out: dict[str, float] = {}
@@ -361,7 +366,7 @@ class BasePricing:
         kw = {"usd_per_alpha": m.usd_per_alpha, "miner_alpha_per_period": m.miner_alpha_per_period}
         if self.mode == "shadow":
             return Grant(usd_to_share(m.admission.ceiling_usd, **kw), m.admission.ceiling_usd)
-        held = m.board.inflight(background=False).get(hotkey, 0.0)     # the base task never holds back a client job
+        held = m.board.held_by(hotkey, background=False)               # the base task never holds back a client job
         if held >= self.allowed(hotkey, held):
             return "not_admitted"
         share, usd = lease_terms(m.admission, hotkey, **kw)
@@ -376,7 +381,7 @@ class BasePricing:
         from reliquary.tinker_market.pricing import Grant
 
         m = self.market
-        held = m.board.inflight().get(hotkey, 0.0)
+        held = m.board.held_by(hotkey)
         if held >= m.admission.trust.allowance(hotkey, held):
             return "not_admitted"
         return Grant(0.0, 0.0)
@@ -631,7 +636,7 @@ class BaseMarket:
         why it gets nothing stays away for a while, and the job would wait for it."""
         if not self.admission.first(miner):
             now = self.clock()
-            free = [j for j in free if not self._kept(j, now)]
+            free = [j for j in free if j.job_class != "elastic" or not self._kept(j, now)]
         return self.scheduler(free, miner, held_adapters, free_tokens)
 
     def _shown(self, free: list, miner: str, held_adapters: set[str], free_tokens: float | None) -> Iterable:
@@ -647,7 +652,10 @@ class BaseMarket:
         spare, tries = record - in_hand[miner].units, self._tries(miner, in_hand[miner].leased, free)
         starts = self._starts(miner, in_hand[miner], record, free)
         for j in self._rank(free, miner, held_adapters, free_tokens):
-            if (j.job_class != "background" and j.prev_miner != miner and _need(j) < too_big
+            if j.job_class == "background":           # the last ones: left for nobody
+                yield j
+                continue
+            if (j.prev_miner != miner and _need(j) < too_big
                     and not (j.episode_id and j.let_go)):
                 paused, credit = trust.paused(miner, now, held), _uncounted(j, trust.gave(miner), trust.credit(miner))
                 first = tries or (starts and self.board.lease_seconds(j) <= START_LEASE_S)
@@ -675,9 +683,9 @@ class BaseMarket:
         for j in self.board._jobs.values():
             if j.leased_by is not None:
                 out[j.leased_by].leased.append(j)
-            elif not j.let_go:
-                continue
-            if j.job_class == "background":
+                if j.job_class == "background":
+                    continue
+            elif j.job_class == "background" or not j.let_go:
                 continue
             leases = list(j.let_go)
             if j.leased_by is not None:
@@ -801,8 +809,9 @@ class BaseMarket:
     def paces(self, remaining_of: Callable[[str, object], float] | None = None) -> dict[str, OrderPace]:
         now = self.clock()
         queued: dict[str, float] = {}
-        for j in self.board._jobs.values():
-            queued[j.order_id] = queued.get(j.order_id, 0.0) + j.units
+        if any(o.kind != "order" and o.task.max_tokens is None for o in self.orders.values()):
+            for j in self.board._jobs.values():
+                queued[j.order_id] = queued.get(j.order_id, 0.0) + j.units
         out = {}
         for task_id, o in self.orders.items():
             t = o.task
