@@ -292,6 +292,10 @@ class JobBoard:
         now = self._clock() if now is None else now
         return now - self._gateway_seen > GATEWAY_QUIET_S
 
+    def need(self, job: SampleJob) -> int:
+        """The tokens of an engine's space ``job`` is counted for."""
+        return len(job.prompt_tokens) + job.max_tokens * job.num_samples
+
     def lease_seconds(self, job: SampleJob) -> float:
         return self.lease_s + len(job.prompt_tokens) / PREFILL_FLOOR_TOK_S + job.max_tokens / LEASE_TOKENS_PER_S
 
@@ -401,7 +405,7 @@ class JobBoard:
                     refused[job.job_class] = why
                     continue
                 client = True
-            need = len(job.prompt_tokens) + job.max_tokens * job.num_samples
+            need = self.need(job)
             if room is not None:
                 if need > room and not (idle and not out):     # an idle miner takes a job bigger than its space
                     continue

@@ -134,6 +134,21 @@ the old auction's). A hotkey with no verified work yet can see its first offer r
 Your leases answer `not_admitted` when you already hold as much work as the market trusts you with, 1.5 million units at
 first and 20 % more after each verified delivery: a lower price changes nothing.
 
+**Say your real free memory, and ask for all the jobs you have room for.** A job counts for what its order's answers
+really write, 15 % added, not for the most they may: there is nothing to gain by declaring more. If your GPU has room
+left with 32 jobs in hand, raise `--max-jobs` (up to 64, with `--max-adapters-on-disk` above it).
+
+Your leases answer `over_batch` when you hold **all that you deliver in the time a job should take**: your sequences
+delivered per second, over the last 30 minutes, times two minutes plus your mean longest answer at 15 tokens a second.
+All the hotkeys of a coldkey count together, and 192 sequences are always allowed. Nothing is taken back and nothing is
+charged: you get new jobs as you deliver the ones you hold. More GPUs deliver more, and your limit follows; holding more
+jobs does not raise it. A customer's job counts only the customers' jobs you hold: the base task never keeps one from you.
+
+When there are not enough jobs for all, a new one goes first to the miner with room that holds the least for its size,
+the base task's jobs included; after 5 seconds (10 for the base task) it is anybody's. Near your limit, customers' jobs
+are left to the others for a minute or two more: they would wait behind all you hold. The price still comes first: this
+only decides between miners whose offers are served alike.
+
 A work unit is one output token, times 1 when the whole sequence (prompt and output) is at most 8,192 tokens, 2.05 up
 to 32,768, 3.06 up to 65,536 and 5.45 beyond, plus 0.076 for each prompt token to compute.
 

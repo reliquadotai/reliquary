@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from reliquary.base_market import trust
+from reliquary.base_market.batch import Lengths
 from reliquary.base_market.orders import UNSERVED_SPEND_S
 from reliquary.base_market.runtime import CALLS_S, BaseMarket, OrderRuntime
 from reliquary.base_market.trust import LATE_S
@@ -38,6 +39,7 @@ class Fleet:
         self.m.refill_once()
         for _ in range(32 // window):
             self.deliver("5Works", self.ask("5Works", window))
+        self.m.lengths = Lengths()          # 6 tokens a job, as long as it may be (test_base_market_batch.py)
         self.ended(0)
         self.ask("5Works", 0)
         for hk in ("5New", "5Newer"):

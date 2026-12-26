@@ -4,6 +4,9 @@ Base parameters (no base entry in the registry yet): ``RELIQUARY_BASE_MARKET_CEI
 ceiling of its orders), ``RELIQUARY_BASE_MARKET_PAY`` (``shadow`` default, or ``on`` when the orders give a ceiling
 and rates), ``RELIQUARY_BASE_MARKET_COMPAT_UNTIL`` (epoch: from then on miners with a USD offer come first);
 ``usd_per_alpha`` and the miners' alpha per period come from the orders (``base_params``);
+``RELIQUARY_BASE_MARKET_BATCH_LIMIT``: a miner holds what it delivers in the time a job should take, and whoever holds
+the least is served first (``batch.py``, ``share.py``): ``enforce`` (default), ``observe`` (measured and logged, nothing
+changed) or ``off``;
 ``RELIQUARY_BASE_MARKET_MAX_CONTEXT``: the base's context in tokens (else the family's largest RL fit).
 
 Agentic (signed-sandbox) orders of the base are played here by the orchestrator (``episodes.EpisodeSource``): its
@@ -34,6 +37,7 @@ logger = logging.getLogger("reliquary.base_market")
 CEILING_ENV, PAY_ENV, COMPAT_ENV = ("RELIQUARY_BASE_MARKET_CEILING_USD", "RELIQUARY_BASE_MARKET_PAY",
                                     "RELIQUARY_BASE_MARKET_COMPAT_UNTIL")
 TRUST_ENV = "RELIQUARY_BASE_MARKET_TRUST_START"     # units in flight a new (hotkey, base) starts with
+LIMIT_ENV = "RELIQUARY_BASE_MARKET_BATCH_LIMIT"     # enforce (default), observe (logged, nothing changed) or off
 CONTEXT_ENV = "RELIQUARY_BASE_MARKET_MAX_CONTEXT"
 # Python's own event loop: uvloop up to 0.23 may close twice a connection given up, or reset by the other side, while
 # it opens (MagicStack/uvloop#738, #785). By the second time, its number may belong to another connection.
@@ -96,7 +100,8 @@ def base_params(tasks: Mapping, env: Mapping[str, str]) -> dict:
             "miner_alpha_per_period": emission[-1] if emission else 1.0,
             "pay_mode": pay_mode, "derived": derived,
             "compat_until": float(env[COMPAT_ENV]) if env.get(COMPAT_ENV) else math.inf,
-            "trust_start": float(env[TRUST_ENV]) if env.get(TRUST_ENV) else 1_500_000.0}
+            "trust_start": float(env[TRUST_ENV]) if env.get(TRUST_ENV) else 1_500_000.0,
+            "batch_limit": env.get(LIMIT_ENV, "").strip().lower() or "enforce"}
 
 
 def refresh_params(market, tasks: Mapping, env: Mapping[str, str]) -> None:
@@ -412,6 +417,7 @@ def serve(args) -> None:
                         miner_alpha_per_period=p["miner_alpha_per_period"], pay_mode=p["pay_mode"],
                         compat_until=p["compat_until"], lease_s=args.lease_s,
                         trust=TrustRamp(start_units=p["trust_start"]),
+                        batch_limit=p["batch_limit"],
                         registered=registered, coldkey_of=registered.coldkey,
                         max_context=base_context(family, os.environ))
     holder["market"] = market

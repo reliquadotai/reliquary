@@ -34,8 +34,10 @@ from typing import Any
 
 from reliquary.base_market.admission import Admission
 from reliquary.base_market.continuations import Continuations
+from reliquary.base_market.batch import MARGIN, HoldCap, Lengths
 from reliquary.base_market.pay import lease_terms, usd_to_share
 from reliquary.base_market.schedule import OrderPace, Scheduler, floors
+from reliquary.base_market.share import BASE_WAIT_S, CLIENT_WAIT_S, Other, Share
 from reliquary.base_market.trust import LATE_S, LATE_SHARE, PAUSE_S, TrustRamp
 from reliquary.base_market.work import input_to_compute, job_units
 from reliquary.tinker_market.jobs import MINER_SILENT_S, JobBoard, JobError
@@ -155,11 +157,6 @@ def _adapter_sha(job) -> str | None:
     return job.adapter.sha256 if job.adapter is not None else None
 
 
-def _need(job) -> int:
-    """The tokens an engine sets aside for ``job`` (``JobBoard.lease``)."""
-    return len(job.prompt_tokens) + job.max_tokens * job.num_samples
-
-
 def _free_since(job) -> float:
     """When a queued job was last free to lease: queued, or back from its last lease."""
     return job.let_go[-1][2] if job.let_go else job.created
@@ -206,9 +203,10 @@ class Room:
     spare: float = 0.0
     gave: float = 0.0
 
-    def take(self, job, within_s: float, than: float) -> bool:
-        """Room for ``job``, now or ``within_s``: kept for it, if the miner has more to ``spare`` than ``than``."""
-        need, credit = _need(job), _uncounted(job, self.gave, self.credit)
+    def take(self, job, need: float, within_s: float, than: float) -> bool:
+        """Room for ``job``, of ``need`` tokens (``BaseBoard.need``), now or ``within_s``: kept for it, if the miner has
+        more to ``spare`` than ``than``."""
+        credit = _uncounted(job, self.gave, self.credit)
         if (len(job.prompt_tokens) + job.max_tokens > self.context or len(job.images) > self.images
                 or self.record <= credit or self.spare - credit <= than):
             return False
@@ -285,14 +283,30 @@ class BaseBoard(JobBoard):
 
     def lease(self, miner: str, *, max_jobs: int, free_tokens: int | None = None, max_context: int | None = None,
               max_images: int | None = None, **kw) -> list[dict]:
+        given = free_tokens
+        if free_tokens is not None and self.market.batches.enforced:
+            free_tokens = self._room(miner, free_tokens)
         out = super().lease(miner, max_jobs=max_jobs, free_tokens=free_tokens, max_context=max_context,
                             max_images=max_images, **kw)
         free, before = math.inf if free_tokens is None else free_tokens, self.market.rooms.get(miner)
         self.market.rooms[miner] = Room(
             self._clock(), math.inf if max_context is None else max_context, max_images or 0,
-            jobs=max_jobs - len(out), tokens=free - sum(_need(self._jobs[j["job_id"]]) for j in out),
-            most=free if before is None else max(free, before.most))
+            jobs=max_jobs - len(out), tokens=free - sum(self.need(self._jobs[j["job_id"]]) for j in out),
+            most=(given or free) if before is None else max(given or free, before.most))
         return out
+
+    def _room(self, miner: str, free: int) -> int:
+        """What ``miner``'s engine has room for: the jobs it holds still have to write there most of what they will, so
+        its space (``Lengths.space``) less all of that, and no more than it says is ``free``."""
+        needs = sum(self.need(j) for j in self._jobs.values() if j.leased_by == miner)
+        return max(0, min(free, int(self.market.lengths.space(miner, free, needs)) - needs))
+
+    def need(self, job) -> int:
+        """Its prompt and what its sequences should write, by what its order's really do (``Lengths``)."""
+        each = job.max_tokens
+        if self.market.batches.enforced:
+            each = min(each, MARGIN * self.market.lengths.tokens(job))
+        return len(job.prompt_tokens) + math.ceil(each * job.num_samples)
 
     def submit_result(self, miner: str, job_id: str, sequences):
         job = self._jobs.get(job_id)
@@ -336,6 +350,20 @@ class BaseBoard(JobBoard):
                 out[j.leased_by] = out.get(j.leased_by, 0.0) + j.units
         return out
 
+    def sequences_held(self, operator: str, *, background: bool = True) -> int:
+        """Sequences leased by all the hotkeys of ``operator``; ``background`` False: client jobs only."""
+        known: dict[str, bool] = {}
+        held = 0
+        for j in self._jobs.values():
+            hk = j.leased_by
+            if hk is None or (not background and j.job_class == "background"):
+                continue
+            if hk not in known:
+                known[hk] = self.market.batches.operator(hk) == operator
+            if known[hk]:
+                held += j.num_samples
+        return held
+
 
 class BasePricing:
     """The board's pricing hook (``JobBoard.pricing``) backed by ``Admission``. ``shadow``: everyone served at the
@@ -375,8 +403,12 @@ class BasePricing:
     def admit_job(self, hotkey: str, job):
         """A client job: ``admit``. A background (base task) job, paid by the fixed share and not at an offer: any
         hotkey, with an offer or not, while its units in flight are under its trust allowance (``shadow`` too);
-        leased at price 0."""
-        if job.job_class != "background":
+        leased at price 0. Neither beyond what its operator may hold (``over_batch``); a client job counts the client
+        jobs held only: the base task never holds one back."""
+        background = job.job_class == "background"
+        if (background or self.mode == "on") and self.over_batch(hotkey, job.num_samples, background=background):
+            return "over_batch"
+        if not background:
             return self.admit(hotkey)
         from reliquary.tinker_market.pricing import Grant
 
@@ -385,6 +417,17 @@ class BasePricing:
         if held >= m.admission.trust.allowance(hotkey, held):
             return "not_admitted"
         return Grant(0.0, 0.0)
+
+    def over_batch(self, hotkey: str, more: int = 1, *, background: bool = False) -> bool:
+        """With ``more`` sequences, the hotkeys of ``hotkey``'s operator would hold more than ``HoldCap.limit``."""
+        batches = self.market.batches
+        if not batches.on:
+            return False
+        held, limit = self.market.board.sequences_held(batches.operator(hotkey), background=background), batches.limit(hotkey)
+        if held + more <= limit:
+            return False
+        batches.note_refused(hotkey, held, limit)
+        return batches.enforced
 
     def post_usd(self, hotkey: str, usd_per_munits: float) -> str | None:
         why = self.market.admission.post(hotkey, usd_per_munits)
@@ -418,7 +461,8 @@ class BaseMarket:
                  compat_until: float = math.inf, reliability: Callable[[str], float] = lambda hk: 1.0,
                  trust: TrustRamp | None = None, lease_s: float = 60.0, family: Any = _AUTO,
                  registered: Any = None, coldkey_of: Callable[[str], str | None] | None = None,
-                 max_context: int | None = None, clock: Callable[[], float] = time.time) -> None:
+                 max_context: int | None = None, batch_limit: str = "enforce",
+                 clock: Callable[[], float] = time.time) -> None:
         from reliquary.moe.routing import routing_shape
         from reliquary.tinker_market.ledger import TinkerLedger
         from reliquary.tinker_market.store import JobStore
@@ -454,6 +498,8 @@ class BaseMarket:
         self.admission = Admission(ceiling_usd=ceiling_usd, reliability=reliability, trust=trust or TrustRamp(),
                                    coldkey_of=coldkey_of, clock=clock)
         self.admission.probation_open = lambda: self._audit_demand()["probation_open"]
+        self.batches = HoldCap(clock=clock, coldkey_of=self.admission.coldkey_of, mode=batch_limit)
+        self.lengths = Lengths()
         self._lease_remaining: dict[str, tuple[object, float, float]] = {}     # order -> source, read at, units
         self.scheduler = Scheduler(self._lease_paces, clock=clock, silent=self._miner_silent)
         self.continuations = Continuations(clock=clock)     # the gateway's delivered sequences (prefix continuation)
@@ -520,6 +566,8 @@ class BaseMarket:
             self.audit_pool.restore(None)
             return
         self.admission.restore(d.get("admission", {}))
+        self.batches.restore(d.get("holds") or {})
+        self.lengths.restore(d.get("lengths") or {})
         self._delivered_units = {str(k): float(v) for k, v in (d.get("delivered_units") or {}).items()}
         self._stops = d.get("stops") or {}
         self.pay_on_from_period = d.get("pay_on_from_period")
@@ -534,7 +582,9 @@ class BaseMarket:
         stops = {t: [o.stopped_at, o.stop_reason] for t, o in self.orders.items() if o.stopped_at is not None}
         body = json.dumps({"admission": self.admission.snapshot(), "delivered_units": self._delivered_units,
                            "stops": stops, "pay_on_from_period": self.pay_on_from_period,
-                           "final": sorted(self._final), "audit_pool": self.audit_pool.snapshot()})
+                           "final": sorted(self._final), "holds": self.batches.snapshot(),
+                           "lengths": self.lengths.snapshot(),
+                           "audit_pool": self.audit_pool.snapshot()})
         tmp = self._path().with_suffix(".tmp")
         tmp.write_text(body)
         tmp.replace(self._path())
@@ -645,17 +695,17 @@ class BaseMarket:
         the others should have room for within ``PAUSE_S``. So is a training run's job when the miner is quiet: the run
         waits for each of them, and one that came back has waited enough. An episode gives up on a turn that waits too
         long: one is left no longer in a pause, and one that came back not at all. One job is left for nobody when the
-        miner has no other way to show that its engine works (``_starts``, ``_tries``). The board leases a job, or does
-        not, before it asks for the next."""
+        miner has no other way to show that its engine works (``_starts``, ``_tries``). Last, a job just queued goes
+        first to the miners that hold less than this one (``share.py``), a conversation's next turn excepted. The board
+        leases a job, or does not, before it asks for the next."""
         now, in_hand, rooms, too_big, trust = self.clock(), self._in_hand(), None, math.inf, self.admission.trust
         held, record = in_hand[miner].held, self._record(miner, in_hand)
         spare, tries = record - in_hand[miner].units, self._tries(miner, in_hand[miner].leased, free)
         starts = self._starts(miner, in_hand[miner], record, free)
+        batches, share = self.batches, None
         for j in self._rank(free, miner, held_adapters, free_tokens):
-            if j.job_class == "background":           # the last ones: left for nobody
-                yield j
-                continue
-            if (j.prev_miner != miner and _need(j) < too_big
+            background = j.job_class == "background"
+            if (not background and j.prev_miner != miner and self.board.need(j) < too_big
                     and not (j.episode_id and j.let_go)):
                 paused, credit = trust.paused(miner, now, held), _uncounted(j, trust.gave(miner), trust.credit(miner))
                 first = tries or (starts and self.board.lease_seconds(j) <= START_LEASE_S)
@@ -665,17 +715,58 @@ class BaseMarket:
                     rooms = self._rooms(in_hand) if rooms is None else rooms
                     longer = paused or (miner in self._silent and j.job_class == "pressed" and not j.let_go)
                     waited_s = -PAUSE_S if longer and not j.episode_id else now - _free_since(j)
-                    if self._awaits(j, rooms, waited_s=waited_s, miner=miner,
-                                    than=-math.inf if paused or record <= credit else spare - credit):
+                    awaited = self._awaits(j, rooms, waited_s=waited_s, miner=miner,
+                                           than=-math.inf if paused or record <= credit else spare - credit)
+                    if awaited is not None:
+                        if batches.on:                # its room is taken once
+                            share = share or self._share(miner, in_hand)
+                            share.kept_for(awaited, j, self.board.need(j))
                         continue
+            another = False
+            wait_s = BASE_WAIT_S if background else max(KEPT_S, KEPT_SHARE * self.board.lease_seconds(j))
+            if (now - j.created < wait_s and j.prev_miner != miner
+                    and batches.on and (background or self.pricing.applied)):
+                share, first_only = share or self._share(miner, in_hand), self._kept(j, now)
+                another = ((background or now - j.created < CLIENT_WAIT_S)
+                           and share.for_another(j, self.board.need(j), first_only=first_only)
+                           or not background and share.behind_too_much(j, first_only=first_only))
+                if another and batches.enforced:
+                    batches.note_left(miner)
+                    continue
             yield j
             if j.leased_by == miner:
+                if another:                           # observed only
+                    batches.note_left(miner)
+                elif share is not None:
+                    share.took(j)
+                if background:
+                    continue
                 if tries:
                     _, times = self._silent[miner]
                     self._silent[miner] = j.lease_expires + min(TRY_S * 2.0 ** min(times, 10), TRY_MAX_S), times + 1
                 held, spare, tries, starts = held + j.units, spare - j.units, False, False
-            else:
-                too_big = min(too_big, _need(j))
+            elif not background:
+                too_big = min(too_big, self.board.need(j))
+
+    def _share(self, miner: str, in_hand: Mapping[str, InHand]) -> Share:
+        """What every operator holds and may hold, and the other miners in contact."""
+        now, trust, batches, others = self.clock(), self.admission.trust, self.batches, []
+        operators, held = {hk: batches.operator(hk) for hk in {miner, *in_hand, *self.rooms}}, defaultdict(int)
+        for hk, hand in list(in_hand.items()):
+            held[operators[hk]] += sum(j.num_samples for j in hand.leased)
+        for hk, room in self.rooms.items():
+            if hk == miner or now - room.at > CALLS_S or hk in self._silent:
+                continue
+            hand, units = in_hand[hk], self.board.held_by(hk)
+            paused = trust.paused(hk, now, hand.held)
+            others.append(Other(
+                hk, operators[hk], room.jobs, room.tokens, room.context, room.images,
+                client_units=-math.inf if paused else min(self.pricing.allowed(hk, hand.held) - hand.held,
+                                                          self._record(hk, in_hand) - hand.units),
+                units=trust.allowance(hk, units) - units, first=self.admission.first(hk), idle=not hand.leased))
+        known = set(operators.values())
+        return Share(operators[miner], others, held, {operator: batches.may_hold(operator) for operator in known},
+                     {operator: batches.size(operator) for operator in known})
 
     def _in_hand(self) -> dict[str, InHand]:
         """Each miner's ``InHand``. After a restart of the market every job gets its time again."""
@@ -755,6 +846,7 @@ class BaseMarket:
             hand, room = in_hand[hk], self.rooms.get(hk)
             if (room is not None and now - seen <= MINER_SILENT_S
                     and hand.held < self.pricing.allowed(hk, hand.held)
+                    and not (self.pricing.applied and self.batches.full(hk, in_hand))
                     and not self.admission.trust.paused(hk, now, hand.held)):
                 record = self._record(hk, in_hand)
                 out.append((hk, replace(room, jobs=room.jobs if now - room.at <= CALLS_S else 0, idle=not hand.leased,
@@ -765,18 +857,19 @@ class BaseMarket:
         return out
 
     def _awaits(self, job, rooms: deque[tuple[str, Room]], *, waited_s: float = 0.0, miner: str | None = None,
-                than: float = 0.0) -> bool:
-        """A client job queued for ``waited_s`` waits for one of ``rooms`` that should have room for it in time: until
+                than: float = 0.0) -> str | None:
+        """A client job queued for ``waited_s`` waits for one of ``rooms`` that should have room for it in time (the
+        hotkey): until
         ``KEPT_S``, or ``KEPT_SHARE`` of its lease if that is longer (``BACK_SHARE`` for a job that came back). Not for
         the ``miner`` that asks, nor for one with no more to spare ``than`` it."""
         share = BACK_SHARE if job.let_go else KEPT_SHARE
-        left = max(KEPT_S, share * self.board.lease_seconds(job)) - waited_s
+        left, need = max(KEPT_S, share * self.board.lease_seconds(job)) - waited_s, self.board.need(job)
         for _ in range(len(rooms) if left > 0 else 0):
             hk, room = rooms[0]
-            if hk != miner and hk not in job.refused_by and room.take(job, left, than):
-                return True                 # it stays the first: it may well take the next one too
+            if hk != miner and hk not in job.refused_by and room.take(job, need, left, than):
+                return hk                   # it stays the first: it may well take the next one too
             rooms.rotate(-1)
-        return False
+        return None
 
     def _in_doubt(self) -> tuple[dict[str, tuple[int, Any]], deque[tuple[str, Room]]]:
         """The places that miners in doubt leave in each order's window, one for each of its jobs in their hands, and
@@ -944,6 +1037,8 @@ class BaseMarket:
     def on_delivered(self, job, result) -> None:
         now = self.clock()
         counts = [len(seq["tokens"]) for seq in result.sequences]
+        self.batches.delivered(result.miner, job.leased_at, counts)
+        self.lengths.delivered(job, counts)
         units = None
         if self.factors is not None:
             n = len(job.prompt_tokens)
@@ -1262,12 +1357,12 @@ class BaseMarket:
         places = window + beside - len(held)
         jobs = source.pending_jobs(max(0, places))
         if doubt is not None:
-            for j in sorted((j for j in mine if j.leased_by is None), key=_need):     # they take their room first
+            for j in sorted((j for j in mine if j.leased_by is None), key=self.board.need):     # they take their room first
                 if not self._awaits(j, rooms) and not j.refused_by:
                     break                             # no room for the next ones either, as big or bigger
             more, like = doubt
             like, free = replace(like, refused_by=set(), let_go=[], units=0.0), deque((h, replace(r)) for h, r in rooms)
-            room = sum(takewhile(bool, (self._awaits(like, free) for _ in range(places + min(window, more)))))
+            room = sum(1 for _ in takewhile(bool, (self._awaits(like, free) for _ in range(places + min(window, more)))))
             jobs += source.pending_jobs(max(0, room - len(jobs)))
             for _ in jobs:
                 self._awaits(like, rooms)
