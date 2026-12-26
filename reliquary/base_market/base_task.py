@@ -7,8 +7,8 @@
   shard, served by one of the two (the order control refuses ``base_market`` entries): no shard is generated twice.
 * **Generation:** the market's own base, the plan's sampling (Qwen4's own generation config: temperature 1.0,
   top-k 20, top-p 0.95, thinking on), a forced draw per (shard, prompt) like any market order.
-* **Class:** ``background``: the scheduler gives it only the space client jobs leave (at most a quarter of a
-  miner's free tokens while a client job waits); it is no committed work (``BaseMarket.paces``).
+* **Class:** ``background``: only the space client jobs leave: a call that has a client job the miner may take
+  gives it none (``JobBoard.lease``); it is no committed work (``BaseMarket.paces``).
 * **Audit:** the market's coordinator at the entry's ``audit_q`` (0.02), after the market's probation.
 * **Pay:** nothing at the miner's offer: each sequence is recorded in output tokens at no price, and the order's
   settler is the base one (cap 0: the archive pays nothing itself and lists ``tokens_by_hotkey``), which the

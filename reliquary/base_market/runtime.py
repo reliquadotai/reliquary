@@ -34,13 +34,13 @@ from typing import Any
 
 from reliquary.base_market.admission import Admission
 from reliquary.base_market.continuations import Continuations
-from reliquary.base_market.batch import MARGIN, HoldCap, Lengths
+from reliquary.base_market.batch import MARGIN, HoldCap, Lengths, rise
 from reliquary.base_market.pay import lease_terms, usd_to_share
 from reliquary.base_market.schedule import OrderPace, Scheduler, floors
 from reliquary.base_market.share import BASE_WAIT_S, CLIENT_WAIT_S, Other, Share
 from reliquary.base_market.trust import LATE_S, LATE_SHARE, PAUSE_S, TrustRamp
 from reliquary.base_market.work import input_to_compute, job_units
-from reliquary.tinker_market.jobs import MINER_SILENT_S, JobBoard, JobError
+from reliquary.tinker_market.jobs import MINER_SILENT_S, PREFILL_FLOOR_TOK_S, JobBoard, JobError
 from starlette.requests import Request
 
 logger = logging.getLogger(__name__)
@@ -296,17 +296,33 @@ class BaseBoard(JobBoard):
         return out
 
     def _room(self, miner: str, free: int) -> int:
-        """What ``miner``'s engine has room for: the jobs it holds still have to write there most of what they will, so
-        its space (``Lengths.space``) less all of that, and no more than it says is ``free``."""
-        needs = sum(self.need(j) for j in self._jobs.values() if j.leased_by == miner)
-        return max(0, min(free, int(self.market.lengths.space(miner, free, needs)) - needs))
+        """What ``miner``'s engine has room for: what is free there, less what the jobs it holds will still take
+        (``rise``). A job is as far as its miner's speed says since its lease, its prompt in from the start. Free is what
+        the miner says, and no more than its space (``Lengths.space``) less what these jobs have written by then: the
+        ones that wait in the engine's queue do not show in what it says. A job older than it should last counts no
+        more: an engine that lost its jobs, or a second one on the hotkey, waits for them no longer than that; until the
+        miner's first delivery, that is their lease."""
+        now, speed, needs, held = self._clock(), self.market.lengths.speed(miner), 0, []
+        for job in self._jobs.values():
+            if job.leased_by == miner:
+                need, prompt = self.need(job), len(job.prompt_tokens)
+                lasts = prompt / PREFILL_FLOOR_TOK_S + self.writes(job) / speed if speed else self.lease_seconds(job)
+                left = lasts - max(0.0, now - job.leased_at)
+                needs += need
+                if left > 0.0:
+                    held.append((need, prompt + (need - prompt) * min(1.0, 1.0 - left / lasts), left))
+        space = self.market.lengths.space(miner, free, needs) - sum(written for _, written, _ in held)
+        return max(0, int(min(free, space) - rise(held)))
 
     def need(self, job) -> int:
         """Its prompt and what its sequences should write, by what its order's really do (``Lengths``)."""
-        each = job.max_tokens
-        if self.market.batches.enforced:
-            each = min(each, MARGIN * self.market.lengths.tokens(job))
-        return len(job.prompt_tokens) + math.ceil(each * job.num_samples)
+        return len(job.prompt_tokens) + math.ceil(self.writes(job) * job.num_samples)
+
+    def writes(self, job) -> float:
+        """What one of its sequences should write, the margin included."""
+        if not self.market.batches.enforced:
+            return job.max_tokens
+        return min(job.max_tokens, MARGIN * self.market.lengths.tokens(job))
 
     def submit_result(self, miner: str, job_id: str, sequences):
         job = self._jobs.get(job_id)
@@ -403,10 +419,10 @@ class BasePricing:
     def admit_job(self, hotkey: str, job):
         """A client job: ``admit``. A background (base task) job, paid by the fixed share and not at an offer: any
         hotkey, with an offer or not, while its units in flight are under its trust allowance (``shadow`` too);
-        leased at price 0. Neither beyond what its operator may hold (``over_batch``); a client job counts the client
+        leased at price 0. Neither once its operator holds what it may (``over_batch``); a client job counts the client
         jobs held only: the base task never holds one back."""
         background = job.job_class == "background"
-        if (background or self.mode == "on") and self.over_batch(hotkey, job.num_samples, background=background):
+        if (background or self.mode == "on") and self.over_batch(hotkey, background=background):
             return "over_batch"
         if not background:
             return self.admit(hotkey)
@@ -418,13 +434,14 @@ class BasePricing:
             return "not_admitted"
         return Grant(0.0, 0.0)
 
-    def over_batch(self, hotkey: str, more: int = 1, *, background: bool = False) -> bool:
-        """With ``more`` sequences, the hotkeys of ``hotkey``'s operator would hold more than ``HoldCap.limit``."""
+    def over_batch(self, hotkey: str, *, background: bool = False) -> bool:
+        """The hotkeys of ``hotkey``'s operator hold ``HoldCap.limit`` together. Under it, any job is taken, whatever
+        its size: the answer is one for all the jobs of a class (``JobBoard.lease``)."""
         batches = self.market.batches
         if not batches.on:
             return False
         held, limit = self.market.board.sequences_held(batches.operator(hotkey), background=background), batches.limit(hotkey)
-        if held + more <= limit:
+        if held < limit:
             return False
         batches.note_refused(hotkey, held, limit)
         return batches.enforced
@@ -1038,7 +1055,7 @@ class BaseMarket:
         now = self.clock()
         counts = [len(seq["tokens"]) for seq in result.sequences]
         self.batches.delivered(result.miner, job.leased_at, counts)
-        self.lengths.delivered(job, counts)
+        self.lengths.delivered(job, counts, result.miner, now - job.leased_at)
         units = None
         if self.factors is not None:
             n = len(job.prompt_tokens)
