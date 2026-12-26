@@ -414,7 +414,7 @@ class BasePricing:
         if held + more <= limit:
             return False
         batches.note_refused(hotkey, held, limit)
-        return True
+        return batches.mode == "enforce"
 
     def post_usd(self, hotkey: str, usd_per_munits: float) -> str | None:
         why = self.market.admission.post(hotkey, usd_per_munits)
@@ -448,7 +448,7 @@ class BaseMarket:
                  compat_until: float = math.inf, reliability: Callable[[str], float] = lambda hk: 1.0,
                  trust: TrustRamp | None = None, lease_s: float = 60.0, family: Any = _AUTO,
                  registered: Any = None, coldkey_of: Callable[[str], str | None] | None = None,
-                 max_context: int | None = None, batch_multiple: float = MULTIPLE,
+                 max_context: int | None = None, batch_multiple: float = MULTIPLE, batch_limit: str = "enforce",
                  clock: Callable[[], float] = time.time) -> None:
         from reliquary.moe.routing import routing_shape
         from reliquary.tinker_market.ledger import TinkerLedger
@@ -485,7 +485,8 @@ class BaseMarket:
         self.admission = Admission(ceiling_usd=ceiling_usd, reliability=reliability, trust=trust or TrustRamp(),
                                    coldkey_of=coldkey_of, clock=clock)
         self.admission.probation_open = lambda: self._audit_demand()["probation_open"]
-        self.batches = BatchCap(clock=clock, coldkey_of=self.admission.coldkey_of, multiple=batch_multiple)
+        self.batches = BatchCap(clock=clock, coldkey_of=self.admission.coldkey_of, multiple=batch_multiple,
+                                mode=batch_limit)
         self._lease_remaining: dict[str, tuple[object, float, float]] = {}     # order -> source, read at, units
         self.scheduler = Scheduler(self._lease_paces, clock=clock, silent=self._miner_silent)
         self.continuations = Continuations(clock=clock)     # the gateway's delivered sequences (prefix continuation)

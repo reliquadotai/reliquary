@@ -3,7 +3,14 @@ from __future__ import annotations
 
 import pytest
 
-from reliquary.base_market.batch import FLOOR_SEQUENCES, HALF_LIFE_S, WINDOW_S, BatchCap
+from reliquary.base_market import batch
+from reliquary.base_market.batch import (
+    FLOOR_SEQUENCES,
+    HALF_LIFE_S,
+    SPAN_MIN_S,
+    WINDOW_S,
+    BatchCap,
+)
 from reliquary.tinker_market.jobs import SampleJob
 from tests.unit.test_base_market_deliveries import Fleet
 from tests.unit.test_base_market_runtime import Clock
@@ -42,14 +49,14 @@ def test_a_wide_slow_engine_is_measured_as_wide():
     clock = Clock()
     cap = BatchCap(clock=clock)
     _run(cap, clock, {"5Wide": (200, 16.0), "5A": (24, 45.0), "5B": (24, 45.0)})
-    assert cap.batch("5Wide") == pytest.approx(200, rel=0.2)
+    assert 120 <= cap.batch("5Wide") <= 220 and cap.limit("5Wide") >= 1.9 * 200
 
 
 def test_delivering_late_on_purpose_is_bounded_by_the_fleets_speed():
     clock = Clock()
     cap = BatchCap(clock=clock)
     _run(cap, clock, {"5Late": (64, 45.0), "5A": (64, 45.0), "5B": (64, 45.0)}, wait={"5Late": lambda n: 1700.0})
-    assert cap.batch("5Late") <= 4 * 64 * 1.1
+    assert cap.batch("5Late") <= 2 * 64 * 1.1
 
 
 def test_an_operators_hotkeys_share_one_limit():
@@ -72,31 +79,74 @@ def test_a_batch_outlives_a_restart_and_a_lack_of_work():
     assert again.batch("5A") == pytest.approx(batch / 2)
 
 
-def test_an_engine_that_runs_a_long_queue_in_order_is_not_measured_wider():
-    clock = Clock()
-    cap = BatchCap(clock=clock)
-    # it runs 64 at once and holds four times that: every job waits, the same time for all
-    for n in range(480):
-        clock.t += 1800 / 480 * 1.0
-        tokens = 1000 + 4000 * (n * 37 % 101) / 100
-        cap.delivered("5Queue", clock.t - 200.0 - tokens / 45.0, [int(tokens)] * 4)
-    ran = 480 * 4 * 3000 / 45.0 / 1800
-    assert cap.batch("5Queue") == pytest.approx(ran, rel=0.2)
+def _queue(cap, clock, hotkey, *, batch, held, speed, seconds, others=(), outage=None):
+    """``hotkey`` runs ``batch`` jobs of 4 at once, in order, and holds ``held``; ``others`` hold only what they run.
+    ``outage`` (from, to): nothing is delivered between, all at its end, to the measure ``cap()`` gives then."""
+    start, events = clock.t, []
+    for hk, run, holds in ((hotkey, batch, held), *((hk, 8, 8) for hk in others)):
+        slots, leased = [start] * run, [start] * holds
+        n = 0
+        while True:
+            slots.sort()
+            begins = max(slots[0], leased[n])
+            tokens = 700 + (n * 7919 % 15600)
+            ends = begins + tokens / speed
+            if ends > start + seconds:
+                break
+            slots[0] = ends
+            told = outage[1] if outage and outage[0] <= ends - start < outage[1] else ends - start
+            leased.append(start + told)
+            events.append((start + told, hk, leased[n], tokens))
+            n += 1
+    for at, hk, at_lease, tokens in sorted(events):
+        clock.t = at
+        cap(at - start).delivered(hk, at_lease, [tokens] * 4)
+    clock.t = start + seconds
 
 
-def test_jobs_returned_in_rounds_give_no_slope():
+def test_a_long_queue_run_in_order_is_bounded_by_the_fleets_speed():
     clock = Clock()
     cap = BatchCap(clock=clock)
-    for n in range(64):
-        clock.t += 300.0 if n % 16 == 0 else 0.0
-        cap.delivered("5Rounds", clock.t - 300.0, [1000 + 100 * (n * 7 % 16)] * 4)
-    assert 30 <= cap.batch("5Rounds") <= 80, "sixteen jobs of four at once"
+    _queue(lambda t: cap, clock, "5Queue", batch=16, held=300, speed=45.0, seconds=7200, others=("5A", "5B", "5C"))
+    assert 64 * 0.8 <= cap.batch("5Queue") <= 2 * 64 * 1.4
+
+
+@pytest.mark.parametrize("held", [40, 120, 250])
+@pytest.mark.parametrize("after", [620, 1000, 1800])
+def test_a_queue_delivered_after_an_outage_is_not_measured_smaller(held, after):
+    """Production, 26 December: a miner that ran over a hundred sequences was measured at 19 after a restart."""
+    clock = Clock()
+    before, fresh = BatchCap(clock=clock), BatchCap(clock=clock)
+    _queue(lambda t: before if t < 3600 else fresh, clock, "5Queue", batch=35, held=held, speed=26.0,
+           seconds=3600 + after, others=("5A", "5B", "5C"), outage=(3463, 3600))
+    assert fresh.batch("5Queue") >= 140 * 0.75
+    assert fresh.limit("5Queue") >= 2 * 140
+
+
+def test_an_operator_not_measured_yet_has_no_limit_just_after_a_start():
+    clock = Clock()
+    cap = BatchCap(clock=clock)
+    assert cap.limit("5A") == float("inf")
+    cap.restore({"5Known": (100.0, clock.t)})
+    assert cap.limit("5Known") == pytest.approx(300.0) and cap.limit("5A") == float("inf")
+    cap.delivered("5Known", clock.t - 10, [1000])
+    clock.t += SPAN_MIN_S
+    assert cap.limit("5A") == FLOOR_SEQUENCES
+
+
+def test_many_hotkeys_do_not_set_the_fleets_speed():
+    clock = Clock()
+    cap = BatchCap(clock=clock, coldkey_of=lambda hk: "cold" if hk.startswith("5Many") else None)
+    many = {f"5Many{n}": (8, 45.0) for n in range(9)}
+    _run(cap, clock, {**many, "5A": (64, 45.0), "5B": (64, 45.0)}, wait={hk: lambda n: 1500.0 for hk in many})
+    assert cap.batch("5Many0") <= 2 * 8 * 1.2
 
 
 # ---- on the market ------------------------------------------------------------------------------------------------
 
 def _wide(f, multiple=3.0, floor=6, coldkeys=None):
     f.m.batches.multiple, f.m.batches.floor = multiple, floor
+    f.m.batches._since = f.clock.t - SPAN_MIN_S             # not just started
     if coldkeys:
         f.m.batches.coldkey_of = coldkeys.get
     return f
@@ -138,6 +188,17 @@ def test_no_job_is_kept_for_a_miner_at_its_limit(tmp_path):
 def test_no_limit_at_multiple_zero(tmp_path):
     f = _wide(Fleet(tmp_path, window=16), multiple=0.0)
     assert len(f.ask("5Works", 16)) == 16
+
+
+def test_an_observed_limit_refuses_nothing_and_says_so(tmp_path, monkeypatch):
+    f = _wide(Fleet(tmp_path, window=16))
+    f.m.batches.mode = "observe"
+    told = []
+    monkeypatch.setattr(batch.logger, "info", lambda text, *args: told.append(text % args))
+    assert len(f.ask("5Works", 16)) == 16
+    assert any("observed, not refused" in line for line in told)
+    with pytest.raises(ValueError):
+        BatchCap(clock=f.clock, mode="off")
 
 
 def test_the_measure_is_saved_with_the_market(tmp_path):

@@ -12,6 +12,7 @@ a base that is not listed. Eval and batch orders on a base market, with uploaded
 | `RELIQUARY_BASE_MARKETS` | comma list of base model ids served by a per-base market, e.g. `Qwen/Qwen4-35B-A3B` |
 | `RELIQUARY_BASE_MARKET_PAY` | `shadow` (default) or `on` |
 | `RELIQUARY_BASE_MARKET_BATCH_MULTIPLE` | an operator holds at most this many times the sequences it runs at once: `3` (default), `0` for no limit |
+| `RELIQUARY_BASE_MARKET_BATCH_LIMIT` | `enforce` (default), or `observe`: what each operator runs is measured and logged every 10 min (`batches (observe)`), no job is refused |
 | `RELIQUARY_BASE_MARKET_CEILING_USD` | ceiling in USD per million work units; unset: the lowest `max_price_usd_per_mtoken` of the base's orders |
 | `RELIQUARY_ROUTING_STRIKES` | `enforce` (default), or `observe`: routing window failures are logged and counted (`routing_strikes_observed`), not struck |
 | `RELIQUARY_BASE_MARKET_COMPAT_UNTIL` | epoch seconds; before it all miners are served alike, at the ceiling without a USD offer; from it, a question of an evaluation or a batch is kept 5 s for the cheapest offers with verified work |
