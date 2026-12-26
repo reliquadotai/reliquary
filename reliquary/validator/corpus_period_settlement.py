@@ -211,6 +211,12 @@ class CorpusPeriodSettler:
         return ((self._outstanding is not None or self._pay_as_bid) and self._max_price is not None
                 and self._collector_from is not None and period >= self._collector_from)
 
+    def _paid_as_bid(self, period: int, batch: list[Mapping]) -> bool:
+        """``pays_as_bid``, and for a market's order only with work that carries a price: what was delivered while the
+        market did not pay carries none, and alone it stays under the cap."""
+        return self.pays_as_bid(period) and (not self._pay_as_bid or any(
+            v.get("lease_price") is not None for v in batch if v.get("passed")))
+
     def set_cap(self, cap: float) -> None:
         self._cap = float(cap)
 
@@ -592,7 +598,7 @@ class CorpusPeriodSettler:
             elif input_price is None:
                 # The whole period never pays past min(cap, price x its tokens),
                 # whatever was paid for it earlier; a contract on the collector rail, past price x its tokens only.
-                budget = (self._max_price * (earlier + new_tokens) if self.pays_as_bid(period)
+                budget = (self._max_price * (earlier + new_tokens) if self._paid_as_bid(period, batch)
                           else cp.period_budget(self._cap, self._max_price, earlier + new_tokens))
                 pool = max(0.0, budget - already)
             else:
@@ -605,7 +611,7 @@ class CorpusPeriodSettler:
                 earlier_value = (state.get("period_value") or {}).get(str(period))
                 earlier_value = (float(earlier_value) if earlier_value is not None
                                  else self._max_price * earlier)
-                budget = (earlier_value + new_value if self.pays_as_bid(period)
+                budget = (earlier_value + new_value if self._paid_as_bid(period, batch)
                           else min(self._cap, earlier_value + new_value))
                 pool = max(0.0, budget - already)
             if pool <= 0 and not self._base:
