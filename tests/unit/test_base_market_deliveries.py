@@ -693,6 +693,20 @@ def test_a_quiet_miner_leaves_a_training_runs_jobs_to_the_others_for_longer(
     assert len(jobs) == 8 and len(f.ask("5Quiet", 8)) == got
 
 
+@pytest.mark.parametrize("waited_s, got", [(240, 0), (260, 8)])       # a quarter of its lease, as for any miner
+def test_a_training_runs_job_that_came_back_is_left_to_the_others_no_longer(tmp_path, waited_s, got):
+    f = Fleet(tmp_path, window=8)
+    _holding(f, 8, 1000)
+    f.wait(501, "5Quiet")
+    _new_jobs(f)
+    jobs = [job for job in f.m.board._jobs.values() if job.leased_by is None]
+    for job in jobs:
+        job.let_go = [("5Slow", f.clock.t - 1000, f.clock.t)]
+    f.wait(waited_s, "5Quiet")
+    f.ended(800)                                          # 5Works should have room for all of them
+    assert _quiet(f) and len(jobs) == 8 and len(f.ask("5Quiet", 8)) == got
+
+
 @pytest.mark.parametrize("ended, got", [(2, 4), (0, 8)])  # two in five minutes: four in the next eleven
 def test_a_quiet_miner_gets_the_training_jobs_that_nobody_else_should_have_room_for(tmp_path, ended, got):
     f = Fleet(tmp_path, window=8)
@@ -954,10 +968,25 @@ def test_a_lease_that_ended_before_the_last_delivery_counts_for_nothing(tmp_path
     _holding(f, 8, 100)
     f.m.board.lease_s = 1000
     longer = f.ask("5Quiet", 1)
-    f.clock.t += 130                                      # no call meanwhile: the market has not seen the others end
+    f.wait(80, "5Quiet")
+    f.clock.t += 25                                       # no call meanwhile: the market has not seen the others end
     f.m.board.submit_result("5Quiet", longer[0], SEQ)
     f.ask("5Quiet", 0)
     assert not f.m._in_hand()["5Quiet"].leased and f.m._ended == {"5Quiet": 0.0}
+
+
+@pytest.mark.parametrize("free_tokens", [1000, None])     # the board does not see the second one go down
+def test_the_leases_that_end_while_a_miner_does_not_call_do_not_make_it_quiet(tmp_path, free_tokens):
+    f = Fleet(tmp_path, window=8)
+    f.deliver("5Quiet", f.ask("5Quiet", 8, free_tokens=free_tokens))
+    f.m.board.lease_s = 1000
+    assert len(f.ask("5Quiet", 8, free_tokens=free_tokens)) == 8
+    f.wait(3600)
+    for job in f.m.board._jobs.values():
+        job.refused_by = set()
+    assert len(f.ask("5Quiet", 8, free_tokens=free_tokens)) == 8
+    f.clock.t += 50
+    assert not _delivers_none(f)
 
 
 def test_the_leases_taken_back_from_a_miner_that_was_down_do_not_make_it_quiet(tmp_path):

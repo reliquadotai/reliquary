@@ -92,8 +92,8 @@ what you let go, and the 500,000 units until your next verified work.
   longest recent wait between two deliveries, and for the time your leases give you to finish four of them. The leases
   that ended since your last delivery count in it, unless your miner had stopped calling. With four jobs or fewer, you
   never are. You are then counted on for nothing until your next delivery: customers' jobs come to you after the
-  others, and a training run's only if no miner counted on should have room for it in the next ten minutes, since the
-  run waits for each of its jobs. The base task goes on coming, and one job of it is enough. If no job of it is there
+  others, and a training run's only if no miner counted on should have room for it in the next ten minutes or so, since
+  the run waits for each of its jobs. One that came back is kept no longer than for anyone. The base task goes on coming, and one job of it is enough. If no job of it is there
   for you (your context is too short for it, for example), you get one customers' job all the same once the leases you
   held have ended, if you have verified work or delivered more than you let go: never a turn of an evaluation's agent,
   nor a later turn of a training run's, nor a job that came back.

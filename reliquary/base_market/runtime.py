@@ -638,9 +638,10 @@ class BaseMarket:
         """What the board may lease ``miner``, in this order: ``_rank``, less the client jobs left for others
         (``_awaits``). Beyond what it can be counted on for, they are left for a while; in a pause, all of those that
         the others should have room for within ``PAUSE_S``. So is a training run's job when the miner is quiet: the run
-        waits for each of them. An episode gives up on a turn that waits too long: one is left no longer in a pause, and
-        one that came back not at all. One job is left for nobody when the miner has no other way to show that its
-        engine works (``_starts``, ``_tries``). The board leases a job, or does not, before it asks for the next."""
+        waits for each of them, and one that came back has waited enough. An episode gives up on a turn that waits too
+        long: one is left no longer in a pause, and one that came back not at all. One job is left for nobody when the
+        miner has no other way to show that its engine works (``_starts``, ``_tries``). The board leases a job, or does
+        not, before it asks for the next."""
         now, in_hand, rooms, too_big, trust = self.clock(), self._in_hand(), None, math.inf, self.admission.trust
         held, record = in_hand[miner].held, self._record(miner, in_hand)
         spare, tries = record - in_hand[miner].units, self._tries(miner, in_hand[miner].leased, free)
@@ -654,7 +655,7 @@ class BaseMarket:
                                              or (record > -math.inf and trust.makes_up(miner, held)))
                 if paused or (j.units > spare - credit and not one_more):
                     rooms = self._rooms(in_hand) if rooms is None else rooms
-                    longer = paused or (miner in self._silent and j.job_class == "pressed")
+                    longer = paused or (miner in self._silent and j.job_class == "pressed" and not j.let_go)
                     waited_s = -PAUSE_S if longer and not j.episode_id else now - _free_since(j)
                     if self._awaits(j, rooms, waited_s=waited_s, miner=miner,
                                     than=-math.inf if paused or record <= credit else spare - credit):
@@ -715,7 +716,11 @@ class BaseMarket:
         return miner in self._silent
 
     def on_lapsed(self, job) -> None:
-        """A lease ran to its end, and its miner went on calling."""
+        """A lease ran to its end. It says nothing of the engine of a miner that had stopped calling: the board knows
+        that only of those that send their free tokens."""
+        room = self.rooms.get(job.leased_by)
+        if room is None or self.clock() - room.at > MINER_SILENT_S:
+            return
         last, _ = self._waits.get(job.leased_by, (self._started, 0.0))
         self._ended[job.leased_by] = self._ended.get(job.leased_by, 0.0) + _lease_passed(job, last, job.lease_expires)
 
