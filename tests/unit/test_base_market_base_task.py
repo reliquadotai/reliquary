@@ -196,7 +196,7 @@ def _offer_first(tmp_path):
     client order's jobs counted after a refill."""
     clock = Clock()
     m = _market(tmp_path, Records(), clock=clock, mode="on", client_prompts=1000)
-    m.batches.multiple = 0.0            # what it runs does not bound it here (test_base_market_batch.py)
+    m.batches.mode = "off"              # what it runs does not bound it here (test_base_market_batch.py)
     m.compat_until = 0.0
     for hotkey, usd in (("5Cheap", 0.10), ("5Dear", 0.40)):
         m.admission.post(hotkey, usd)
@@ -468,7 +468,7 @@ def test_a_trusted_miner_takes_all_the_base_jobs_its_space_fits_and_the_queue_re
 
     miners = [f"5M{i:02d}" for i in range(10)]
     m = _market(tmp_path, Records(), base_prompts=2000, mode="on" if offer else "shadow")
-    m.batches.multiple = 0.0            # what it runs does not bound it here (test_base_market_batch.py)
+    m.batches.mode = "off"              # what it runs does not bound it here (test_base_market_batch.py)
     asyncio.run(m.upkeep_once())
     assert len(m.board._jobs) == BACKGROUND_WINDOW_MIN, "the floor before any miner is seen"
     for hk in miners:
