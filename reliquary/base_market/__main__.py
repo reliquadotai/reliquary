@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import faulthandler
 import gc
 import logging
 import math
@@ -466,6 +467,7 @@ def market_audit(market, *, registry=None, randomness=None):
 
 
 def main(argv=None) -> None:
+    faulthandler.enable()     # a death in native code says in the log where each thread was
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(prog="python -m reliquary.base_market")
     sub = parser.add_subparsers(dest="command", required=True)

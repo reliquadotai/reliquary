@@ -1,6 +1,8 @@
 """The base market's process wiring: which registry entries it serves and its base parameters."""
 from __future__ import annotations
 
+import subprocess
+import sys
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -338,3 +340,18 @@ def test_a_market_makes_the_bill_of_a_retired_order_it_never_ran_final_from_the_
     assert [(p["period"], p["settled"], p["paid_alpha"]) for p in last["periods"]] == [
         (100, True, 72.0), (101, True, 144.0)]
     assert [n for p in last["periods"] for _, n in p["buckets"]["tinker"]] == [1_000_000.0, 2_000_000.0]
+
+
+def test_a_market_that_dies_in_native_code_says_where_its_threads_were():
+    died = subprocess.run([sys.executable, "-c", """
+import os
+from reliquary.base_market import __main__ as market
+
+def serve(args):
+    os.abort()
+
+market.serve = serve
+market.main(["serve", "--model-id", "m", "--revision", "r"])
+"""], capture_output=True, text=True, timeout=120)
+    assert died.returncode < 0
+    assert "Fatal Python error: Aborted" in died.stderr and "in serve" in died.stderr
