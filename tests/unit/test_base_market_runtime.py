@@ -422,7 +422,7 @@ def test_job_id_of_another_orders_delivery_is_refused(tmp_path):
     assert c.post("/rl/trainer/tinker/jobs", json=_job("same"), headers=_gw("o2")).status_code == 400
 
 
-def test_on_mode_pays_as_bid_from_the_next_period_and_keeps_it(tmp_path):
+def test_on_mode_keeps_the_date_an_earlier_version_reads(tmp_path):
     from reliquary.validator import corpus_periods as cp
 
     clock = Clock()

@@ -288,7 +288,8 @@ def test_eval_and_batch_on_an_uploaded_adapter_end_to_end(world, admin, pins, mo
         entry = admin.registry["entries"][task_id]
         assert float(entry.params["cap"]) == admin_service.COLLECTOR_MARKET_CAP and "cap_max" not in entry.params
     for runtime in market.orders.values():                      # pay as bid: the market pays "on"
-        assert runtime.pay.settler._pay_as_bid and runtime.pay.settler._collector_from == market.pay_on_from_period
+        settler, first = runtime.pay.settler, runtime.task.params["payout_rail_from"]
+        assert settler._pay_as_bid and settler._collector_from == first      # the registry's word, not the market's
     orphan = market.make_order(replace(market.orders[EVAL].task, task_id="order-eval-p9", job_id="order-eval-p9"))
     with pytest.raises(ValueError, match="has no manifest"):
         asyncio.run(orphan.source_factory())
