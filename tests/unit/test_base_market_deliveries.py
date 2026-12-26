@@ -1070,8 +1070,34 @@ def test_after_a_restart_a_job_waits_for_the_miners_that_have_not_called_yet(tmp
     f.m = f.market()
     f.ask("5Lost", 0)                                     # the first to call again is the one that let it go
     f.m._spend_unserved("o1")
+    f.clock.t += UNSERVED_SPEND_S - 1
+    f.ask("5Lost", 0)
+    f.m._spend_unserved("o1")
     assert f.m.board.job(job) is not None
     assert f.ask("5Works", 1) == [job]
+
+
+@pytest.mark.parametrize("cut_s", [600.0, 2 * UNSERVED_SPEND_S])
+def test_no_job_is_given_up_while_the_miners_cannot_reach_the_market(tmp_path, cut_s):
+    f = Fleet(tmp_path, window=1)
+    [job] = f.ask("5Lost", 1)
+    f.wait(65)
+    f.wait(UNSERVED_SPEND_S, "5Lost")
+    f.clock.t += cut_s
+    f.m.tick()
+    f.m._spend_unserved("o1")
+    assert f.ask("5Works", 1) == [job]
+
+
+def test_a_job_is_given_up_once_the_last_miner_that_could_take_it_is_gone_for_long(tmp_path):
+    f = Fleet(tmp_path, window=1)
+    [job] = f.ask("5Lost", 1)
+    f.wait(65)
+    for wait_s, there in ((UNSERVED_SPEND_S, True), (1.0, False)):
+        f.clock.t += wait_s
+        f.ask("5Lost", 0)
+        f.m._spend_unserved("o1")
+        assert (f.m.board.job(job) is not None) == there
 
 
 def test_a_job_no_miner_may_take_is_spent_in_the_end_after_a_restart_too(tmp_path):
