@@ -175,6 +175,7 @@ class JobBoard:
         # or passed over
         self.rank = rank
         self._contact: dict[str, float] = {}  # heartbeating miners' last contact
+        self._alive_at: float | None = None   # the last ``note_alive``
         self.routing_shape = routing_shape
         self.commitment_ttl_s = commitment_ttl_s
         self.lease_s = lease_s
@@ -247,7 +248,7 @@ class JobBoard:
         """The market is up at ``now`` (its upkeep). A silence since the last call longer than ``DOWNTIME_GAP_S``
         (a restart, a stall) is ours: the open leases are extended by it and marked free. Returns the gap taken."""
         now = self._clock() if now is None else now
-        last = self._store.last_alive() if self._store is not None else getattr(self, "_alive_at", None)
+        last = self._store.last_alive() if self._store is not None else self._alive_at
         gap = 0.0 if last is None else max(0.0, now - last)
         downtime = None
         if gap > DOWNTIME_GAP_S:
@@ -517,6 +518,8 @@ class JobBoard:
     # ---- upkeep ---------------------------------------------------------------------------------------------
     def sweep(self, now: float | None = None) -> None:
         now = self._clock() if now is None else now
+        if self._alive_at is not None and now - self._alive_at > DOWNTIME_GAP_S:
+            return                                      # back from a stall: ``note_alive`` first extends the leases by it
         for job in [j for j in self._jobs.values() if j.leased_by is not None]:
             seen = self._contact.get(job.leased_by)
             down = seen is not None and now - seen > MINER_SILENT_S and now <= job.lease_expires

@@ -75,7 +75,9 @@ def test_a_short_pause_is_not_a_downtime_and_a_normal_expiry_still_refuses(tmp_p
     board.lease("m1", max_jobs=1)
     clock.t += DOWNTIME_GAP_S / 2
     assert board.note_alive() == 0.0
-    clock.t += 10_000
+    while clock.t <= board._jobs["j1"].lease_expires:   # up until the lease ends
+        clock.t += DOWNTIME_GAP_S / 2
+        assert board.note_alive() == 0.0
     board.sweep()
     assert "m1" in board._jobs["j1"].refused_by
 
