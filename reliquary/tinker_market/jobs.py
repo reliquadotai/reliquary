@@ -370,24 +370,26 @@ class JobBoard:
         free = [j for j in self._jobs.values() if j.leased_by is None and miner not in j.refused_by]
         if max_context is not None:
             free = [j for j in free if len(j.prompt_tokens) + j.max_tokens <= max_context]
-        free = [j for j in free if len(j.images) <= int(max_images or 0)]
+        most_images = int(max_images or 0)
+        free = [j for j in free if len(j.images) <= most_images]
         if self.rank is not None:
             free = self.rank(free, miner, held, free_tokens)
         else:
             free.sort(key=lambda j: (j.adapter is not None and j.adapter.sha256 not in held, j.created))
         room = None if free_tokens is None else int(free_tokens)
-        idle = room is not None and not any(j.leased_by == miner for j in self._jobs.values())
+        held_now = sum(1 for j in self._jobs.values() if j.leased_by == miner)
+        idle = room is not None and not held_now
         out, samples, leased = [], 0, []
         self.refusal = None                       # why the auction gave this call nothing (routes: its answer)
         pricing = self.pricing
-        held_now = self.holdings().get(miner, 0) if pricing is not None else 0
         # A pricing with ``admit_job`` decides per job class (the per-base market's background): a refusal skips that
         # class for the rest of the call, not the call.
         per_job = getattr(pricing, "admit_job", None) if pricing is not None else None
         refused: dict[str, str] = {}
         client = False                            # a client job this miner may take: no background job with it
-        for job in free:
-            if len(out) >= max(0, int(max_jobs)):
+        most = max(0, int(max_jobs))
+        for job in free if most else ():          # none asked for (a full miner's call): nothing to rank
+            if len(out) >= most:
                 break
             if job.job_class == "background":
                 if client:
@@ -398,8 +400,8 @@ class JobBoard:
                     refused[job.job_class] = why
                     continue
                 client = True
+            need = len(job.prompt_tokens) + job.max_tokens * job.num_samples
             if room is not None:
-                need = len(job.prompt_tokens) + job.max_tokens * job.num_samples
                 if need > room and not (idle and not out):     # an idle miner takes a job bigger than its space
                     continue
             elif out and samples + job.num_samples > LEASE_MAX_SAMPLES:
@@ -420,7 +422,7 @@ class JobBoard:
                     break
             samples += job.num_samples
             if room is not None:
-                room = max(0, room - (len(job.prompt_tokens) + job.max_tokens * job.num_samples))
+                room = max(0, room - need)
             default = self.lease_seconds(job)
             seconds = default if pricing is None else pricing.lease_seconds(miner, default, held_now + len(leased))
             job.leased_by, job.leased_at = miner, now
@@ -515,12 +517,12 @@ class JobBoard:
     # ---- upkeep ---------------------------------------------------------------------------------------------
     def sweep(self, now: float | None = None) -> None:
         now = self._clock() if now is None else now
-        for job in list(self._jobs.values()):
-            seen = self._contact.get(job.leased_by) if job.leased_by is not None else None
+        for job in [j for j in self._jobs.values() if j.leased_by is not None]:
+            seen = self._contact.get(job.leased_by)
             down = seen is not None and now - seen > MINER_SILENT_S and now <= job.lease_expires
             if down:
                 job.lease_expires = now                 # its miner is down: the lease ends now
-            if job.leased_by is not None and (down or now > job.lease_expires):
+            if down or now > job.lease_expires:
                 if job.free_expiry:                 # lived through our downtime: not the miner's, not an attempt
                     job.attempts = max(0, job.attempts - 1)
                 else:

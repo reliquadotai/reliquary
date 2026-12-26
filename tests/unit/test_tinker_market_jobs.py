@@ -356,6 +356,17 @@ def test_contact_keeps_a_busy_miner_alive():
     assert board.stats()["leased"] == 1
 
 
+def test_a_full_miners_call_ranks_no_job():
+    board, clock = _board()
+    ranked = []
+    board.rank = lambda free, *a: (ranked.append(j.job_id) or j for j in free)
+    for i in range(3):
+        board.submit(_job(f"j{i}"))
+    assert board.lease("m1", max_jobs=0, free_tokens=50) == [] and ranked == []
+    assert board._contact["m1"] == clock.t, "it is still a sign of life"
+    assert [j["job_id"] for j in board.lease("m1", max_jobs=1, free_tokens=50)] == ["j0"] and ranked
+
+
 def test_old_miner_without_heartbeat_keeps_per_lease_expiry():
     board, clock = _board()
     board.lease_s = 10_000

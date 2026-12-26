@@ -5,11 +5,13 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from operator import attrgetter
 
 from reliquary.tinker_market.jobs import reserved_for
 
 MIN_TIME_LEFT_S = 60.0
 AFFINITY_S = 60.0   # a later turn waits this long for the miner that holds its context
+_CREATED = attrgetter("created")
 
 
 @dataclass
@@ -37,13 +39,20 @@ class Scheduler:
 
     def __call__(self, free: list, miner: str, held_adapters: set[str], free_tokens: float | None) -> list:
         now = self.clock()
-        free = [j for j in free if reserved_for(j, now, self.silent, self.affinity_s) in (None, miner)]
+        client, base = [], []
+        for j in free:
+            if j.job_class == "background":
+                base.append(j)
+            elif j.prev_miner is None or reserved_for(j, now, self.silent, self.affinity_s) in (None, miner):
+                client.append(j)
+        # The base task has no pace, no adapter and no later turns: its jobs go by age, however many are queued.
+        base.sort(key=_CREATED)
+        if not client:
+            return base
         orders = self.orders_view()
         floor = floors(orders, now)
 
         def klass(j) -> int:
-            if j.job_class == "background":
-                return 2
             if j.job_class == "pressed" or now - j.created > self.starve_s:
                 return 0
             return 1
@@ -62,4 +71,5 @@ class Scheduler:
             return 0 if warm else 1
 
         # Client jobs first; ``JobBoard.lease`` gives no background job in a call that has a client job to give.
-        return sorted(free, key=lambda j: (klass(j), pace(j), local(j), j.created))
+        client.sort(key=lambda j: (klass(j), pace(j), local(j), j.created))
+        return client + base
