@@ -35,8 +35,8 @@ CEILING_ENV, PAY_ENV, COMPAT_ENV = ("RELIQUARY_BASE_MARKET_CEILING_USD", "RELIQU
                                     "RELIQUARY_BASE_MARKET_COMPAT_UNTIL")
 TRUST_ENV = "RELIQUARY_BASE_MARKET_TRUST_START"     # units in flight a new (hotkey, base) starts with
 CONTEXT_ENV = "RELIQUARY_BASE_MARKET_MAX_CONTEXT"
-# Python's own event loop. uvloop up to 0.23 may close a connection given up while it opens twice
-# (MagicStack/uvloop#738, #785): the second time, its number may belong to another connection.
+# Python's own event loop: uvloop up to 0.23 may close twice a connection given up, or reset by the other side, while
+# it opens (MagicStack/uvloop#738, #785). By the second time, its number may belong to another connection.
 LOOP = "asyncio"
 STORE_CONNECTIONS = 128     # to the bucket, for every order together (an order's flush writes 16 records at once)
 
