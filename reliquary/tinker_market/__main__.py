@@ -165,7 +165,6 @@ def unmute_logs() -> None:
         if isinstance(logger, logging.Logger) and (name == "reliquary" or name.startswith("reliquary.")):
             logger.setLevel(logging.NOTSET)
     logging.getLogger("reliquary").setLevel(logging.INFO)
-    logging.getLogger("asyncio").setLevel(logging.ERROR)       # the loop's own: no file left, a task that failed
 
 
 def routing_strike_mode() -> str:

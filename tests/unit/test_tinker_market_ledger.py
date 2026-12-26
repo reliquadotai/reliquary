@@ -206,12 +206,10 @@ def test_a_retired_order_settles_its_late_periods_at_the_cap_it_ran_under():
     assert settle_cap(replace(task, active=False, params={})) == 0.0
 
 
-@pytest.mark.parametrize("name", ["reliquary.tinker_market.probe", "asyncio"])
-def test_market_errors_survive_bittensor_muting_every_logger(caplog, monkeypatch, name):
+def test_market_errors_survive_bittensor_muting_every_logger(caplog):
     import logging
 
-    logger = logging.getLogger(name)
-    monkeypatch.setattr(logger, "level", logger.level)      # put back after the test
+    logger = logging.getLogger("reliquary.tinker_market.probe")
     logger.setLevel(logging.CRITICAL)                       # what bittensor's enable_default does on load
     unmute_logs()
     with caplog.at_level(logging.INFO):
