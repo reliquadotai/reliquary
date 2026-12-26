@@ -88,7 +88,7 @@ class Share:
         background, held = job.job_class == "background", self.held.get(other.operator, 0)
         if (len(job.prompt_tokens) + job.max_tokens > other.context or len(job.images) > other.images
                 or (need > other.tokens and not other.idle) or (first_only and not other.first)
-                or held + job.num_samples > self.may[other.operator]
+                or held >= self.may[other.operator]
                 or (other.units <= 0 if background else job.units > other.client_units)):
             return False
         self._give(other, job, need)

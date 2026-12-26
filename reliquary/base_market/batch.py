@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 import math
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +66,10 @@ class HoldCap:
         now = self.clock()
         if self._since is None:
             self._since = now
-        self._jobs.setdefault(hotkey, deque()).append((now, leased_at, len(counts), sum(counts), max(counts)))
+        jobs = self._jobs.setdefault(hotkey, deque())
+        jobs.append((now, leased_at, len(counts), sum(counts), max(counts)))
+        while now - jobs[0][0] > WINDOW_S:                     # here too: nothing reads the measure when it is off
+            jobs.popleft()
 
     # ---- the measure -----------------------------------------------------------------------------------------
     def _measure(self) -> None:
@@ -159,24 +162,43 @@ class HoldCap:
         self._restored = set(self._may)
 
 
+def rise(held: Iterable[tuple[float, float, float]]) -> float:
+    """How much more of an engine's space the jobs in hand will take at the most, from now on. Of each: the tokens it
+    should come to, those it has written, and the seconds it still takes. All write on at once, and one that ends gives
+    its space back: jobs leased together all come to their full length, those of an engine at work make room for one
+    another."""
+    held = sorted((job for job in held if job[2] > 0.0), key=lambda job: job[2])
+    growing, given_back, most = sum((tokens - written) / left for tokens, written, left in held), 0.0, 0.0
+    for tokens, written, left in held:
+        most = max(most, growing * left - given_back)
+        growing, given_back = growing - (tokens - written) / left, given_back + written
+    return most
+
+
 class Lengths:
-    """The mean tokens of a delivered sequence, per order, and for the base task's orders together. A job may write up
-    to its ``max_tokens``; counted for that much, an engine looked full with a third of its space in use."""
+    """The mean tokens of a delivered sequence, per order, and for the base task's orders together, and the speed each
+    miner writes one at. A job may write up to its ``max_tokens``; counted for that much, an engine looked full with a
+    third of its space in use."""
 
     def __init__(self) -> None:
         self._of: dict[str, list[float]] = {}                  # order -> tokens, sequences (both fade), sequences seen
         self._space: dict[str, float] = {}                     # hotkey -> its engine's space in tokens
+        self._speed: dict[str, list[float]] = {}               # hotkey -> its mean tokens, seconds (both fade)
 
     @staticmethod
     def _key(job) -> str:
         return "" if job.job_class == "background" else job.order_id
 
-    def delivered(self, job, counts: list[int]) -> None:
+    def delivered(self, job, counts: list[int], hotkey: str, seconds: float) -> None:
+        """``job``, ``counts`` tokens per sequence, delivered by ``hotkey`` ``seconds`` after its lease."""
         book = self._of.pop(self._key(job), [0.0, 0.0, 0.0])
         left = 0.5 ** (len(counts) / RECENT_SEQUENCES)
         self._of[self._key(job)] = [book[0] * left + sum(counts), book[1] * left + len(counts), book[2] + len(counts)]
-        while len(self._of) > ORDERS_MAX:
-            del self._of[next(iter(self._of))]
+        tokens, took = self._speed.pop(hotkey, [0.0, 0.0])
+        self._speed[hotkey] = [tokens * left + sum(counts) / len(counts), took * left + max(0.0, seconds)]
+        for book in (self._of, self._speed):
+            while len(book) > ORDERS_MAX:
+                del book[next(iter(book))]
 
     def tokens(self, job) -> float:
         """What one sequence of ``job`` should write: its ``max_tokens`` until enough of its order is delivered."""
@@ -184,14 +206,21 @@ class Lengths:
         return min(job.max_tokens, tokens / sequences) if seen >= KNOWN_SEQUENCES else job.max_tokens
 
     def space(self, hotkey: str, free: float, needs: float) -> float:
-        """The space of ``hotkey``'s engine: the most it ever said was ``free``. At its first call it may be at work: the
-        ``needs`` of the jobs it holds are in it too."""
+        """The space of ``hotkey``'s engine: the most it ever said was ``free``. At its first call it may be at work:
+        the ``needs`` of the jobs it holds are in it too."""
         self._space[hotkey] = max(free, self._space.get(hotkey, free + needs))
         return self._space[hotkey]
 
+    def speed(self, hotkey: str) -> float | None:
+        """The mean tokens of a sequence over the seconds of its job, all that ``hotkey`` delivers: its wait for the
+        engine and the longest of the job are in it. None before its first delivery."""
+        tokens, took = self._speed.get(hotkey, (0.0, 0.0))
+        return tokens / took if tokens and took else None
+
     def snapshot(self) -> dict:
-        return {"of": dict(self._of), "space": dict(self._space)}
+        return {"of": dict(self._of), "space": dict(self._space), "speed": dict(self._speed)}
 
     def restore(self, d: Mapping) -> None:
         self._of = {str(k): [float(x) for x in v] for k, v in (d.get("of") or {}).items()}
         self._space = {str(k): float(v) for k, v in (d.get("space") or {}).items()}
+        self._speed = {str(k): [float(x) for x in v] for k, v in (d.get("speed") or {}).items()}

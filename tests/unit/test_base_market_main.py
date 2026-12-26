@@ -61,6 +61,13 @@ def test_base_params_trust_start_from_env():
     assert base_params(t, {"RELIQUARY_BASE_MARKET_TRUST_START": "1e6"})["trust_start"] == 1e6
 
 
+def test_base_params_batch_limit_is_on_unless_the_env_says_otherwise():
+    t = base_tasks({"order-tinker-a": _entry("order-tinker-a", usd=0.4)}, "Qwen/Qwen4-35B-A3B", "c93e")
+    assert base_params(t, {})["batch_limit"] == "enforce"
+    assert base_params(t, {"RELIQUARY_BASE_MARKET_BATCH_LIMIT": ""})["batch_limit"] == "enforce"
+    assert base_params(t, {"RELIQUARY_BASE_MARKET_BATCH_LIMIT": " Observe "})["batch_limit"] == "observe"
+
+
 def test_base_tasks_takes_its_market_orders(monkeypatch):
     from reliquary.shared.task_registry import MECHANISM_CORPUS_GENERATION, SETTLEMENT_PERIOD_EMA, TaskEntry
     from reliquary.validator import rl_supervisor

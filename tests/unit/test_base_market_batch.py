@@ -6,12 +6,13 @@ from types import SimpleNamespace
 import pytest
 
 from reliquary.base_market import batch as batch_module
-from reliquary.base_market.batch import FLOOR_SEQUENCES, HALF_LIFE_S, KNOWN_SEQUENCES, SPAN_MIN_S, START_SEQUENCES, HoldCap, Lengths
-from reliquary.base_market.runtime import CALLS_S, KEPT_S
+from reliquary.base_market.batch import (AHEAD_S, FLOOR_SEQUENCES, HALF_LIFE_S, KNOWN_SEQUENCES, SPAN_MIN_S,
+                                         START_SEQUENCES, WINDOW_S, HoldCap, Lengths, rise)
+from reliquary.base_market.runtime import CALLS_S, KEPT_S, BaseMarket
 from reliquary.base_market.share import BASE_WAIT_S, CLIENT_WAIT_S
 from reliquary.tinker_market.jobs import SampleJob
 from tests.unit.test_base_market_deliveries import Fleet
-from tests.unit.test_base_market_runtime import Clock
+from tests.unit.test_base_market_runtime import MODEL, REV, Clock
 
 
 def _run(cap, clock, engines, seconds=3600.0):
@@ -85,6 +86,17 @@ def test_what_was_delivered_before_a_restart_makes_nobody_smaller():
     assert fresh.limit("5A") >= 4 * 60
 
 
+def test_the_time_before_the_first_delivery_known_does_not_count():
+    clock = Clock()
+    cap = HoldCap(clock=clock, floor=0)
+    leased_at, start = clock.t - 1000.0, clock.t
+    for n in range(60):
+        clock.t = start + 10.0 * n
+        cap.delivered("5A", leased_at, [1500] * 4)
+    clock.t = start + 600.0
+    assert cap.measured("5A") == pytest.approx(240 / 600.0 * (AHEAD_S + 100.0))
+
+
 def test_an_operator_not_measured_yet_is_not_held_small_just_after_a_start():
     clock = Clock()
     cap = HoldCap(clock=clock)
@@ -102,11 +114,15 @@ def _of(order, max_tokens=16384, job_class="elastic"):
     return SimpleNamespace(order_id=order, max_tokens=max_tokens, job_class=job_class)
 
 
+def _wrote(lengths, order, counts, hotkey="5Else", seconds=60.0, **kw):
+    lengths.delivered(_of(order, **kw), counts, hotkey, seconds)
+
+
 def test_a_job_counts_for_what_its_order_really_writes_once_known():
     lengths = Lengths()
     for n in range(KNOWN_SEQUENCES // 4):
         assert lengths.tokens(_of("o1")) == 16384, n
-        lengths.delivered(_of("o1"), [1000, 2000, 3000, 6000])
+        _wrote(lengths, "o1", [1000, 2000, 3000, 6000])
     assert lengths.tokens(_of("o1")) == pytest.approx(3000)
     assert lengths.tokens(_of("o1", max_tokens=500)) == 500
     assert lengths.tokens(_of("o2")) == 16384, "each order its own"
@@ -114,13 +130,19 @@ def test_a_job_counts_for_what_its_order_really_writes_once_known():
     again.restore(lengths.snapshot())
     assert again.tokens(_of("o1")) == pytest.approx(3000)
     for _ in range(1000):
-        lengths.delivered(_of("o1"), [9000] * 4)
+        _wrote(lengths, "o1", [9000] * 4)
     assert lengths.tokens(_of("o1")) == pytest.approx(9000, rel=0.01), "it follows"
+
+
+def test_a_miners_speed_is_what_its_jobs_really_last():
+    lengths = Lengths()
+    _wrote(lengths, "o1", [100, 100, 100, 1700], hotkey="5A", seconds=50.0)
+    assert lengths.speed("5A") == 10.0, "a job of 500 tokens a sequence lasts 50 s, its longest in it"
 
 
 def test_the_base_tasks_orders_are_one():
     lengths = Lengths()
-    lengths.delivered(_of("shard1", job_class="background"), [4000] * KNOWN_SEQUENCES)
+    _wrote(lengths, "shard1", [4000] * KNOWN_SEQUENCES, job_class="background")
     assert lengths.tokens(_of("shard2", job_class="background")) == 4000
 
 
@@ -294,7 +316,7 @@ def test_the_lowest_offer_comes_before_the_least_in_hand(tmp_path):
 
 def test_a_miners_space_holds_jobs_of_their_real_length(tmp_path):
     f = _only_ours(tmp_path, floor=1000)
-    f.m.lengths.delivered(_of("", job_class="background"), [1] * KNOWN_SEQUENCES)
+    _wrote(f.m.lengths, "", [1] * KNOWN_SEQUENCES, job_class="background")
     _base(f, 20, samples=4)
     room = {"free_tokens": 60}                     # 18 tokens a job at most, 7 really, the margin included
     assert len(f.ask("5A", 20, **room)) == 8
@@ -302,22 +324,204 @@ def test_a_miners_space_holds_jobs_of_their_real_length(tmp_path):
     assert len(f.ask("5B", 20, **room)) == 3
 
 
+# ---- the room an engine has left ----------------------------------------------------------------------------------
+
+def test_jobs_leased_together_take_their_full_length_and_those_at_work_make_room_for_one_another():
+    assert rise([(100.0, 0.0, 60.0)] * 5) == pytest.approx(500.0), "just leased: none ends before the others are done"
+    assert rise([(100.0, 50.0, 30.0)] * 5) == pytest.approx(250.0)
+    at_work = [(100.0, 100.0 * n / 50, 60.0 * (1 - n / 50)) for n in range(50)]
+    assert rise(at_work) < 0.05 * sum(tokens for tokens, *_ in at_work)
+    assert rise([(100.0, 100.0, 0.0)] * 5) == 0.0 == rise([]), "as long as it should be: what is free shows it"
+    assert rise([(100.0, 90.0, 6.0), (100.0, 0.0, 60.0)]) == pytest.approx(20.0), "the first gives its 90 back"
+
+
+ROOM, LASTS_S = 462, 69.0       # what a job of ``_known`` takes, the margin included, and how long
+
+
+def _known(tmp_path):
+    """Jobs of 4 sequences of 100 tokens that may write 16,384: 5A ends one in a minute, and its lease is for 35."""
+    f = _only_ours(tmp_path, floor=1000)
+    f.m.admission.trust.start_units = 1e12
+    _wrote(f.m.lengths, "", [100] * KNOWN_SEQUENCES, hotkey="5A", seconds=60.0, job_class="background")
+    _long(f, 60)
+    return f
+
+
+def _long(f, n, first=0):
+    for i in range(first, first + n):
+        f.m.board.submit(SampleJob(f"b{i}", (1, 2), 4, 16384, 1.0, (), None, "ab" * 8), order="o1",
+                         job_class="background")
+
+
+def _ends(f, hotkey, job_id):
+    f.m.board.submit_result(hotkey, job_id, [{"tokens": [1] * 100, "logprobs": [0.0] * 100, "stop_reason": "stop"}] * 4)
+
+
 def test_the_jobs_in_hand_have_their_room_before_they_write(tmp_path):
-    f = _only_ours(tmp_path, floor=1000)
-    f.m.lengths.delivered(_of("", job_class="background"), [1] * KNOWN_SEQUENCES)
-    _base(f, 40, samples=4)                        # 7 tokens each, the margin included
-    assert len(f.ask("5A", 6, free_tokens=60)) == 6
-    assert len(f.ask("5A", 20, free_tokens=55)) == 2, "its engine has written little of them yet"
-    assert f.ask("5A", 20, free_tokens=50) == []
+    f = _known(tmp_path)
+    assert len(f.ask("5A", 6, free_tokens=8 * ROOM)) == 6
+    assert len(f.ask("5A", 20, free_tokens=8 * ROOM)) == 2, "its engine has written nothing of them yet"
+    assert f.ask("5A", 20, free_tokens=8 * ROOM) == []
 
 
-def test_an_engine_first_seen_at_work_is_not_taken_for_a_small_one(tmp_path):
-    f = _only_ours(tmp_path, floor=1000)
-    f.m.lengths.delivered(_of("", job_class="background"), [1] * KNOWN_SEQUENCES)
-    _base(f, 40, samples=4)
-    f.ask("5A", 6, free_tokens=60)
-    f.m.lengths._space.clear()
-    assert len(f.ask("5A", 20, free_tokens=24)) == 3
+def _works(f, engines=1, space=30 * ROOM, told=None):
+    """The tokens in each of 5A's ``engines`` of ``space``, on the mean and at the most, once at work. They say what
+    is free, or always ``told``."""
+    held, used, taken = [{} for _ in range(engines)], [[] for _ in range(engines)], 0
+    for second in range(900):
+        f.clock.t += 1.0
+        for mine, seen in zip(held, used):
+            for job in [job for job, (at, lasts) in mine.items() if f.clock.t - at >= lasts]:
+                del mine[job]
+                _ends(f, "5A", job)
+            _long(f, max(0, 40 - sum(j.leased_by is None for j in f.m.board._jobs.values())), first=10_000 + taken)
+            seen.append(sum(ROOM * (f.clock.t - at) / LASTS_S for at, _ in mine.values()))
+            for job in f.ask("5A", 64, free_tokens=max(0, int(space - seen[-1])) if told is None else told):
+                taken += 1                          # from half to one and a half times as long
+                mine[job] = f.clock.t, LASTS_S * (0.5 + taken * 7 % 11 / 10)
+    return [(sum(seen[300:]) / 600 / space, max(seen) / space) for seen in used]
+
+
+def test_an_engine_at_work_is_kept_full(tmp_path):
+    """Each job in hand counted for its whole length until its delivery, an engine stayed 40 % full."""
+    (mean, most), = _works(_known(tmp_path))
+    assert mean > 0.7 and most < 1.25, "the longest of those leased together at first: its engine starts one over"
+
+
+def test_an_engine_that_always_says_the_same_gets_no_more(tmp_path):
+    (mean, most), = _works(_known(tmp_path), told=30 * ROOM)
+    assert mean < 1.0 and most < 1.25
+
+
+def test_two_engines_on_one_hotkey_both_get_work(tmp_path):
+    works = _works(_known(tmp_path), engines=2)
+    assert all(mean > 0.4 and most < 1.25 for mean, most in works)
+
+
+DOCUMENT = 1000 + 115           # a job of ``_documents``: its prompt, its answer and the margin
+
+
+def _documents(f, n, prompt=1000):
+    for i in range(n):
+        f.m.board.submit(SampleJob(f"d{i}", (1,) * prompt, 1, 16384, 1.0, (), None, "ab" * 8), order="o1",
+                         job_class="background")
+
+
+def test_a_long_prompt_already_in_the_engine_is_not_counted_again(tmp_path):
+    f = _known(tmp_path)
+    f.m.board._jobs.clear()
+    _documents(f, 8)
+    assert len(f.ask("5A", 3, free_tokens=4 * DOCUMENT)) == 3
+    f.clock.t += 5.0
+    assert len(f.ask("5A", 8, free_tokens=4 * DOCUMENT - 3 * 1000)) == 1, "the three prompts are in what is not free"
+    assert f.ask("5A", 8, free_tokens=4 * DOCUMENT - 4 * 1000) == []
+
+
+def test_a_long_prompt_still_to_read_has_its_room(tmp_path):
+    f = _known(tmp_path)
+    f.m.board._jobs.clear()
+    _documents(f, 12)
+    assert len(f.ask("5A", 3, free_tokens=4 * DOCUMENT)) == 3
+    f.clock.t += 5.0
+    assert len(f.ask("5A", 9, free_tokens=4 * DOCUMENT)) == 1, "its engine has read none of the three"
+    f.clock.t += LASTS_S / 2
+    assert f.ask("5A", 9, free_tokens=4 * DOCUMENT) == [], "nor of the four: they wait in its queue"
+
+
+def test_an_engine_that_lost_its_jobs_waits_for_them_no_longer_than_they_should_last(tmp_path):
+    f = _known(tmp_path)
+    lost = f.ask("5A", 20, free_tokens=8 * ROOM)
+    f.clock.t += LASTS_S + 1.0                      # it started again, empty
+    assert len(lost) == 8 == len(f.ask("5A", 20, free_tokens=8 * ROOM))
+    assert all(f.m.board.job(job).leased_by == "5A" for job in lost), "their leases still run"
+
+
+def test_the_time_to_read_a_long_prompt_is_in_what_a_job_lasts(tmp_path):
+    f = _known(tmp_path)
+    f.m.board._jobs.clear()
+    _documents(f, 4, prompt=40_000)
+    assert len(f.ask("5A", 4, free_tokens=2 * 40_115)) == 2
+    f.clock.t += LASTS_S + 10.0
+    assert f.ask("5A", 4, free_tokens=2 * 40_115) == [], "20 seconds more to read them"
+    f.clock.t += 10.0
+    assert len(f.ask("5A", 4, free_tokens=2 * 40_115)) == 2
+
+
+def test_before_its_first_delivery_a_miners_jobs_keep_their_room_for_their_lease(tmp_path):
+    f = _known(tmp_path)
+    f.m.lengths._speed.clear()
+    lost = f.ask("5A", 20, free_tokens=8 * ROOM)
+    f.clock.t += LASTS_S + 1.0
+    assert len(lost) == 8 and f.ask("5A", 20, free_tokens=8 * ROOM) == []
+
+
+def test_the_jobs_in_hand_keep_their_room_when_the_market_starts_again(tmp_path):
+    f = _known(tmp_path)
+    assert len(f.ask("5A", 6, free_tokens=8 * ROOM)) == 6
+    f.m.save()
+    f.m = f.market()
+    f.m.batches.floor, f.m.admission.trust.start_units = 1000, 1e12
+    assert len(f.ask("5A", 20, free_tokens=8 * ROOM)) == 2
+
+
+# ---- jobs of any size ---------------------------------------------------------------------------------------------
+
+def test_under_its_limit_a_miner_takes_a_job_of_any_size_and_those_behind_it(tmp_path):
+    f = _only_ours(tmp_path, floor=10)
+    _base(f, 6)
+    assert len(f.ask("5A", 6)) == 6
+    _base(f, 1, first=100, samples=8)
+    f.clock.t += 1.0
+    _base(f, 3, first=200)
+    assert f.ask("5A", 1) == ["b100"], "the big one first: it waits for no one else"
+    assert f.ask("5A", 8) == [] and f.m.board.refusal == "over_batch"
+    assert sorted(f.ask("5B", 8)) == ["b200", "b201", "b202"]
+
+
+def _holding(tmp_path, **held):
+    """A base market whose miners hold ``held`` sequences of the base task, with room for more."""
+    f = _only_ours(tmp_path, floor=10_000)
+    for i, (hk, n) in enumerate(held.items()):
+        _base(f, n, first=1000 * i)
+        assert len(f.ask(f"5{hk}", n)) == n
+    f.clock.t += 1.0
+    return f
+
+
+def test_a_big_job_goes_to_the_one_that_holds_less_when_it_may_take_it(tmp_path):
+    f = _holding(tmp_path, A=9, B=8)
+    f.m.batches.floor = 10
+    _with_room(f, "5B")
+    _base(f, 1, first=9000, samples=8)
+    assert f.ask("5A", 8) == [] and f.m.board.refusal is None, "left for 5B, that holds 8 of its 10"
+    assert f.ask("5B", 8) == ["b9000"]
+
+
+def test_a_big_job_is_not_left_for_one_at_its_limit(tmp_path):
+    f = _holding(tmp_path, A=20, B=40)
+    f.m.batches.floor, f.m.batches._may["5B"] = 32, (40.0, f.clock.t)
+    _with_room(f, "5B")
+    _base(f, 1, first=9000, samples=8)
+    assert f.ask("5A", 8) == ["b9000"]
+
+
+@pytest.mark.parametrize("mode", ["enforce", "observe", "off"])
+def test_no_more_deliveries_are_kept_than_the_measure_reads(mode):
+    clock = Clock()
+    cap = HoldCap(clock=clock, mode=mode)
+    for _ in range(200):
+        clock.t += 60.0
+        cap.delivered("5A", clock.t - 30.0, [100])
+    assert len(cap._jobs["5A"]) <= WINDOW_S / 60.0 + 1
+
+
+@pytest.mark.parametrize("mode", ["enforce", "observe", "off"])
+def test_the_market_takes_the_setting_and_the_coldkeys_it_is_given(tmp_path, mode):
+    m = BaseMarket(MODEL, REV, state_dir=tmp_path, read_tasks=None, make_order=None, factors=None, vocab_size=100,
+                   ceiling_usd=0.5, usd_per_alpha=1.0, miner_alpha_per_period=100.0, batch_limit=mode,
+                   coldkey_of={"5A": "cold", "5B": "cold"}.get)
+    assert (m.batches.on, m.batches.enforced) == (mode != "off", mode == "enforce")
+    assert m.batches.operator("5A") == m.batches.operator("5B") == "cold" and m.batches.operator("5C") == "5C"
 
 
 @pytest.mark.parametrize("mode", ["observe", "off"])
@@ -345,7 +549,8 @@ def test_the_measures_are_saved_with_the_market(tmp_path):
     f = Fleet(tmp_path)
     f.m.batches._may["5Works"] = 600.0, f.clock.t
     f.m.lengths = Lengths()
-    f.m.lengths.delivered(_of("o1"), [4] * KNOWN_SEQUENCES)
+    _wrote(f.m.lengths, "o1", [4] * KNOWN_SEQUENCES, hotkey="5Works", seconds=2.0)
     f.m.save()
     again = f.market()
     assert again.batches.limit("5Works") == pytest.approx(600.0) and again.lengths.tokens(_of("o1")) == 4
+    assert again.lengths.speed("5Works") == 2.0 and again.lengths.speed("5New") is None
