@@ -34,6 +34,7 @@ from typing import Any
 
 from reliquary.base_market.admission import Admission
 from reliquary.base_market.continuations import Continuations
+from reliquary.base_market.batch import MULTIPLE, BatchCap
 from reliquary.base_market.pay import lease_terms, usd_to_share
 from reliquary.base_market.schedule import OrderPace, Scheduler, floors
 from reliquary.base_market.trust import LATE_S, LATE_SHARE, PAUSE_S, TrustRamp
@@ -326,6 +327,20 @@ class BaseBoard(JobBoard):
                 out[j.leased_by] = out.get(j.leased_by, 0.0) + j.units
         return out
 
+    def sequences_held(self, operator: str, *, background: bool = True) -> int:
+        """Sequences leased by all the hotkeys of ``operator``; ``background`` False: client jobs only."""
+        known: dict[str, bool] = {}
+        held = 0
+        for j in self._jobs.values():
+            hk = j.leased_by
+            if hk is None or (not background and j.job_class == "background"):
+                continue
+            if hk not in known:
+                known[hk] = self.market.batches.operator(hk) == operator
+            if known[hk]:
+                held += j.num_samples
+        return held
+
 
 class BasePricing:
     """The board's pricing hook (``JobBoard.pricing``) backed by ``Admission``. ``shadow``: everyone served at the
@@ -365,8 +380,12 @@ class BasePricing:
     def admit_job(self, hotkey: str, job):
         """A client job: ``admit``. A background (base task) job, paid by the fixed share and not at an offer: any
         hotkey, with an offer or not, while its units in flight are under its trust allowance (``shadow`` too);
-        leased at price 0."""
-        if job.job_class != "background":
+        leased at price 0. Neither beyond what its operator may hold (``over_batch``); a client job counts the client
+        jobs held only: the base task never holds one back."""
+        background = job.job_class == "background"
+        if (background or self.mode == "on") and self.over_batch(hotkey, job.num_samples, background=background):
+            return "over_batch"
+        if not background:
             return self.admit(hotkey)
         from reliquary.tinker_market.pricing import Grant
 
@@ -375,6 +394,17 @@ class BasePricing:
         if held >= m.admission.trust.allowance(hotkey, held):
             return "not_admitted"
         return Grant(0.0, 0.0)
+
+    def over_batch(self, hotkey: str, more: int = 1, *, background: bool = False) -> bool:
+        """With ``more`` sequences, the hotkeys of ``hotkey``'s operator would hold more than ``BatchCap.limit``."""
+        batches = self.market.batches
+        if not batches.on:
+            return False
+        held, limit = self.market.board.sequences_held(batches.operator(hotkey), background=background), batches.limit(hotkey)
+        if held + more <= limit:
+            return False
+        batches.note_refused(hotkey, held, limit)
+        return True
 
     def post_usd(self, hotkey: str, usd_per_munits: float) -> str | None:
         why = self.market.admission.post(hotkey, usd_per_munits)
@@ -408,7 +438,8 @@ class BaseMarket:
                  compat_until: float = math.inf, reliability: Callable[[str], float] = lambda hk: 1.0,
                  trust: TrustRamp | None = None, lease_s: float = 60.0, family: Any = _AUTO,
                  registered: Any = None, coldkey_of: Callable[[str], str | None] | None = None,
-                 max_context: int | None = None, clock: Callable[[], float] = time.time) -> None:
+                 max_context: int | None = None, batch_multiple: float = MULTIPLE,
+                 clock: Callable[[], float] = time.time) -> None:
         from reliquary.moe.routing import routing_shape
         from reliquary.tinker_market.ledger import TinkerLedger
         from reliquary.tinker_market.store import JobStore
@@ -444,6 +475,7 @@ class BaseMarket:
         self.admission = Admission(ceiling_usd=ceiling_usd, reliability=reliability, trust=trust or TrustRamp(),
                                    coldkey_of=coldkey_of, clock=clock)
         self.admission.probation_open = lambda: self._audit_demand()["probation_open"]
+        self.batches = BatchCap(clock=clock, coldkey_of=self.admission.coldkey_of, multiple=batch_multiple)
         self._lease_remaining: dict[str, tuple[object, float, float]] = {}     # order -> source, read at, units
         self.scheduler = Scheduler(self._lease_paces, clock=clock, silent=self._miner_silent)
         self.continuations = Continuations(clock=clock)     # the gateway's delivered sequences (prefix continuation)
@@ -509,6 +541,7 @@ class BaseMarket:
             self.audit_pool.restore(None)
             return
         self.admission.restore(d.get("admission", {}))
+        self.batches.restore(d.get("batches") or {})
         self._delivered_units = {str(k): float(v) for k, v in (d.get("delivered_units") or {}).items()}
         self._stops = d.get("stops") or {}
         self.pay_on_from_period = d.get("pay_on_from_period")
@@ -523,7 +556,8 @@ class BaseMarket:
         stops = {t: [o.stopped_at, o.stop_reason] for t, o in self.orders.items() if o.stopped_at is not None}
         body = json.dumps({"admission": self.admission.snapshot(), "delivered_units": self._delivered_units,
                            "stops": stops, "pay_on_from_period": self.pay_on_from_period,
-                           "final": sorted(self._final), "audit_pool": self.audit_pool.snapshot()})
+                           "final": sorted(self._final), "batches": self.batches.snapshot(),
+                           "audit_pool": self.audit_pool.snapshot()})
         tmp = self._path().with_suffix(".tmp")
         tmp.write_text(body)
         tmp.replace(self._path())
@@ -731,6 +765,7 @@ class BaseMarket:
             hand, room = in_hand[hk], self.rooms.get(hk)
             if (room is not None and now - seen <= MINER_SILENT_S
                     and hand.held < self.pricing.allowed(hk, hand.held)
+                    and not (self.pricing.applied and self.batches.full(hk, in_hand))
                     and not self.admission.trust.paused(hk, now, hand.held)):
                 record = self._record(hk, in_hand)
                 out.append((hk, replace(room, jobs=room.jobs if now - room.at <= CALLS_S else 0, idle=not hand.leased,
@@ -919,6 +954,7 @@ class BaseMarket:
     def on_delivered(self, job, result) -> None:
         now = self.clock()
         counts = [len(seq["tokens"]) for seq in result.sequences]
+        self.batches.delivered(result.miner, job.leased_at, counts)
         units = None
         if self.factors is not None:
             n = len(job.prompt_tokens)

@@ -132,6 +132,13 @@ the old auction's). A hotkey with no verified work yet can see its first offer r
 Your leases answer `not_admitted` when you already hold as much work as the market trusts you with, 1.5 million units at
 first and 20 % more after each verified delivery: a lower price changes nothing.
 
+They answer `over_batch` when you hold **three times the sequences you really run at once**. The market reads what you
+run from your deliveries of the last 30 minutes: their tokens, at the speed of the quarter of your jobs that waited
+least. All the hotkeys of a coldkey count together, and 192 sequences are always allowed. Nothing is taken back and
+nothing is charged: you get new jobs as you deliver the ones you hold. More GPUs deliver more, and your limit follows;
+holding more jobs does not raise it. A customer's job counts only the customers' jobs you hold: the base task never
+keeps one from you.
+
 A work unit is one output token, times 1 when the whole sequence (prompt and output) is at most 8,192 tokens, 2.05 up
 to 32,768, 3.06 up to 65,536 and 5.45 beyond, plus 0.076 for each prompt token to compute.
 
