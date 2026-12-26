@@ -1219,7 +1219,7 @@ class BaseMarket:
             self.save_source(task_id)
 
     def _live_miners(self, now: float) -> set[str]:
-        """Miners around now: heartbeating ones not silent, and those that delivered within the spend limit."""
+        """Miners around now: heartbeating ones not silent, and those that delivered in the last few minutes."""
         from reliquary.base_market.orders import UNSERVED_SPEND_S
 
         live = {m for m, seen in self.board._contact.items() if now - seen <= MINER_SILENT_S}
@@ -1227,18 +1227,22 @@ class BaseMarket:
         return live
 
     def _spend_unserved(self, task_id: str) -> None:
-        """An order's queued redo jobs no eligible miner can take (every live miner refused) past
-        ``UNSERVED_SPEND_S``: failed, their slots spent, so the order can turn final."""
+        """An order's queued redo jobs no eligible miner can take past ``UNSERVED_SPEND_S`` (every miner heard from in
+        that time refused): failed, their slots spent, so the order can turn final. None is given up before the market
+        has been up that long, as it has not heard from all its miners yet, nor while it hears from nobody."""
         from reliquary.base_market.orders import UNSERVED, UNSERVED_SPEND_S
 
         now = self.clock()
+        if now - self._started < UNSERVED_SPEND_S:
+            return
         stale = [j for j in self.board._jobs.values() if j.order_id == task_id and j.leased_by is None
                  and not j.episode_id and j.refused_by and now - j.created >= UNSERVED_SPEND_S]
         if not stale:
             return
-        live = self._live_miners(now)
+        heard = {m for m, seen in self.board._contact.items() if now - seen <= UNSERVED_SPEND_S}
+        heard |= self._live_miners(now)
         for job in stale:
-            if not live - set(job.refused_by):
+            if heard and not heard - set(job.refused_by):
                 logger.warning("base market: order %s job %s: no eligible miner for %.0f s; its slots spent",
                                task_id, job.job_id, now - job.created)
                 self.board._leave(job.job_id, failure=UNSERVED)
