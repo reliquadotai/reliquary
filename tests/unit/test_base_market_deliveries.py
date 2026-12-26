@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from reliquary.base_market import trust
+from reliquary.base_market.orders import UNSERVED_SPEND_S
 from reliquary.base_market.runtime import CALLS_S, BaseMarket, OrderRuntime
 from reliquary.base_market.trust import LATE_S
 from reliquary.tinker_market.jobs import SampleJob
@@ -1057,6 +1058,33 @@ def test_a_restart_of_the_market_gives_every_job_its_time_again(tmp_path):
     assert f.m._record("5Slow", f.m._in_hand()) > 0 and f.board() == 4
     f.clock.t += LATE_S
     assert f.m._record("5Slow", f.m._in_hand()) < 0
+
+
+def test_after_a_restart_a_job_waits_for_the_miners_that_have_not_called_yet(tmp_path):
+    f = Fleet(tmp_path, window=1)
+    [job] = f.ask("5Lost", 1)
+    f.wait(65)                                            # let go: only another miner may take it
+    f.wait(UNSERVED_SPEND_S)
+    f.m.save()
+    f.m.close()
+    f.m = f.market()
+    f.ask("5Lost", 0)                                     # the first to call again is the one that let it go
+    f.m._spend_unserved("o1")
+    assert f.m.board.job(job) is not None
+    assert f.ask("5Works", 1) == [job]
+
+
+def test_a_job_no_miner_may_take_is_spent_in_the_end_after_a_restart_too(tmp_path):
+    f = Fleet(tmp_path, window=1)
+    [job] = f.ask("5Lost", 1)
+    f.wait(65)
+    f.m.save()
+    f.m.close()
+    f.m = f.market()
+    f.clock.t += UNSERVED_SPEND_S
+    f.ask("5Lost", 0)                                     # the only one left
+    f.m._spend_unserved("o1")
+    assert f.m.board.job(job) is None
 
 
 # ---- the record -----------------------------------------------------------------------------------------------------

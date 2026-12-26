@@ -1228,10 +1228,13 @@ class BaseMarket:
 
     def _spend_unserved(self, task_id: str) -> None:
         """An order's queued redo jobs no eligible miner can take (every live miner refused) past
-        ``UNSERVED_SPEND_S``: failed, their slots spent, so the order can turn final."""
+        ``UNSERVED_SPEND_S``: failed, their slots spent, so the order can turn final. Not for as long after a restart:
+        the market has not heard from all its miners yet."""
         from reliquary.base_market.orders import UNSERVED, UNSERVED_SPEND_S
 
         now = self.clock()
+        if now - self._started < UNSERVED_SPEND_S:
+            return
         stale = [j for j in self.board._jobs.values() if j.order_id == task_id and j.leased_by is None
                  and not j.episode_id and j.refused_by and now - j.created >= UNSERVED_SPEND_S]
         if not stale:
