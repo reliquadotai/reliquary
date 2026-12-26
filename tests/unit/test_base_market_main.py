@@ -264,10 +264,10 @@ def test_the_orders_of_a_market_share_one_record_store_and_leave_the_collector_b
     monkeypatch.setattr(pod_delivery, "private_client", lambda: None)
     monkeypatch.setattr(main.gc, "collect", lambda: steps.append("collected"))
     monkeypatch.setattr(main.gc, "freeze", lambda: steps.append("frozen"))
-    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: steps.append("served"))
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: steps.append(f"served by {kwargs['loop']}"))
     main.main(["serve", "--model-id", "Qwen/Qwen4-35B-A3B", "--revision", "c93e", "--validator-hotkey", "validator",
                "--state-dir", str(tmp_path)])
-    assert steps == ["loaded", "collected", "frozen", "served"]
+    assert steps == ["loaded", "collected", "frozen", "served by asyncio"]
     assert len(orders) == 3 and len({id(order.pay.records) for order in orders}) == 1
     assert stores == [{"max_pool_connections": main.STORE_CONNECTIONS}]
 
