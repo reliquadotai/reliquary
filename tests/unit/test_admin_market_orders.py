@@ -68,7 +68,7 @@ def test_market_order_record_carries_adapter_and_deadline(market, admin, pins): 
     assert record["adapter"] == {"sha256": entry.sha256, "rank": entry.rank}
     assert record["base_market"] is True and record["account"] == "acct"
     expected_units = 5 * 4 * (512 + 3)
-    wait = 1.5 * (100.0 + expected_units) / 10.0
+    wait = max(900.0, 3 * (100.0 + expected_units) / 10.0)
     assert abs(record["deadline_at"] - wait - time.time()) < 60
     params = admin.registry["entries"]["order-eval-p1"].params
     assert params["base_market"] is True and params["adapter_sha256"] == entry.sha256

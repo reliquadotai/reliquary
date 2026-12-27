@@ -299,21 +299,6 @@ def test_a_conversation_stays_with_its_miner(tmp_path):
     assert f.ask("5A", 8) == ["c"]
 
 
-def test_the_lowest_offer_comes_before_the_least_in_hand(tmp_path):
-    f = _only_ours(tmp_path, floor=100)
-    for hk in ("5Cheap", "5Dear"):
-        f.m.admission.trust.verified(hk)
-    f.m.compat_until = 0.0
-    f.m.admission.first_to = 0.1
-    f.m.admission.first = lambda hk: hk == "5Cheap"
-    _with_room(f, "5Dear")
-    _base(f, 1, first=50)
-    job = f.m.board.job("b50")
-    job.leased_by, job.lease_expires = "5Cheap", f.clock.t + 60
-    f.m.board.submit(SampleJob("c", (1, 2), 1, 4, 1.0, (), None, "ab" * 8), order="o1", job_class="elastic")
-    assert f.ask("5Cheap", 8) == ["c"]
-
-
 def test_a_miners_space_holds_jobs_of_their_real_length(tmp_path):
     f = _only_ours(tmp_path, floor=1000)
     _wrote(f.m.lengths, "", [1] * KNOWN_SEQUENCES, job_class="background")

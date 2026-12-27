@@ -32,8 +32,9 @@ def test_render_rows_turns_messages_into_ids():
 def test_deadline_from_signals_and_default():
     signals = {"queued_units": 5.0, "fleet_units_s": 100.0,
                "committed": {"t1": {"remaining_units": 300.0, "deadline_at": 9}, "t2": {"remaining_units": 100.0}}}
-    assert intake.deadline_for(200.0, signals, now=1000.0) == 1000.0 + 1.5 * 600.0 / 100.0
-    assert intake.deadline_for(10.0, {"fleet_units_s": 0, "committed": {}}, now=0.0) == 15.0
+    assert intake.deadline_for(200.0, signals, now=1000.0) == 1000.0 + 900.0, "a small order"
+    assert intake.deadline_for(59_600.0, signals, now=1000.0) == 1000.0 + 3 * 60_000.0 / 100.0
+    assert intake.deadline_for(10.0, {"fleet_units_s": 0, "committed": {}}, now=0.0) == 900.0
     assert intake.deadline_for(10.0, None, now=5.0) == 5.0 + 86400
     assert intake.deadline_for(10.0, None, now=5.0, default_s=7) == 12.0
 

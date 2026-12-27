@@ -78,11 +78,12 @@ class AuditPool:
         card = self._cards.setdefault(executor, {"first": now, "last": now, "rate": None})
         card["last"] = now
 
-    def scored(self, executor: str, units: float, busy_s: float) -> None:
-        """A lease's result: ``units`` audited in ``busy_s`` seconds since its claim."""
+    def scored(self, executor: str, units: float, busy_s: float, *, spare: float = 0.0) -> None:
+        """A lease's result: ``units`` audited in ``busy_s`` seconds since its claim. ``spare`` of them were given to a
+        card with nothing else to do: no demand for cards."""
         self.seen(executor)
         self._progress = self.clock()
-        self._done_units += float(units)
+        self._done_units += max(0.0, float(units) - float(spare))
         if busy_s > 0 and units > 0:
             card = self._cards[executor]
             sample = float(units) / float(busy_s)

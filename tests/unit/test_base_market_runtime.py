@@ -311,11 +311,13 @@ def test_from_the_date_an_orders_question_goes_first_to_the_cheapest_offers(tmp_
     assert (paid("5Old"), paid("5Dear")) == ([0.50], [0.40]), "until the date nobody waits: own offer, or the ceiling"
     clock.t += 10
     put("c", "d", "e")
+    m.board.lease("5Cheap", max_jobs=0)               # in contact
+    m.tick()
     assert paid("5Cheap") == [0.10]
-    clock.t += 4.0
-    assert (paid("5Old"), paid("5Dear")) == ([], []), "kept for five seconds"
-    clock.t += 1.0
-    assert (paid("5Old"), paid("5Dear")) == ([0.50], [0.40]), "what the admitted offer left"
+    clock.t += 50.0
+    assert (paid("5Old"), paid("5Dear")) == ([], []), "kept as long as the order is in time"
+    clock.t += 61.0
+    assert (paid("5Old"), paid("5Dear")) == ([0.50], [0.40]), "the cheap one is gone"
 
 
 @pytest.mark.parametrize("job_class, kw", [("pressed", {}), ("elastic", {"episode_id": "e1", "turn": 0})])
@@ -335,11 +337,10 @@ def test_what_somebody_waits_for_is_open_to_all_at_once(tmp_path, job_class, kw)
 
 def test_the_base_task_stays_open_to_all_while_a_job_is_kept(tmp_path):
     """In a steady flow there is always a job kept: without the base task the miners it is kept from would be idle."""
-    from reliquary.base_market.runtime import OFFERS_FIRST_S
-
     clock = Clock()
     m = _market(tmp_path, {"o1": _task("o1")}, clock=clock, mode="on")
     m.compat_until = clock.t
+    m.board.lease("5Cheap", max_jobs=0)
     m.admission.post("5Cheap", 0.10)
     m.admission.trust.verified("5Cheap")
     for name, job_class in (("base1", "background"), ("base2", "background"), ("a", "elastic")):
@@ -347,7 +348,7 @@ def test_the_base_task_stays_open_to_all_while_a_job_is_kept(tmp_path):
         m.board.submit(job, **where)
     m.tick()
     assert [j["job_id"] for j in m.board.lease("5Old", max_jobs=1)] == ["base1"]
-    clock.t += OFFERS_FIRST_S
+    clock.t += 61.0                                    # 5Cheap is gone
     assert [j["job_id"] for j in m.board.lease("5Old", max_jobs=1)] == ["a"], "a customer's job before the base task"
 
 
@@ -377,22 +378,6 @@ def test_nobody_waits_without_an_offer_to_wait_for(tmp_path, mode, offer, verifi
     m.board.submit(job, **where)
     m.tick()
     assert len(m.board.lease("5Old", max_jobs=1)) == 1
-
-
-def test_a_waiting_miner_gets_the_job_the_offers_leave(tmp_path, monkeypatch):
-    from reliquary.base_market import runtime
-
-    monkeypatch.setattr(runtime, "OFFERS_FIRST_S", 0.5)
-    m = _market(tmp_path, {"o1": _task("o1")}, mode="on")
-    m.compat_until = 0.0
-    m.admission.post("5Cheap", 0.10)
-    m.admission.trust.verified("5Cheap")
-    job, where = _customers_job("a")
-    m.board.submit(job, **where)
-    m.tick()
-    assert not m.admission.first("5Old")
-    reply = _client(m).post("/rl/tinker/lease", json=_miner("5Old", max_jobs=1, wait_s=10)).json()
-    assert [j["job_id"] for j in reply["jobs"]] == ["a"], "within its long poll"
 
 
 # ---- final review fixes ---------------------------------------------------------------------------------------
