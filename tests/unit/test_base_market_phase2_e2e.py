@@ -23,6 +23,7 @@ from fastapi.testclient import TestClient
 import tests.unit.test_admin_eval_jobs as base_tests
 from reliquary.adapters.registry import AdapterRegistry, MemoryBlobs
 from reliquary.admin.service import token_sha256
+from reliquary.base_market import audit as audit_module
 from reliquary.base_market.audit import HOLD_S, trust_doc_id
 from reliquary.base_market.pay import usd_to_share
 from reliquary.base_market.runtime import BaseMarket, OrderRuntime, build_base_app
@@ -242,6 +243,8 @@ def _tar(folder):
 
 def test_eval_and_batch_on_an_uploaded_adapter_end_to_end(world, admin, pins, monkeypatch):  # noqa: F811
     import hashlib
+
+    monkeypatch.setattr(audit_module, "SPARE_S", 0.0)      # the hold itself is what is tested
 
     from reliquary.corpus.delivery import LocalDirectorySink, export_delivery
     from reliquary.eval.grading import collect_job_records

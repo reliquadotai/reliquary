@@ -12,6 +12,9 @@ audit executors claim, and what a verdict does.
   lease's item and token bounds; each item carries ``adapter: {sha256, url}`` (a signed URL) and, on a replay base,
   the miner's ``routing``. A load test (one per ``validating`` adapter, ``load_tests``) goes out first, alone in its
   lease; the executor reports it to the admin itself, its result here is not read.
+* **Customers first**: their sequences are leased before the base task's, but for one that has waited ``HOLD_S``. What
+  is left of the cards' time goes to customers' held sequences (``_spare``): audited now, they need not wait out the
+  hold. They come after all the rest and ask for no card.
 * **Replay base**: an audited sequence asks its routing reveal (``RevealBook``) and waits for it; a missed or invalid
   reveal is unpaid and uncharged here (the reveal book's windows strike on their own).
 * **Verdicts** (``result``): ``corpus.eval_draw.judge`` over the item's diagnostics, written in the corpus verdict
@@ -91,6 +94,7 @@ LOAD_TEST_TOKENS = tuple(range(1, 17))
 DONE_KEPT = 65_536               # decided submission ids remembered (a replayed delivery is not audited twice)
 PROBATION_SUBMISSIONS = 20
 HOLD_S = 600.0
+SPARE_S = 60.0                   # the cards' time that held sequences may fill when nothing else does
 BATCH_Q = 0.2
 AUDIT_STATES = ("reveal", "queued", "leased")
 _CHUNK_TOKENS, _TOPK = 32, 128   # a drawn lease's unread proof fields
@@ -193,7 +197,8 @@ class AuditCoordinator:
                  clock: Callable[[], float] = time.time, state_path: str | Path,
                  on_routing_stats: Callable[[str, str, int, int, int, int], object] | None = None,
                  replay_floor: float | None = None,
-                 lease_s: float = AUDIT_LEASE_S, token_budget: int = MAX_LEASE_TOKENS, pool=None) -> None:
+                 lease_s: float = AUDIT_LEASE_S, token_budget: int = MAX_LEASE_TOKENS, pool=None,
+                 customers: Callable[[str], bool] = lambda order: True) -> None:
         self.base, self.model_id, self.model_revision = base, model_id, model_revision
         self.pool = pool                                 # ``audit_pool.AuditPool``: the cards seen, their speed
         self.records_of, self.params_of, self.judge_of, self.randomness = records_of, params_of, judge_of, randomness
@@ -202,6 +207,8 @@ class AuditCoordinator:
         self.clock, self.state_path = clock, Path(state_path)
         self.on_routing_stats, self.replay_floor = on_routing_stats, replay_floor
         self.lease_s, self.token_budget = float(lease_s), int(token_budget)
+        self.customers = customers                       # whether an order is a customer's, not the base task
+        self._verdict_s = HOLD_S                         # from a customer's delivery to its verdict, the slow ones more
         self.trust_id = trust_doc_id(base)
         self._items: dict[str, dict] = {}
         self._payloads = _Payloads(self.state_path.with_name(self.state_path.stem + ".payloads.sqlite3"))
@@ -354,7 +361,7 @@ class AuditCoordinator:
         images_ok = AUDIT_IMAGES in req.protocols        # nor one without the vision tower an item with images
         queued = sorted((i for i in self._items.values() if i["state"] == "queued" and self._open_parts(i)
                          and (spans_ok or not i.get("episode")) and (images_ok or not i.get("images"))
-                         and draw_protocol(i["draw"]) in req.protocols), key=lambda i: i["received_at"])
+                         and draw_protocol(i["draw"]) in req.protocols), key=lambda i: self._turn(i, now))
         if not queued:
             return None
         adapter, protocol = queued[0]["adapter"], draw_protocol(queued[0]["draw"])
@@ -380,8 +387,10 @@ class AuditCoordinator:
         for item, part in picked:
             held = item if part is None else item["parts"][part]
             held["state"], held["lease"] = "leased", lease_id
+        spare = sum(len(i["tokens"]) if part is None else i["parts"][part]["end"]
+                    for i, part in picked if i.get("spare"))
         self._leases[lease_id] = {"executor": req.executor_id, "refs": [[i["sid"], part] for i, part in picked],
-                                  "expires": expires, "claimed": now, "units": tokens}
+                                  "expires": expires, "claimed": now, "units": tokens, "spare": spare}
         self._dirty = True
         wired = {"adapter": {"sha256": adapter, "url": url}} if adapter is not None else {}
         specs = [({"tokens": i["tokens"], "prompt_len": i["prompt_len"], "proofs": [], "draw": i["draw"],
@@ -395,6 +404,11 @@ class AuditCoordinator:
                               expires_at=expires, dtype="bfloat16",
                               items=[self._with_routing(wire, ref) for wire, ref in specs])
         return build
+
+    def _turn(self, item: dict, now: float) -> tuple:
+        """A queued item's place in line."""
+        base = not self.customers(item["order"]) and now - item["received_at"] < HOLD_S
+        return bool(item.get("spare")), base, item["received_at"]
 
     @staticmethod
     def _open_parts(item: dict) -> list:
@@ -472,7 +486,8 @@ class AuditCoordinator:
         if lease is None:
             raise LeaseRefused(409, "unknown_lease")
         if self.pool is not None and "claimed" in lease:
-            self.pool.scored(lease["executor"], float(lease.get("units", 0)), self.clock() - lease["claimed"])
+            self.pool.scored(lease["executor"], float(lease.get("units", 0)), self.clock() - lease["claimed"],
+                             spare=float(lease.get("spare", 0)))
         if lease.get("load_test"):
             return {"load_test": lease["load_test"]}
         refs = [(self._items.get(sid), part) for sid, part in lease["refs"]]
@@ -633,10 +648,46 @@ class AuditCoordinator:
             else:
                 del self._seen[key]
         await self._decide(now)
+        self._spare(now)
         self._reveal_step()
         if finish:
             await self.finish_pending()
         self.save()
+
+    def _spare(self, now: float) -> None:
+        """Customers' held sequences to the audit, the oldest first, up to ``SPARE_S`` of the live cards' time with what
+        already waits for them. One still queued at the end of its hold is held no longer: decided as the others. One
+        whose routing can no longer be asked for stays held: it was not drawn, and is not refused for that."""
+        waiting = 0
+        for item in self._items.values():
+            if (item.get("spare") and item["state"] == "queued" and now >= item["payable_at"]
+                    and all(p["state"] == "queued" for p in item.get("parts") or ())):
+                item["state"], self._dirty = "held", True
+                del item["spare"]
+            elif item["state"] in AUDIT_STATES:
+                waiting += self._units(item)
+        if self.pool is None or not (cards := sum(not self.pool.draining(e) for e in self.pool.live())):
+            return
+        room = cards * self.pool.card_units_s() * SPARE_S - waiting
+        if room <= 0:
+            return
+        for item in sorted((i for i in self._items.values() if i["state"] == "held" and now < i["payable_at"]
+                            and self.customers(i["order"]) and self._revealable(i)), key=lambda i: i["received_at"]):
+            room -= self._units(item)
+            if room < 0:
+                break
+            item["spare"] = True
+            self._to_audit(item)
+            self._dirty = True
+
+    def _revealable(self, item: dict) -> bool:
+        """Its audit needs no routing reveal, or can ask for it."""
+        if self.reveals is None or item.get("routing") is not None:
+            return True
+        return self.commitment_of is not None and all(
+            self.commitment_of(job, seq) is not None
+            for job, seq in ([(s["board_job"], 0) for s in item["spans"]] if item.get("episode")
+                             else [(item["board_job"], item["seq"])]))
 
     async def finish_pending(self) -> None:
         """Every decided verdict not being finished: applied (miner state, documents, ledger, source)."""
@@ -965,8 +1016,15 @@ class AuditCoordinator:
         self.on_verdict(order, sid, bool(outcome["passed"]), bool(outcome.get("charge")))
         self._decided(sid)
 
+    def verdict_s(self) -> float:
+        """How long a customer's sequence waits for its verdict, nearer the slow ones than the mean."""
+        return self._verdict_s
+
     def _decided(self, sid: str) -> None:
-        self._items.pop(sid, None)
+        item = self._items.pop(sid, None)
+        if item is not None and self.customers(item["order"]):
+            more = min(HOLD_S, max(0.0, self.clock() - item["received_at"])) - self._verdict_s
+            self._verdict_s += more * (0.2 if more > 0 else 0.02)
         self._payloads.drop(sid)
         self._done[sid] = None
         while len(self._done) > DONE_KEPT:
@@ -1076,10 +1134,11 @@ class AuditCoordinator:
         return {lease["executor"] for lease in self._leases.values()}
 
     def backlog(self) -> dict:
-        """What waits for an audit: sequences, their tokens (the audit's work), the oldest one's age."""
+        """What waits for an audit: sequences, their tokens (the audit's work), the oldest one's age. Not those that
+        only fill the cards' spare time."""
         now = self.clock()
         waiting = [i for i in self._items.values()
-                   if i["state"] in AUDIT_STATES]
+                   if i["state"] in AUDIT_STATES and not i.get("spare")]
         # What a card can take now: an item waiting for its miner's routing reveal is no card's work.
         ready = [i for i in waiting if i["state"] != "reveal"]
         return {"items": len(waiting), "units": float(sum(self._units(i) for i in waiting)),
@@ -1167,6 +1226,11 @@ class AuditCoordinator:
         self._dirty = False
 
 
+def _customers(market, order: str) -> bool:
+    runtime = market.orders.get(order) or market.detached.get(order)
+    return runtime is None or not runtime.background
+
+
 def for_market(market, *, records_of: Callable[[str], Any], params_of: Callable[[str], AuditParams],
                judge_of: Callable[[str], Any], randomness: Callable[[float], Any],
                adapter_url: Callable[[str], str] | None = None,
@@ -1179,6 +1243,7 @@ def for_market(market, *, records_of: Callable[[str], Any], params_of: Callable[
         ledger=market.ledger, on_verdict=market.on_order_verdict, trust=market.admission.trust,
         adapter_url=adapter_url, reveals=market.reveals, commitment_of=market.board.commitment,
         load_tests=load_tests, clock=market.clock, state_path=market.state / "audit.json", pool=market.audit_pool,
+        customers=lambda order: _customers(market, order),
         on_routing_stats=market.on_routing_stats if market.reveals is not None else None,
         replay_floor=(market.family.moe_audit.draw_floor if market.reveals is not None and market.family is not None
                       and market.family.moe_audit is not None else None))

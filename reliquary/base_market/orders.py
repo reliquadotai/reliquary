@@ -391,6 +391,16 @@ class OrderSource:
                     remaining += self._slot_units(p)
         return {"done": done, "needed": len(self.job.prompts) * n, "remaining_units": remaining}
 
+    def work(self, mean_tokens: float, prompt_share: float) -> tuple[float, float]:
+        """The work (``work.effort``) left to deliver, and that of the whole order, with sequences of
+        ``mean_tokens``."""
+        out, n, left, whole = min(float(self.job.max_new_tokens), mean_tokens), self.job.samples_per_prompt, 0.0, 0.0
+        for p, prompt in self.job.prompts.items():
+            effort = out + prompt_share * len(prompt) / n
+            whole += n * effort
+            left += effort * sum(self._status(p, s) in (TODO, ISSUED) for s in range(n))
+        return left, whole
+
     @property
     def complete(self) -> bool:
         """Every slot passed or spent."""

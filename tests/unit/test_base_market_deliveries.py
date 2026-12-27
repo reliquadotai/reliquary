@@ -580,23 +580,6 @@ def test_places_are_left_for_half_of_what_the_others_should_end_in_time(tmp_path
     assert f.board() == 8 + places
 
 
-@pytest.mark.parametrize("credit, places", [(12.7, 1), (12.5, 4)])      # three jobs, or not quite
-def test_a_miner_served_first_leaves_a_window_of_places_once_it_is_counted_on_for_no_more(tmp_path, monkeypatch,
-                                                                                         credit, places):
-    """It leaves none for what it holds, which is counted beside the window already."""
-    monkeypatch.setattr(trust, "CREDIT_UNITS", credit)
-    f = Fleet(tmp_path)
-    f.m.compat_until = 0.0
-    f.m.admission.trust.verified("5First")
-    f.m.pricing.post_usd("5First", 0.10)
-    f.m.tick()
-    assert len(f.ask("5First", 2)) == 2
-    f.clock.t += 6
-    assert len(f.ask("5New", 1)) == 1 and len(f.ask("5Works", 9)) == 1      # 5New leaves one
-    f.m.refill_once()
-    assert f.board() == 4 + 2 + places
-
-
 def test_an_order_never_has_more_than_two_windows_of_jobs(tmp_path):
     f = Fleet(tmp_path)
     for hk in ("5New", "5Newer", "5Newest"):

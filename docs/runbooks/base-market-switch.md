@@ -14,7 +14,7 @@ a base that is not listed. Eval and batch orders on a base market, with uploaded
 | `RELIQUARY_BASE_MARKET_BATCH_LIMIT` | `enforce` (default): an operator holds what it delivers in the time a job should take, a job counts for its real length, whoever holds the least is served first (with `RELIQUARY_BASE_MARKET_PAY=shadow`, the limit and the order apply to the base task's jobs only, the real length to all); `observe`: measured and logged every 10 min (`holds (observe)`), leases unchanged; `off` |
 | `RELIQUARY_BASE_MARKET_CEILING_USD` | ceiling in USD per million work units; unset: the lowest `max_price_usd_per_mtoken` of the base's orders |
 | `RELIQUARY_ROUTING_STRIKES` | `enforce` (default), or `observe`: routing window failures are logged and counted (`routing_strikes_observed`), not struck |
-| `RELIQUARY_BASE_MARKET_COMPAT_UNTIL` | epoch seconds; before it all miners are served alike, at the ceiling without a USD offer; from it, a question of an evaluation or a batch is kept 5 s for the cheapest offers with verified work |
+| `RELIQUARY_BASE_MARKET_COMPAT_UNTIL` | epoch seconds; before it all miners are served alike, at the ceiling without a USD offer; from it, customers' jobs go to the lowest price first, by steps of 0.01 USD, among miners with verified work |
 
 `usd_per_alpha` and the miners' alpha per period come from the orders' registry params.
 
@@ -31,9 +31,13 @@ a base that is not listed. Eval and batch orders on a base market, with uploaded
    - Check the first settled archive of each order: `pricing` and `payout_rail: collector`, rewards = units x each lease's price.
    - The registry says which periods the collector pays (`payout_rail_from`), the order's first one included. What was
      delivered before the switch carries no price: it is paid under the order's cap, and nothing when settled with work that has one.
-4. **From the compat date** offers come first. Customers' orders go on even if nobody has one: what they leave for 5 s is
-   open to every miner. What the miners served first hold does not count in an order's window of 64 jobs, so slow ones
-   do not slow the order. An agent's turns, a training run's jobs and the base task are open to all.
+4. **From the compat date** the lowest price comes first ([Offers](../mining-tinker.md#offers)). Evaluations and batches
+   are kept for the cheapest miners that are enough to do them in time; `targets` in `GET /rl/market` shows when each
+   order should be done (`at`), the pace it needs and whether it is `late`, open to every miner. 128 of an order's jobs
+   are queued at any time, however many are leased. The base task is open to all.
+
+The deadline an order is given at intake (15 minutes, or three times the fleet's time for all the work if that is longer)
+is set by the admin service: deploy it too.
 
 At any date, a miner's record of delivered work counts too ([Leases](../mining-tinker.md#leases)). The records are saved
 with the offers. A miner that starts a pause is logged: `let its customers' jobs go N times in a row: it pauses`. The

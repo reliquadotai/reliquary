@@ -32,3 +32,12 @@ def job_units(t: MarketFactors, prompt_len: int, output_lens: list[int], input_t
 def expected_units(t: MarketFactors, prompt_len: int, max_tokens: int, num_samples: int, input_tokens: int) -> float:
     """The job's units if every sequence runs to max_tokens."""
     return num_samples * sequence_units(t, prompt_len, max_tokens) + input_tokens * t.g
+
+
+def effort(t: MarketFactors | None, input_tokens: int, output_tokens: float) -> float:
+    """What a job costs an engine, in output tokens: units without the length bands, which are a price, not a time."""
+    return output_tokens + input_tokens * prompt_share(t)
+
+
+def prompt_share(t: MarketFactors | None) -> float:
+    return t.g if t is not None else 0.0

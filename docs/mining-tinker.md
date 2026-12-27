@@ -82,8 +82,8 @@ what you let go, and the 500,000 units until your next verified work.
 - **You are new**, and no job of the base task is there for you (your context is too short for it, for example): you get
   one customers' job at a time, whatever room the others have, until your first verified work. Its lease is 20 minutes
   at most, and it is never a turn of an evaluation's agent, nor a later turn of a training run's, nor a job that came
-  back. Once offers come first, a question of an evaluation or a batch still reaches you only if they leave it for 5
-  seconds ([Offers](#offers)). If you let a job go, or after a confirmed failure, the next ones come to you after the
+  back. Once offers come first, a question of an evaluation or a batch still reaches you only when its order is
+  late ([Offers](#offers)). If you let a job go, or after a confirmed failure, the next ones come to you after the
   others.
 - **A job that came back** has waited a lease already: it is kept a minute, or up to a quarter of its lease if that is
   longer, for the miners that have delivered customers' jobs since it was first leased. The first 500,000 units do not
@@ -119,12 +119,20 @@ that it costs (see [Pay](#pay)): do not stop your GPU right after a burst.
 Your offer is `--usd-per-munits`, in USD per million work units: above 0 and at most the market's ceiling, 0.6 on
 Qwen4-35B-A3B today.
 
-**From the cut-off date announced to miners, offers come first.** A question of an evaluation or a batch goes to the
-cheapest offers that cover the demand, from miners with verified work. What they leave for 5 seconds is open to every
-miner, paid its own offer, or the ceiling without one. An agent's turns and a training run's jobs are open to all at
-once, since somebody waits for them. Until that date an offer changes nothing in who is served: have yours in place by
-then. At any date, your record counts too (see [Leases](#leases)), and an episode's next turn goes first to the miner
-that played the one before.
+**From the cut-off date announced to miners, the lowest price comes first for customers' jobs**, among miners with
+verified work. Prices are compared by steps of 0.01 USD, rounded up: 0.599999 is 0.60.
+
+- **Evaluations and batches** are kept for the cheapest miners that are enough to do them in time: 15 minutes, or three
+  times what all the miners together would take if that is longer. When they are not enough, the next price gets what is
+  missing, and so on. An order that is late is open to every miner, paid its own offer, or the ceiling without one.
+- **A training run's job** goes to the cheapest miner with room, or to one that should end a job within 5 seconds.
+- **An agent's turn** goes to the cheapest miner with room, without any wait. The next turns of its episode go first to
+  the miner that played the one before.
+- **At the same price**, the miner that holds the least for its size comes first.
+
+A price counts only while you hold less than you deliver in the time a job should take (`over_batch`, below): past that,
+new jobs would only wait behind yours. Until that date an offer changes nothing in who is served: have yours in place by
+then. At any date, your record counts too (see [Leases](#leases)).
 
 The miner posts its offer at start and every 10 minutes. An offer lives an hour, and its price can change once every
 10 minutes. An offer above the ceiling is refused (`over_ceiling`), and so is one in alpha (`--ask-alpha-per-mtoken`,
@@ -155,14 +163,14 @@ count towards the limit.
 When there are not enough jobs for all, a new one goes first to the miner with room that holds the least for its size,
 the base task's jobs included; after 5 seconds (10 for the base task) it is anybody's. Near your limit, the base task
 included, customers' jobs are left to the others for a minute, or a twentieth of their lease if that is longer: they
-would wait behind all you hold. The price still comes first: this only decides between miners whose offers are served
-alike.
+would wait behind all you hold. From the cut-off date the price comes before this for customers' jobs
+([Offers](#offers)).
 
 A work unit is one output token, times 1 when the whole sequence (prompt and output) is at most 8,192 tokens, 2.05 up
 to 32,768, 3.06 up to 65,536 and 5.45 beyond, plus 0.076 for each prompt token to compute.
 
 `GET /rl/<task>/auction` shows the ceiling, the number of offers, the number that cover the demand (`admitted`) and
-`first_usd_per_munits`: with verified work, an offer at that price or under comes first.
+`first_usd_per_munits`: with verified work, an offer at that price or under gets evaluations and batches now.
 
 When no customer job waits for you, the market gives you the subnet's base task. It needs no offer and has no price: it
 is paid through the chain's weights, from the fixed share of the miners' emission. That share is 10 %, split by verified

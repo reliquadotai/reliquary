@@ -97,7 +97,7 @@ def test_market_per_base_end_to_end(tmp_path):
         assert c.post("/rl/tinker/ask", json=_m(hk, micro_usd_per_munits=int(usd * 1e6))).json()["accepted"]
         m.admission.trust.verified(hk)
     assert c.post("/rl/tinker/ask", json=_m("5C", micro_usd_per_munits=600_000)).status_code == 400   # over ceiling
-    m._served["o2"] = deque([(clock.t, 1e9)])           # o2 far ahead of its floor, o1 behind
+    m._served["o2"] = deque([(clock.t, 1e9, 1e9)])           # o2 far ahead of its floor, o1 behind
     for order in ("o2", "o1"):
         c.post("/rl/trainer/tinker/jobs", json=_job(f"{order}-1"), headers=_gw(order))
     m.tick()

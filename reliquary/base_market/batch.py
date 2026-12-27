@@ -205,6 +205,11 @@ class Lengths:
         tokens, sequences, seen = self._of.get(self._key(job), (0.0, 0.0, 0.0))
         return min(job.max_tokens, tokens / sequences) if seen >= KNOWN_SEQUENCES else job.max_tokens
 
+    def mean(self, order_id: str) -> float:
+        """The mean tokens of a sequence of a customer's order (infinite until enough of them are delivered)."""
+        tokens, sequences, seen = self._of.get(order_id, (0.0, 0.0, 0.0))
+        return tokens / sequences if seen >= KNOWN_SEQUENCES else math.inf
+
     def space(self, hotkey: str, free: float, needs: float) -> float:
         """The space of ``hotkey``'s engine: the most it ever said was ``free``. At its first call it may be at work:
         the ``needs`` of the jobs it holds are in it too."""

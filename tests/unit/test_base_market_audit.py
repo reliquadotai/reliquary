@@ -10,11 +10,13 @@ import pytest
 
 from reliquary.base_market.audit import (
     HOLD_S,
+    SPARE_S,
     AuditCoordinator,
     LeaseRefused,
     market_audit_params,
     trust_doc_id,
 )
+from reliquary.base_market.audit_pool import AuditPool
 from reliquary.base_market.draw import audit_spec
 from reliquary.base_market.orders import CorpusJobView, OrderSource
 from reliquary.base_market.trust import TrustRamp
@@ -367,6 +369,75 @@ def test_unaudited_batch_sequence_passes_after_hold(tmp_path):
     v = env.records.verdicts[held[0]]
     assert v["passed"] is True and v["audited"] is False and v["lease_price"] == 0.5
     assert env.records.miner("5Miner").get("audited_passed", 0) == 0, "an unaudited pass is not a probation pass"
+
+
+def _with_a_card(env, *, units_s=1000.0, customers=lambda order: True):
+    env.coord.pool, env.coord.customers = AuditPool(clock=env.clock, default_card_units_s=units_s), customers
+    env.coord.pool.seen("ex1")
+
+
+def test_an_idle_card_audits_what_is_held_and_asks_for_no_other(tmp_path):
+    env = Env(tmp_path, kind="gen", prompts=12, samples=1)
+    env.sampled()
+    _with_a_card(env)
+    delivered = [sid for _, sids in env.deliver() for sid in sids]
+    env.sweep()
+    drawn_ids = {sid for sid in delivered if drawn(RAND, sid, 0.2)}
+    assert env.coord.backlog()["items"] == len(drawn_ids), "the held ones are no demand for cards"
+    lease = env.claim()
+    assert len(lease.items) == 12
+    first = [ref[0] for ref in env.coord._leases[lease.lease_id]["refs"]][:len(drawn_ids)]
+    assert set(first) == drawn_ids, "the drawn ones before them"
+    env.score(lease, GOOD)
+    assert sorted(sid for sid, ok in env.verdicts if ok) == sorted(delivered), "no wait for the hold"
+    assert env.coord.pool._done_units == 6 * len(drawn_ids)
+
+
+def test_a_busy_card_leaves_the_held_ones_to_their_hold(tmp_path):
+    env = Env(tmp_path, kind="gen", prompts=12, samples=1)
+    env.sampled()
+    _with_a_card(env, units_s=6 * 5 / SPARE_S)              # five sequences of work in all
+    delivered = [sid for _, sids in env.deliver() for sid in sids]
+    env.sweep()
+    drawn_ids = {sid for sid in delivered if drawn(RAND, sid, 0.2)}
+    queued = [i for i in env.coord._items.values() if i["state"] == "queued"]
+    assert len(queued) == max(5, len(drawn_ids))
+    env.clock.t += HOLD_S + 1
+    env.sweep()
+    env.sweep()
+    assert sorted(sid for sid, ok in env.verdicts if ok) == sorted(set(delivered) - drawn_ids), "none waits longer"
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_a_held_sequence_whose_routing_cannot_be_asked_for_stays_held(tmp_path, known):
+    env = Env(tmp_path, kind="gen", prompts=12, samples=1, reveals=Reveals())
+    env.sampled()
+    _with_a_card(env)
+    delivered = [sid for _, sids in env.deliver() for sid in sids]
+    drawn_ids = {sid for sid in delivered if drawn(RAND, sid, 0.2)}
+    if not known:
+        env.coord.commitment_of = lambda job, seq: None
+    env.sweep()
+    states = {sid: env.coord._items[sid]["state"] for sid in delivered if sid not in drawn_ids}
+    assert set(states.values()) == {"reveal" if known else "held"}
+
+
+def test_the_base_tasks_held_sequences_take_no_card(tmp_path):
+    env = Env(tmp_path, kind="gen", prompts=12, samples=1)
+    env.sampled()
+    _with_a_card(env, customers=lambda order: False)
+    delivered = [sid for _, sids in env.deliver() for sid in sids]
+    env.sweep()
+    assert len(env.claim().items) == sum(drawn(RAND, sid, 0.2) for sid in delivered)
+
+
+def test_customers_are_audited_before_the_base_task_unless_it_has_waited_long(tmp_path):
+    env = Env(tmp_path)
+    env.coord.customers = lambda order: order != "base"
+    now, turn = env.clock.t, env.coord._turn
+    base, late, client = ({"order": o, "received_at": now - waited}
+                          for o, waited in (("base", 60.0), ("base", HOLD_S), ("client", 1.0)))
+    assert sorted([base, client, late], key=lambda i: turn(i, now)) == [late, client, base]
 
 
 def test_held_sequence_of_a_miner_caught_meanwhile_is_not_paid(tmp_path):

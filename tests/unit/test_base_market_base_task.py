@@ -166,8 +166,6 @@ def test_a_background_delivery_is_recorded_in_output_tokens_at_no_price(tmp_path
 
 @pytest.mark.parametrize("hotkey", ["5Dear", "5NoOffer"])
 def test_the_base_task_is_for_all_after_the_customers_jobs(tmp_path, hotkey):
-    from reliquary.base_market.runtime import OFFERS_FIRST_S
-
     clock = Clock()
     m = _market(tmp_path, Records(), clock=clock, mode="on", client_prompts=1)
     m.compat_until = 0.0
@@ -175,15 +173,19 @@ def test_the_base_task_is_for_all_after_the_customers_jobs(tmp_path, hotkey):
     m.admission.post("5Cheap", 0.10)
     m.admission.trust.verified("5Cheap")
     m.admission.post("5Dear", 0.40)
+    m.board.lease("5Cheap", max_jobs=0, free_tokens=100_000)
     m.tick()
-    assert m.admission.allowance("5Cheap") > 0 and m.admission.allowance("5Dear") == 0, "the client demand: one miner"
 
     def ask():
         [job] = [m.board._jobs[j["job_id"]] for j in m.board.lease(hotkey, max_jobs=1, free_tokens=100_000)]
         return job.job_class, job.price
 
     assert ask() == ("background", 0.0), "the client's job is kept for the offer: it does not wait idle"
-    clock.t += OFFERS_FIRST_S
+    clock.t += 30.0
+    assert ask() == ("background", 0.0), "as long as the order is in time"
+    m.targets._at[CLIENT] = clock.t - 1.0
+    m.tick()
+    assert m.targets.late(CLIENT)
     assert ask()[0] == "elastic"
     assert ask() == ("background", 0.0), "no client's job is waiting"
     m.admission.trust.allowance = lambda hk, inflight: inflight    # its trust is all in flight
@@ -212,30 +214,15 @@ def _offer_first(tmp_path):
     return m, clock, on_board, take
 
 
-def test_jobs_kept_for_the_offers_leave_their_room_in_the_orders_window(tmp_path):
-    m, clock, on_board, take = _offer_first(tmp_path)
-    assert (on_board(), on_board()) == (64, 64)
-    take("5Old", 40)
-    assert on_board() == 64, "nobody is first before the tick: the window as before"
-    m.tick()
-    assert on_board() == 64 + 24, "the 24 kept for it are not the others' to take yet"
-    clock.t += 5.0
-    assert on_board() == 88, "open to all"
-    m.close()
+def test_from_the_date_an_orders_queue_is_kept_full_whatever_is_leased(tmp_path):
+    from reliquary.base_market.runtime import ORDER_QUEUE
 
-
-def test_what_the_offers_hold_does_not_take_the_others_place(tmp_path):
     m, clock, on_board, take = _offer_first(tmp_path)
+    m.board.lease("5Cheap", max_jobs=0, free_tokens=10**7)
     m.tick()
-    for windows in (1, 2, 3, 4):
-        assert on_board() == windows * 64
+    for taken in (0, 1, 2):
+        assert on_board() == ORDER_QUEUE + 64 * taken
         take("5Cheap", 64)
-    clock.t += 5.0
-    assert on_board() == 5 * 64
-    clock.t += 5.0
-    take("5Old", 30)
-    take("5Dear", 20)
-    assert on_board() == 5 * 64, "50 held by the others and 14 open: their window"
     m.close()
 
 
@@ -246,20 +233,6 @@ def test_before_the_date_whoever_holds_an_orders_jobs_they_fill_its_window(tmp_p
     assert on_board() == 64
     take("5Cheap", 40)
     assert m.admission.first("5Cheap") and on_board() == 64
-    m.close()
-
-
-def test_what_the_offers_hold_of_an_order_has_a_limit(tmp_path, monkeypatch):
-    from reliquary.base_market import runtime
-
-    monkeypatch.setattr(runtime, "OFFERS_HOLD_MAX", 100)
-    m, clock, on_board, _ = _offer_first(tmp_path)
-    m.tick()
-    for _ in range(9):                                 # it takes all it is offered, and delivers nothing
-        m.refill_once()
-        m.board.lease("5Cheap", max_jobs=1000, free_tokens=10**7)
-        clock.t += 2.0
-    assert on_board() == 64 + 100
     m.close()
 
 
