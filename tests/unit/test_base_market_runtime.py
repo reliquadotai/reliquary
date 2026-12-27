@@ -494,7 +494,7 @@ def _pay_recorder(struck):
     async def write(*a):
         pass
 
-    return SimpleNamespace(strike=strike, is_banned=no, update=lambda task: None, stop_reason=lambda now: None,
+    return SimpleNamespace(strike=strike, is_banned=no, banned_now=lambda hk: False, update=lambda task: None, stop_reason=lambda now: None,
                            records=SimpleNamespace(write_verdict=write), job_id="job-o1",
                            settler=SimpleNamespace(set_max_price=lambda p: None, observe=lambda *a: None))
 
@@ -965,12 +965,63 @@ def test_admit_survives_an_order_added_while_it_awaits(tmp_path):
     m = _market(tmp_path, tasks)
 
     class Pay:
+        def banned_now(self, hotkey):
+            return None
+
         async def is_banned(self, hotkey):
             m.orders["b"] = _make_order(_task("b"))
             return False
 
     m.orders["a"].pay = Pay()
     assert asyncio.run(m.admit("5Miner")) is True
+
+
+def test_a_slow_read_of_the_bans_holds_no_miners_call(tmp_path):
+    """2026-12-27: each call read them again, one order after the other, and every miner's waited 10 to 20 s."""
+    from reliquary.corpus.audit_policy import AuditParams, MinerState
+    from reliquary.tinker_market.__main__ import BAN_STALE_S, Pay
+    from reliquary.validator.corpus_miner_states import MinerStates
+    from reliquary.validator.corpus_validator import ban_check
+
+    clock, documents, gate = Clock(), {"a": {}, "b": {}}, asyncio.Event()
+    gate.set()
+
+    class Records:
+        async def read_miners(self, job_id):
+            await gate.wait()
+            return documents[job_id], None
+
+        async def write_miners(self, job_id, document, etag):
+            documents[job_id] = document
+
+    def pay(job_id):
+        p = Pay.__new__(Pay)
+        p.clock, p.params, p.miner_states = clock, AuditParams(), MinerStates(Records(), job_id, clock=clock)
+        p.is_banned = ban_check(p.miner_states, p.params, clock=clock)
+        return p
+
+    m = _market(tmp_path, {"a": _task("a"), "b": _task("b")})
+    for key in ("a", "b"):
+        m.orders[key].pay = pay(key)
+
+    async def run():
+        assert await m.admit("5Miner") is True, "nothing read yet: it reads"
+        gate.clear()
+        clock.t += BAN_STALE_S - 1
+        reads = asyncio.create_task(m.bans_forever())
+        await asyncio.sleep(0)
+        assert await asyncio.wait_for(m.admit("5Miner"), 1.0) is True, "the reads are held, not the miners"
+        documents["b"] = {"5Miner": MinerState(banned_until=clock.t + 1e6).to_dict()}
+        gate.set()
+        await asyncio.sleep(0.05)
+        assert await m.admit("5Miner") == "banned"
+        reads.cancel()
+        gate.clear()
+        clock.t += BAN_STALE_S + 1
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(m.admit("5Other"), 0.05)     # too old to answer from
+
+    asyncio.run(run())
 
 
 def _settled_market(tmp_path, clock, settle):

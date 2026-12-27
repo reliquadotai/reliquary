@@ -42,7 +42,11 @@ def _pay(task_id):
     async def strike(hk):
         pass
 
+    async def nothing():
+        pass
+
     return SimpleNamespace(records=Records(), job_id=f"job-{task_id}", is_banned=no, strike=strike,
+                           banned_now=lambda hk: False, read_bans=nothing,
                            update=lambda task: None, stop_reason=lambda now: None,
                            settler=SimpleNamespace(observe=lambda sid, doc: None, set_max_price=lambda p: None),
                            config=lambda: {"task_id": task_id, "api_key_sha256s": []})
