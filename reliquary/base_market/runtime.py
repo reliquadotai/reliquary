@@ -47,6 +47,7 @@ from starlette.requests import Request
 logger = logging.getLogger(__name__)
 
 CURRENT_ORDER: ContextVar[str | None] = ContextVar("base_market_order", default=None)
+BANS_EVERY_S, BANS_TIMEOUT_S = 2.0, 60.0
 RATE_WINDOW_S = 300.0      # measured units/s: units verified-delivered over this window
 DRAIN_S = 600.0            # queued units are wanted within this
 ORDER_QUEUE = 128          # from ``compat_until``: an order's jobs queued, however many are leased (``_refill``)
@@ -1123,9 +1124,11 @@ class BaseMarket:
                 "auction": self.pricing.view()}
 
     async def admit(self, hotkey: str):
-        for order in list(self.orders.values()):        # awaits inside: a sync may add or detach orders
-            if order.pay is not None and await order.pay.is_banned(hotkey):
-                return "banned"
+        pays = [o.pay for o in self.orders.values() if o.pay is not None]
+        known = [pay.banned_now(hotkey) for pay in pays]
+        if any(known) or any(await asyncio.gather(*(pay.is_banned(hotkey) for pay, banned in zip(pays, known)
+                                                    if banned is None))):
+            return "banned"
         if self.registered is None:
             return True
         why = await self.registered.reason(hotkey)
@@ -1833,6 +1836,18 @@ class BaseMarket:
                 logger.exception("base market liveness failed")
             await asyncio.sleep(ALIVE_EVERY_S)
 
+    async def bans_forever(self) -> None:
+        """``admit`` answers from what this read."""
+        async def read(order) -> None:
+            try:
+                await asyncio.wait_for(order.pay.read_bans(), BANS_TIMEOUT_S)
+            except Exception as error:  # noqa: BLE001 - the next pass retries
+                logger.warning("base market: bans of %s unread: %r", order.task.task_id, error)
+
+        while True:
+            await asyncio.gather(*(read(o) for o in list(self.orders.values()) if o.pay is not None))
+            await asyncio.sleep(BANS_EVERY_S)
+
     async def refill_forever(self) -> None:
         while True:
             try:
@@ -1861,6 +1876,7 @@ class BaseMarket:
         refill = asyncio.create_task(self.refill_forever())
         audit = asyncio.create_task(self.audit_forever())
         settle = asyncio.create_task(self.settle_forever())
+        bans = asyncio.create_task(self.bans_forever())
         try:
             await self._run_loops()
         finally:
@@ -1868,6 +1884,7 @@ class BaseMarket:
             refill.cancel()
             audit.cancel()
             settle.cancel()
+            bans.cancel()
 
     async def _run_loops(self) -> None:
         last = {"refresh": 0.0, "tick": 0.0}

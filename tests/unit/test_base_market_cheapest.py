@@ -181,7 +181,7 @@ def test_a_training_job_goes_to_the_cheapest_with_room_else_to_the_next_at_once(
     assert [j.job_id for j in f.ask("5Mid")] == ["a"]
 
 
-def test_a_training_job_waits_seconds_for_a_cheaper_miner_about_to_end_one_an_agents_does_not(tmp_path):
+def test_a_training_job_waits_seconds_for_a_cheaper_miner_about_to_end_one(tmp_path):
     f = Market(tmp_path, prompts=0)
     f.m._rates["5Cheap"] = deque([(f.clock.t, 0.0, 1, 1, 100.0)] * 90)      # it ends 1.5 jobs in five seconds
     f.rl("a")
@@ -190,8 +190,26 @@ def test_a_training_job_waits_seconds_for_a_cheaper_miner_about_to_end_one_an_ag
     assert [j.job_id for j in f.ask("5Mid")] == ["b"], "it ends one, not two"
     f.clock.t += CLIENT_WAIT_S
     assert [j.job_id for j in f.ask("5Mid")] == ["a"]
-    f.rl("turn", episode_id="e1")
-    assert [j.job_id for j in f.ask("5Mid")] == ["turn"]
+
+
+def test_only_the_first_turn_of_an_agents_episode_waits_for_a_cheaper_miner(tmp_path):
+    f = Market(tmp_path, prompts=0)
+    f.m._rates["5Cheap"] = deque([(f.clock.t, 0.0, 1, 1, 100.0)] * 90)
+    f.rl("later", episode_id="e1", turn=3)
+    assert [j.job_id for j in f.ask("5Mid")] == ["later"]
+    f.rl("first", episode_id="e2")
+    assert f.ask("5Mid") == []
+    f.clock.t += CLIENT_WAIT_S
+    assert [j.job_id for j in f.ask("5Mid")] == ["first"]
+
+
+def test_the_cheaper_miners_count_together(tmp_path):
+    f = Market(tmp_path, prompts=0)
+    for miner in ("5Cheap", "5Mid"):
+        f.m._rates[miner] = deque([(f.clock.t, 0.0, 1, 1, 100.0)] * 36)      # 0.6 of a job in five seconds
+    f.rl("a")
+    assert f.ask("5Dear") == [], "the two end 1.2"
+    assert [j.job_id for j in f.ask("5Mid")] == ["a"], "the cheaper one alone ends 0.6"
 
 
 def test_a_cheap_miner_that_holds_too_much_comes_last(tmp_path):

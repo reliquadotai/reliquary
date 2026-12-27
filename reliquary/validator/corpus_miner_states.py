@@ -193,6 +193,13 @@ class MinerStates:
             at = min(at, trusted_at)
         return self._entry(document, hotkey), at
 
+    def state_within(self, hotkey: str, max_age: float) -> MinerState | None:
+        """``hotkey``'s state from the documents last read, without waiting; None if one is older than ``max_age``."""
+        for states in (self, self._trust):
+            if states is not None and (states._mirror is None or self._clock() - states._mirror[1] > max_age):
+                return None
+        return self._entry(self._mirror[0], hotkey)
+
     async def _read_trust(self) -> Mapping | None:
         return None if self._trust is None else (await self._trust._read_document())[0]
 

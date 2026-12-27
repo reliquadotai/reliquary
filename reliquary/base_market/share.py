@@ -3,9 +3,9 @@ its size (``HoldCap``), the base task's jobs included, among those with room for
 
 From the offers' date, a customer's job goes first to the lowest price, by steps (``admission.price_step``), and only
 then to the one that holds the least. A price counts only while its miner holds less than it delivers in the time a job
-should take (``HoldCap.size``): past that the job would wait, whatever it costs. An agent's turn takes room there is
-now; any other job also waits, no longer, for a cheaper miner that should end a job by then: with every engine full of
-the base task, it would go to the first to call.
+should take (``HoldCap.size``): past that the job would wait, whatever it costs. A job also waits, no longer, for the
+cheaper miners when they should end one by then: with every engine full of the base task, it would go to the first to
+call. A later turn of an agent's episode takes room there is now: only the first one chooses who plays it.
 
 The jobs a miner asks for are dealt out in turn, on paper, to it and to the miners that hold less. It gets its own; the
 others wait ``CLIENT_WAIT_S`` or ``BASE_WAIT_S`` for theirs to call. After that a job is anybody's: none is ever kept
@@ -49,7 +49,7 @@ class Share:
         self.step = self._step(operator, step)
         # The base task has no price: its jobs are dealt out in another order than the customers'.
         self._heaps = {client: [(self._rank(o.operator, o.step, client), n, o) for n, o in enumerate(others)
-                                if o.operator != operator and (o.jobs > 0 or client and self._sooner(o))]
+                                if o.operator != operator and o.jobs > 0]
                        for client in (True, False)}
         for heap in self._heaps.values():
             heapq.heapify(heap)
@@ -57,9 +57,25 @@ class Share:
     def _step(self, operator: str, step: int) -> int:
         return NO_PRICE if step and self._filled(operator) >= 1 else step
 
-    def _sooner(self, other: Other) -> bool:
-        """It is cheaper than the one that asks, and should end a job in time for this one."""
-        return other.soon >= 1 and self._step(other.operator, other.step) < self.step
+    def _soon(self, job, first_only: bool) -> bool:
+        """The cheaper miners that may take ``job`` should end one in time for it: together, for a small one ends few.
+        It is kept for the first of them to call."""
+        if job.job_class == "background" or job.episode_id and job.turn:
+            return False
+        cheaper = [o for o in self._by.values() if o.operator != self.operator and o.soon > 0
+                   and self._step(o.operator, o.step) < self.step and self._may(o, job, first_only)]
+        if sum(o.soon for o in cheaper) < 1:
+            return False
+        left = 1.0
+        for other in cheaper:
+            part = min(left, other.soon)
+            other.soon, left = other.soon - part, left - part
+        return True
+
+    def _may(self, other: Other, job, first_only: bool) -> bool:
+        return (len(job.prompt_tokens) + job.max_tokens <= other.context and len(job.images) <= other.images
+                and (other.first or not first_only) and self.held.get(other.operator, 0) < self.may[other.operator]
+                and (other.units > 0 if job.job_class == "background" else job.units <= other.client_units))
 
     def _rank(self, operator: str, step: int, client: bool) -> tuple[int, float]:
         return self._step(operator, step) if client else 0, self._filled(operator)
@@ -94,7 +110,7 @@ class Share:
         while heap and not dealt:
             rank, n, other = heapq.heappop(heap)
             now = self._rank(other.operator, other.step, client)
-            if other.jobs <= 0 and not (client and self._sooner(other)):
+            if other.jobs <= 0:
                 continue
             if now > rank:                                      # its operator got one meanwhile
                 heapq.heappush(heap, (now, n, other))
@@ -106,22 +122,12 @@ class Share:
             passed.append((self._rank(other.operator, other.step, client), n, other))
         for entry in passed:
             heapq.heappush(heap, entry)
-        return dealt
+        return dealt or self._soon(job, first_only)
 
     def _deal(self, other: Other, job, need: float, first_only: bool) -> bool:
-        background, held = job.job_class == "background", self.held.get(other.operator, 0)
-        now = other.jobs > 0 and (need <= other.tokens or other.idle)
-        soon = not background and not job.episode_id and self._sooner(other)
-        if (len(job.prompt_tokens) + job.max_tokens > other.context or len(job.images) > other.images
-                or not (now or soon) or (first_only and not other.first)
-                or held >= self.may[other.operator]
-                or (other.units <= 0 if background else job.units > other.client_units)):
+        if other.jobs <= 0 or not (need <= other.tokens or other.idle) or not self._may(other, job, first_only):
             return False
-        if now:
-            self._give(other, job, need)
-        else:
-            other.soon -= 1
-            self._count(other, job)
+        self._give(other, job, need)
         return True
 
     def _give(self, other: Other, job, need: float) -> None:

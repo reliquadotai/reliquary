@@ -125,9 +125,10 @@ verified work. Prices are compared by steps of 0.01 USD, rounded up: 0.599999 is
 - **Evaluations and batches** are kept for the cheapest miners that are enough to do them in time: 15 minutes, or three
   times what all the miners together would take if that is longer. When they are not enough, the next price gets what is
   missing, and so on. An order that is late is open to every miner, paid its own offer, or the ceiling without one.
-- **A training run's job** goes to the cheapest miner with room, or to one that should end a job within 5 seconds.
-- **An agent's turn** goes to the cheapest miner with room, without any wait. The next turns of its episode go first to
-  the miner that played the one before.
+- **A training run's job** goes to the cheapest miner with room, or waits up to 5 seconds for one when the
+  cheaper miners, together, should end a job by then.
+- **An agent's first turn** does the same. The next turns of its episode go first to the miner that played the one
+  before, or to the cheapest with room, without any wait.
 - **At the same price**, the miner that holds the least for its size comes first.
 
 A price counts only while you hold less than you deliver in the time a job should take (`over_batch`, below): past that,

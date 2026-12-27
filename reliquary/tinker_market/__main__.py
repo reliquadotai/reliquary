@@ -42,6 +42,11 @@ def managed_loop_secret(task, env) -> bytes | None:
     return secret
 
 
+# A base market reads each order's miners document on its own loop, and a miner's call answers from the last one read, up
+# to this old (2026-12-27: read by the calls, one order after the other, they held every miner's for 10 to 20 s).
+BAN_STALE_S = 120.0
+
+
 class Pay:
     """The corpus pay path of one task (``task.TinkerTask``): its job's record store, miners document and
     settler, kept in line with the registry entry by ``update``."""
@@ -69,6 +74,19 @@ class Pay:
         self.is_banned = ban_check(self.miner_states, self.params, clock=self.clock)
         self.settler.set_cap(settle_cap(task))
         self.settler.set_max_price(task.max_price)
+
+    def banned_now(self, hotkey: str) -> bool | None:
+        """``is_banned`` without waiting, from what ``read_bans`` last read; None past BAN_STALE_S."""
+        from reliquary.corpus.audit_policy import effective_state
+
+        state = self.miner_states.state_within(hotkey, BAN_STALE_S)
+        return None if state is None else effective_state(state, self.clock(), self.params) == "banned"
+
+    async def read_bans(self) -> None:
+        """The miners document read again if it is older than a ban check allows."""
+        from reliquary.validator.corpus_validator import BAN_CHECK_MAX_AGE_SECONDS
+
+        await self.miner_states.state_at_most("", BAN_CHECK_MAX_AGE_SECONDS)
 
     async def refresh(self, read_registry) -> None:
         from reliquary.tinker_market.task import tinker_task
