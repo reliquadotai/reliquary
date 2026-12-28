@@ -203,6 +203,7 @@ class Room:
     credit: float = 0.0
     spare: float = 0.0
     gave: float = 0.0
+    roomless: bool = False      # a customer's job needs no room (``BaseBoard.roomless``)
 
     def take(self, job, need: float, within_s: float, than: float) -> bool:
         """Room for ``job``, of ``need`` tokens (``BaseBoard.need``), now or ``within_s``: kept for it, if the miner has
@@ -211,7 +212,7 @@ class Room:
         if (len(job.prompt_tokens) + job.max_tokens > self.context or len(job.images) > self.images
                 or self.record <= credit or self.spare - credit <= than):
             return False
-        if self.jobs > 0 and (need <= self.tokens or self.idle):
+        if self.jobs > 0 and (need <= self.tokens or self.idle or self.roomless and job.job_class != "background"):
             self.jobs, self.tokens, self.idle = self.jobs - 1, self.tokens - need, False
         elif need <= self.most and 1 <= self.ends * within_s and job.num_samples <= self.soon * within_s:
             self.ends, self.soon = self.ends - 1 / within_s, self.soon - job.num_samples / within_s
@@ -293,8 +294,18 @@ class BaseBoard(JobBoard):
         self.market.rooms[miner] = Room(
             self._clock(), math.inf if max_context is None else max_context, max_images or 0,
             jobs=max_jobs - len(out), tokens=free - sum(self.need(self._jobs[j["job_id"]]) for j in out),
-            most=(given or free) if before is None else max(given or free, before.most))
+            most=(given or free) if before is None else max(given or free, before.most),
+            roomless=self._roomless())
         return out
+
+    def roomless(self, job) -> bool:
+        """A customer's job, while the operators' limit holds (``HoldCap``): that limit, by what each delivers, says how
+        many a miner may hold. The room it says is what the base task leaves: its engine puts the base task aside for a
+        customer's job, and a sequence of the base task ends every few seconds."""
+        return job.job_class != "background" and self._roomless()
+
+    def _roomless(self) -> bool:
+        return self.market.batches.enforced and self.market.pricing.applied
 
     def _room(self, miner: str, free: int) -> int:
         """What ``miner``'s engine has room for: what is free there, less what the jobs it holds will still take
@@ -825,7 +836,8 @@ class BaseMarket:
                 hk, operators[hk], room.jobs, room.tokens, room.context, room.images,
                 client_units=-math.inf if paused else min(self.pricing.allowed(hk, hand.held) - hand.held,
                                                           self._record(hk, in_hand) - hand.units),
-                units=trust.allowance(hk, units) - units, first=hk in firsts, idle=not hand.leased))
+                units=trust.allowance(hk, units) - units, first=hk in firsts, idle=not hand.leased,
+                roomless=room.roomless))
         known = set(operators.values())
         priced = self._offers_first(now)
         if priced:
