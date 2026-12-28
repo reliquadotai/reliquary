@@ -84,12 +84,17 @@ class RemoteEpisodes:
         self._http = httpx.Client(base_url=base_url.rstrip("/"), verify=tls_context(cert, ca), timeout=timeout_s,
                                   transport=transport)
 
-    def run(self, image: str, declared: dict, script: str, *, env_id: str):
+    def run(self, image: str, declared: dict, script: str, *, env_id: str, grading: bytes | None = None):
+        """``grading``: the version's grading files (a gzip tar), sent as ``grading_b64`` for the host to stage."""
+        import base64
+
         import httpx
 
+        body = {"image": image, "env_id": env_id, "declared": declared, "script": script}
+        if grading is not None:
+            body["grading_b64"] = base64.b64encode(grading).decode("ascii")
         try:
-            response = self._http.post("/v1/episode", json={"image": image, "env_id": env_id,
-                                                            "declared": declared, "script": script})
+            response = self._http.post("/v1/episode", json=body)
         except httpx.HTTPError as exc:
             raise RewardInfrastructureError(f"reward_host_unreachable: {exc}") from exc
         if response.status_code != 200:
