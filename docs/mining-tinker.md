@@ -154,6 +154,10 @@ Send what is free in the engine at that very call, while it runs the jobs you ho
 engine that starts again empty, or a second one on the same hotkey, gets less at first: the jobs already leased count
 until they should have ended.
 
+**Customers' jobs need no room: keep your engine full of the base task.** The room you say limits the base task only. A
+customer's job is leased to you even when the base task fills your engine: put it first, and the base task waits for the
+room it leaves. What limits your customers' jobs is `over_batch`, below: what you deliver.
+
 Your leases answer `over_batch` when you hold **all that you deliver in the time a job should take**: your sequences
 delivered per second, over the last 30 minutes, times two minutes plus your mean longest answer at 15 tokens a second.
 It follows what you deliver now: a hotkey that delivers no more counts for no more after 30 minutes, and a new one counts

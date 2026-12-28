@@ -365,6 +365,10 @@ class JobBoard:
         if heartbeat or miner in self._contact:
             self._contact[miner] = self._clock() if now is None else now
 
+    def roomless(self, job) -> bool:
+        """``job`` is leased whatever room its miner says: one call takes no more than ``LEASE_MAX_SAMPLES`` of them."""
+        return False
+
     def lease(self, miner: str, *, max_jobs: int, adapters_held: Iterable[str] = (), free_tokens: int | None = None,
               max_context: int | None = None, max_images: int | None = None) -> list[dict]:
         """``max_images``: the most images a prompt may hold for this miner's engine (None or 0: text jobs only)."""
@@ -406,7 +410,7 @@ class JobBoard:
                     continue
                 client = True
             need = self.need(job)
-            if room is not None:
+            if room is not None and not self.roomless(job):
                 if need > room and not (idle and not out):     # an idle miner takes a job bigger than its space
                     continue
             elif out and samples + job.num_samples > LEASE_MAX_SAMPLES:

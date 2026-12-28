@@ -29,13 +29,15 @@ class Fleet:
     in contact. ``5New`` and ``5Newer`` delivered some so long ago that they are counted on for nothing; any other
     miner has never had a customer's job."""
 
-    def __init__(self, tmp_path, window=4, orders=("o1",)):
+    def __init__(self, tmp_path, window=4, orders=("o1",), roomless=True):
         self.clock, self.dir, self.orders, ids = Clock(), tmp_path, orders, count()
         self.source = SimpleNamespace(
             window_jobs=window, deadline_at=self.clock.t + 3600.0, drained=lambda: False, snapshot=lambda: {},
             progress=lambda: {"remaining_units": 1e6}, on_delivered=lambda job, result: [],
             on_job_failed=lambda job, reason: None, pending_jobs=lambda n: [_job(f"j{next(ids)}") for _ in range(n)])
         self.m = self.market()
+        if not roomless:                    # the room of a customer's job, as before 28 December, or with no limit on
+            self.m.board._roomless = lambda: False
         self.m.refill_once()
         for _ in range(32 // window):
             self.deliver("5Works", self.ask("5Works", window))
@@ -91,7 +93,7 @@ def test_a_customers_job_goes_first_to_a_miner_that_can_be_counted_on_and_has_ro
 
 @pytest.mark.parametrize("room", [{"n": 6}, {"n": 8, "free_tokens": 36}])
 def test_no_more_jobs_are_kept_than_it_has_room_for(tmp_path, room):
-    f = Fleet(tmp_path)
+    f = Fleet(tmp_path, roomless=False)
     f.deliver("5Works", f.ask("5Works", **room))          # four, and room for two more
     assert len(f.ask("5New", 8)) == 2 and f.ask("5Newer", 8) == []
 
@@ -118,7 +120,7 @@ def test_two_miners_with_the_same_record_do_not_wait_for_each_other(tmp_path):
 
 @pytest.mark.parametrize("holds, kept", [(None, 1), ("elastic", 0), ("background", 0)])
 def test_only_an_idle_miner_has_room_for_one_job_of_any_size(tmp_path, holds, kept):
-    f = Fleet(tmp_path)
+    f = Fleet(tmp_path, roomless=False)
     f.deliver("5Works", f.ask("5Works", 8, free_tokens=5))
     f.m._rates.clear()
     if holds is not None:
@@ -157,7 +159,7 @@ def test_a_job_that_a_miner_with_room_does_not_take_is_kept_no_longer(tmp_path):
 
 def test_jobs_too_big_for_the_engine_that_asks_are_checked_once(tmp_path):
     """On a full board a check of each would take a tenth of a second."""
-    f, checked = Fleet(tmp_path), []
+    f, checked = Fleet(tmp_path, roomless=False), []
     assert len(f.ask("5New", 1)) == 1
     f.m._awaits = lambda job, rooms, **kw: checked.append(job)
     assert f.ask("5New", 8, free_tokens=5) == [] and len(checked) == 1
@@ -516,7 +518,7 @@ def test_a_job_refused_by_the_one_with_room_leaves_it_to_the_other_queued_ones(t
 
 
 def test_a_big_job_queued_first_leaves_the_room_to_the_smaller_ones(tmp_path):
-    f = Fleet(tmp_path, window=2)
+    f = Fleet(tmp_path, window=2, roomless=False)
     assert len(f.ask("5New", 1)) == len(f.ask("5Works", 1)) == 1
     f.source.window_jobs, small = 4, f.source.pending_jobs
     f.source.pending_jobs = lambda n: [SampleJob("big", (1, 2), 1, 5, 1.0, (), None, "ab" * 8), *small(n - 1)]
@@ -1287,3 +1289,47 @@ def test_the_state_written_before_the_record_is_read(tmp_path):
     old = {k: v for k, v in f.m.admission.snapshot().items() if k != "work"}
     f.m.admission.restore(old)
     assert _counted_on(f, "5Works") == 0.0
+
+
+# ---- a customer's job needs no room: the engine puts the base task aside for it -----------------------------------
+
+@pytest.mark.parametrize("roomless, taken", [(True, 4), (False, 1)])
+def test_an_engine_full_of_the_base_task_takes_the_customers_jobs(tmp_path, roomless, taken):
+    """Its base task fills all the room it says; a sequence of it ends every few seconds, and the engine puts the rest
+    aside. As before 28 December, it took one job, as an idle engine of any size."""
+    f = Fleet(tmp_path, roomless=roomless)
+    assert len(f.ask("5Works", 8, free_tokens=0)) == taken
+
+
+@pytest.mark.parametrize("roomless, kept", [(True, 4), (False, 1)])
+def test_a_customers_job_waits_for_a_miner_counted_on_whose_engine_is_full_of_the_base_task(tmp_path, roomless, kept):
+    f = Fleet(tmp_path, roomless=roomless)
+    f.deliver("5Works", f.ask("5Works", 8, free_tokens=0))
+    assert len(f.ask("5New", 8)) == 4 - kept
+
+
+def test_the_base_task_still_takes_only_the_room_there_is(tmp_path):
+    f = Fleet(tmp_path)
+    assert len(f.ask("5Works", 8)) == 4                     # not idle now
+    f.m.board.submit(_job("bg"), order="o1", job_class="background")
+    assert not f.m.board.roomless(f.m.board.job("bg"))
+    assert f.ask("5Works", 8, free_tokens=0) == []
+    assert f.ask("5Works", 8) == ["bg"]
+
+
+def test_a_customers_job_with_no_room_needed_is_still_held_to_what_its_operator_delivers(tmp_path):
+    f = Fleet(tmp_path)
+    f.m.batches.limit = lambda hotkey: 2                    # over_batch: HoldCap, by what it delivers
+    assert len(f.ask("5Works", 8, free_tokens=0)) == 2
+
+
+@pytest.mark.parametrize("job_class, roomless, dealt", [
+    ("elastic", True, True), ("elastic", False, False), ("background", True, False)])
+def test_on_paper_a_customers_job_goes_to_an_engine_full_of_the_base_task(job_class, roomless, dealt):
+    from reliquary.base_market.share import Other, Share
+
+    full = Other("5Full", "opB", jobs=4, tokens=0.0, context=1e9, images=0, client_units=1e9, units=1e9,
+                 roomless=roomless)
+    share = Share("opA", [full], {"opA": 10}, {"opA": 100.0, "opB": 100.0}, {"opA": 100.0, "opB": 100.0})
+    job = SimpleNamespace(job_class=job_class, units=1.0, num_samples=1, prompt_tokens=(1, 2), max_tokens=4, images=())
+    assert share._deal(full, job, 50.0, False) is dealt

@@ -1,6 +1,7 @@
 """Which miner a job just queued is for, when there are not enough of them: the one whose operator holds the least for
 its size (``HoldCap``), among those with room for it. For a customer's job, what it holds of customers' jobs: the base
-task fills the room nothing else takes, and a miner full of it may not lose the customers for it. Each gets the share of
+task fills the room nothing else takes, and a miner full of it may not lose the customers for it. Nor does a customer's
+job need room: the engine puts the base task aside for it (``BaseBoard.roomless``). Each gets the share of
 them that its size is of all, the same however many hotkeys or coldkeys it has: its size adds up (``batch.py``).
 
 From the offers' date, a customer's job goes first to the lowest price, by steps (``admission.price_step``), and only
@@ -41,6 +42,7 @@ class Other:
     idle: bool = False         # it takes one job of any size
     step: int = 0              # its price (``Admission.step_of``); the same for all before the offers' date
     soon: float = 0.0          # the jobs it should end within ``CLIENT_WAIT_S``
+    roomless: bool = False     # a customer's job needs no room (``BaseBoard.roomless``)
 
 
 class Share:
@@ -139,7 +141,8 @@ class Share:
         return dealt or self._soon(job, first_only)
 
     def _deal(self, other: Other, job, need: float, first_only: bool) -> bool:
-        if other.jobs <= 0 or not (need <= other.tokens or other.idle) or not self._may(other, job, first_only):
+        roomy = need <= other.tokens or other.idle or other.roomless and job.job_class != "background"
+        if other.jobs <= 0 or not roomy or not self._may(other, job, first_only):
             return False
         self._give(other, job, need)
         return True
