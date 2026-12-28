@@ -122,6 +122,7 @@ def test_check_agentic_customer_env_carries_its_episode_block():
     assert block["episode"]["max_turns"] == 24 and block["episode"]["max_tokens_per_turn"] == 1024
     assert block["episode"]["env_package"] == GATEWAY
     assert validate_episode_block("v_x", block)["episode"] == block["episode"]
+    assert resolved["max_episode_tokens"] <= block["episode"]["max_episode_tokens"]
 
 
 def test_check_agentic_needs_max_turns():
