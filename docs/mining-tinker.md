@@ -129,9 +129,10 @@ verified work. Prices are compared by steps of 0.01 USD, rounded up: 0.599999 is
   cheaper miners, together, should end a job by then.
 - **An agent's first turn** does the same. The next turns of its episode go first to the miner that played the one
   before, or to the cheapest with room, without any wait.
-- **At the same price**, the miner that holds the least for its size comes first.
+- **At the same price**, the miner that holds the fewest customers' jobs for its size comes first.
 
-A price counts only while you hold less than you deliver in the time a job should take (`over_batch`, below): past that,
+A price counts only while you hold fewer customers' jobs than you deliver in the time a job should take (`over_batch`,
+below), the base task left out: past that,
 new jobs would only wait behind yours. Until that date an offer changes nothing in who is served: have yours in place by
 then. At any date, your record counts too (see [Leases](#leases)).
 
@@ -155,16 +156,21 @@ until they should have ended.
 
 Your leases answer `over_batch` when you hold **all that you deliver in the time a job should take**: your sequences
 delivered per second, over the last 30 minutes, times two minutes plus your mean longest answer at 15 tokens a second.
-A limit once reached goes down slowly, by half in 6 hours. All the hotkeys of a coldkey count together, and the limit is
-never under 192 sequences. Under it, a job's number of sequences does not matter: it only has to fit your free memory.
+It follows what you deliver now: a hotkey that delivers no more counts for no more after 30 minutes, and a new one counts
+in full after 30 minutes. It adds up: one engine counts once, whether it delivers under one hotkey or under many, under
+one coldkey or many, and spreading its work over more keys gets it nothing. After a restart of the market your limit
+from before counts, less and less, for 30 minutes. All the hotkeys of a coldkey count together, and the limit is never
+under 192 sequences. Under it, a job's number of sequences does not matter: it only has to fit your free memory.
 Nothing is taken back and nothing is charged: you get new jobs as you deliver the ones you hold. More GPUs deliver more,
 and your limit follows; holding more jobs does not raise it. For a customer's job, only the customers' jobs you hold
 count towards the limit.
 
-When there are not enough jobs for all, a new one goes first to the miner with room that holds the least for its size,
-the base task's jobs included; after 5 seconds (10 for the base task) it is anybody's. Near your limit, the base task
-included, customers' jobs are left to the others for a minute, or a twentieth of their lease if that is longer: they
-would wait behind all you hold. From the cut-off date the price comes before this for customers' jobs
+When there are not enough jobs for all, a new one goes first to the miner with room that holds the least for its size:
+for a customer's job, the fewest customers' jobs, for a job of the base task, the fewest jobs of all; after 5 seconds
+(10 for the base task) it is anybody's. So each miner gets the share of customers' jobs that its size is of all, and
+**filling your engine with the base task costs you no customer's job**: keep it full. Near your limit with customers'
+jobs, new ones are left to the others for a minute, or a twentieth of their lease if that is longer: they would wait
+behind all you hold. From the cut-off date the price comes before this for customers' jobs
 ([Offers](#offers)).
 
 A work unit is one output token, times 1 when the whole sequence (prompt and output) is at most 8,192 tokens, 2.05 up

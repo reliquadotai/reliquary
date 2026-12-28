@@ -6,13 +6,19 @@ from types import SimpleNamespace
 import pytest
 
 from reliquary.base_market import batch as batch_module
-from reliquary.base_market.batch import (AHEAD_S, FLOOR_SEQUENCES, HALF_LIFE_S, KNOWN_SEQUENCES, SPAN_MIN_S,
+from reliquary.base_market.batch import (AHEAD_S, FLOOR_SEQUENCES, KNOWN_SEQUENCES, SPAN_MIN_S,
                                          START_SEQUENCES, WINDOW_S, HoldCap, Lengths, rise)
 from reliquary.base_market.runtime import CALLS_S, KEPT_S, BaseMarket
 from reliquary.base_market.share import BASE_WAIT_S, CLIENT_WAIT_S
 from reliquary.tinker_market.jobs import SampleJob
 from tests.unit.test_base_market_deliveries import Fleet
 from tests.unit.test_base_market_runtime import MODEL, REV, Clock
+
+
+def sized(cap, hotkey, may):
+    """``hotkey`` measured at ``may`` sequences, for as long as the test lasts."""
+    cap._before[hotkey] = may
+    cap._fade = lambda now: 1.0
 
 
 def _run(cap, clock, engines, seconds=3600.0):
@@ -52,7 +58,7 @@ def test_an_operators_hotkeys_share_one_limit():
     clock = Clock()
     cap = HoldCap(clock=clock, coldkey_of={"5A": "cold", "5B": "cold"}.get)
     _run(cap, clock, {"5A": (100, 20.0, 4000, 0), "5B": (100, 20.0, 4000, 0)})
-    assert cap.limit("5A") == cap.limit("5B") == pytest.approx(2 * cap._may["5A"][0], rel=0.02)
+    assert cap.limit("5A") == cap.limit("5B") == pytest.approx(2 * cap._may["5A"], rel=0.02)
     assert cap.limit("5Else") == FLOOR_SEQUENCES
 
 
@@ -65,7 +71,7 @@ def test_the_pace_of_short_answers_says_nothing_of_long_ones():
     assert cap.limit("5A") <= short
 
 
-def test_a_limit_outlives_a_restart_and_a_lack_of_work():
+def test_a_limit_outlives_a_restart_for_as_long_as_a_measure_takes():
     clock = Clock()
     cap = HoldCap(clock=clock)
     _run(cap, clock, {"5A": (400, 20.0, 4000, 0)})
@@ -73,8 +79,51 @@ def test_a_limit_outlives_a_restart_and_a_lack_of_work():
     again = HoldCap(clock=clock)
     again.restore(cap.snapshot())
     assert again.limit("5A") == pytest.approx(limit)
-    clock.t += HALF_LIFE_S
+    clock.t += WINDOW_S / 2
     assert again.limit("5A") == pytest.approx(limit / 2)
+    clock.t += WINDOW_S / 2
+    assert again.limit("5A") == FLOOR_SEQUENCES
+
+
+def test_a_hotkey_that_delivers_no_more_counts_for_no_more():
+    """The highest pace was kept for hours: an engine whose work went round its hotkeys counted for each."""
+    clock = Clock()
+    cap = HoldCap(clock=clock, floor=0)
+    _run(cap, clock, {"5A": (100, 20.0, 4000, 0)})
+    busy = cap.measured("5A")
+    clock.t += WINDOW_S / 2
+    assert cap.measured("5A") == pytest.approx(busy / 2, rel=0.05)
+    clock.t += WINDOW_S / 2 + 1
+    assert cap.measured("5A") == 0.0
+
+
+class _Tape:
+    """The deliveries of a run, to play again under other hotkeys."""
+
+    def __init__(self, clock):
+        self.clock, self.played = clock, []
+
+    def delivered(self, hotkey, leased_at, counts):
+        self.played.append((self.clock.t, leased_at, counts))
+
+
+@pytest.mark.parametrize("turn_s", [120.0, 300.0, 900.0, 3600.0])
+@pytest.mark.parametrize("coldkeys", [True, False])
+def test_an_engine_counts_once_however_many_keys_its_work_goes_round(turn_s, coldkeys):
+    """5F7CYQMX, 28 December: 18 hotkeys, measured at 0.67 sequences per token a second; the others at 0.12 to 0.15."""
+    clock = Clock()
+    tape = _Tape(clock)
+    _run(tape, clock, {"5E": (60, 20.0, 1500, 0)}, seconds=7200.0)
+    keys = [f"5K{n}" for n in range(18)]
+    measures = []
+    for under in (lambda at: "5One", lambda at: keys[int((at - tape.played[0][0]) // turn_s) % len(keys)]):
+        clock.t = tape.played[0][0] - 1.0
+        cap = HoldCap(clock=clock, floor=0, coldkey_of=(lambda hk: None) if coldkeys else (lambda hk: "cold"))
+        for at, leased_at, counts in tape.played:
+            clock.t = at
+            cap.delivered(under(at), leased_at, counts)
+        measures.append(sum(cap.measured(o) for o in {cap.operator(hk) for hk in ["5One", *keys]}))
+    assert measures[0] > 0 and measures[1] == pytest.approx(measures[0], rel=0.01)
 
 
 def test_what_was_delivered_before_a_restart_makes_nobody_smaller():
@@ -172,6 +221,12 @@ def _base(f, n, first=0, samples=1):
                          job_class="background")
 
 
+def _clients(f, n, first=0):
+    """``n`` customers' jobs, just queued."""
+    for i in range(first, first + n):
+        f.m.board.submit(SampleJob(f"c{i}", (1, 2), 1, 4, 1.0, (), None, "ab" * 8), order="o1", job_class="elastic")
+
+
 def _with_room(f, *hks, jobs=8):
     for hk in hks:
         f.ask(hk, 0)
@@ -219,7 +274,7 @@ def test_jobs_too_few_for_all_are_shared_whoever_calls_first(tmp_path):
 
 def test_the_one_that_holds_the_least_of_what_it_may_comes_first(tmp_path):
     f = _only_ours(tmp_path, floor=10)
-    f.m.batches._may["5Big"] = 40.0, f.clock.t
+    sized(f.m.batches, "5Big", 40.0)
     _with_room(f, "5Big", jobs=64)
     _base(f, 10)
     assert len(f.ask("5Small", 10)) == 2 and len(f.ask("5Big", 10)) == 8
@@ -245,7 +300,7 @@ def test_no_job_is_kept_for_one_that_cannot_take_it(tmp_path, gone):
         f.m._silent["5B"] = f.clock.t, 0
     elif gone == "limit":
         f.m.batches.floor = 1
-        f.m.batches._may["5A"] = 100.0, f.clock.t
+        sized(f.m.batches, "5A", 100.0)
         _base(f, 1, first=50)
         job = f.m.board.job("b50")
         job.leased_by, job.lease_expires = "5B", f.clock.t + 60
@@ -258,8 +313,8 @@ def test_a_job_nobody_called_for_is_anybodys(tmp_path, client, wait):
     f = _only_ours(tmp_path, floor=100)
     f.m.admission.trust.verified("5A")
     _with_room(f, "5Works")
-    _base(f, 1, first=50)
-    job = f.m.board.job("b50")
+    (_clients if client else _base)(f, 1, first=50)
+    job = f.m.board.job("c50" if client else "b50")
     job.leased_by, job.lease_expires = "5A", f.clock.t + 60
     if client:
         f.m.board.submit(SampleJob("c", (1, 2), 1, 4, 1.0, (), None, "ab" * 8), order="o1", job_class="elastic")
@@ -275,9 +330,9 @@ def test_a_customers_job_does_not_wait_behind_all_a_miner_near_its_limit_holds(t
     f = _only_ours(tmp_path, floor=10)
     f.m.admission.trust.verified("5A")
     f.ask("5Works", 0)                             # its engine is full now
-    _base(f, holds, first=50)
+    _clients(f, holds, first=50)
     for n in range(50, 50 + holds):
-        job = f.m.board.job(f"b{n}")
+        job = f.m.board.job(f"c{n}")
         job.leased_by, job.lease_expires = "5A", f.clock.t + 600
     f.m.board.submit(SampleJob("c", (1, 2), 1, 4, 1.0, (), None, "ab" * 8), order="o1", job_class="elastic")
     f.clock.t += CLIENT_WAIT_S
@@ -285,6 +340,24 @@ def test_a_customers_job_does_not_wait_behind_all_a_miner_near_its_limit_holds(t
     f.clock.t += KEPT_S - CLIENT_WAIT_S
     f.ask("5Works", 0)
     assert f.ask("5A", 8) == (["c"] if kept else [])
+
+
+@pytest.mark.parametrize("base", [1, 9, 40])
+def test_the_base_task_a_miner_runs_costs_it_no_customers_job(tmp_path, base):
+    """A miner, 28 December: with a card full of the base task it came after the others; it ran 60 sequences of 256."""
+    f = _only_ours(tmp_path, floor=10)
+    for hk in ("5A", "5Works"):
+        f.m.admission.trust.verified(hk)
+    _with_room(f, "5Works")
+    _base(f, base, first=50)
+    for n in range(50, 50 + base):
+        job = f.m.board.job(f"b{n}")
+        job.leased_by, job.lease_expires = "5A", f.clock.t + 600
+    _clients(f, 1, first=90)
+    job = f.m.board.job("c90")
+    job.leased_by, job.lease_expires = "5Works", f.clock.t + 600
+    _clients(f, 1)
+    assert f.ask("5A", 8) == ["c0"], "5Works holds a customer's job, 5A none"
 
 
 def test_a_conversation_stays_with_its_miner(tmp_path):
@@ -484,7 +557,8 @@ def test_a_big_job_goes_to_the_one_that_holds_less_when_it_may_take_it(tmp_path)
 
 def test_a_big_job_is_not_left_for_one_at_its_limit(tmp_path):
     f = _holding(tmp_path, A=20, B=40)
-    f.m.batches.floor, f.m.batches._may["5B"] = 32, (40.0, f.clock.t)
+    f.m.batches.floor = 32
+    sized(f.m.batches, "5B", 40.0)
     _with_room(f, "5B")
     _base(f, 1, first=9000, samples=8)
     assert f.ask("5A", 8) == ["b9000"]
@@ -532,7 +606,7 @@ def test_an_observed_market_counts_the_jobs_others_came_first_for(tmp_path):
 
 def test_the_measures_are_saved_with_the_market(tmp_path):
     f = Fleet(tmp_path)
-    f.m.batches._may["5Works"] = 600.0, f.clock.t
+    f.m.batches._before["5Works"] = 600.0
     f.m.lengths = Lengths()
     _wrote(f.m.lengths, "o1", [4] * KNOWN_SEQUENCES, hotkey="5Works", seconds=2.0)
     f.m.save()

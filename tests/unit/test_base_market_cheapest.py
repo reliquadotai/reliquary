@@ -15,6 +15,7 @@ from reliquary.base_market.runtime import BaseMarket, OrderRuntime
 from reliquary.base_market.share import CLIENT_WAIT_S
 from reliquary.tinker_market.jobs import SampleJob
 from tests.unit.test_base_market_audit import DRAW
+from tests.unit.test_base_market_batch import sized
 from tests.unit.test_base_market_runtime import MODEL, REV, Clock, F, _auth, _task
 
 PRICES = {"5Cheap": 0.30, "5Mid": 0.40, "5Dear": 0.50}
@@ -97,7 +98,7 @@ class Market:
             m.admission.trust.verified(hk)
             m.admission.trust._work.clear()
             assert m.admission.post(hk, usd) is None
-            m.batches._may[hk] = 1000.0, self.clock.t
+            sized(m.batches, hk, 1000.0)
         self.settle(**pace)
 
     def settle(self, **pace):
@@ -156,7 +157,7 @@ def test_jobs_that_no_cheap_miner_can_take_are_for_all(tmp_path):
 
 def test_the_cheapest_gone_or_hoarding_is_no_longer_waited_for(tmp_path):
     f = Market(tmp_path, prompts=500)
-    f.m.batches._may["5Cheap"] = 20.0, f.clock.t
+    sized(f.m.batches, "5Cheap", 20.0)
     assert len(f.ask("5Cheap", 20)) == 20
     f.m.tick()
     assert f.m.admission.first_to == 0.40, "it holds all it delivers in time: more would wait"
@@ -214,7 +215,7 @@ def test_the_cheaper_miners_count_together(tmp_path):
 
 def test_a_cheap_miner_that_holds_too_much_comes_last(tmp_path):
     f = Market(tmp_path, prompts=0)
-    f.m.batches._may["5Cheap"] = 16.0, f.clock.t
+    sized(f.m.batches, "5Cheap", 16.0)
     for k in range(16):
         f.rl(f"h{k}")
     assert len(f.ask("5Cheap", 16)) == 16
