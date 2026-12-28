@@ -708,10 +708,11 @@ class BaseMarket:
                          and self.batches.operator(hk) not in hoards)
 
     def _hoards(self) -> set[str]:
-        """The operators that hold as much as they deliver in the time a job should take (``HoldCap.size``), or more."""
+        """The operators that hold as much of customers' jobs as they deliver in the time a job should take
+        (``HoldCap.size``), or more. The base task fills the room nothing else takes: no hoard."""
         held = defaultdict(int)
         for j in self.board._jobs.values() if self.batches.enforced else ():
-            if j.leased_by is not None:
+            if j.leased_by is not None and j.job_class != "background":
                 held[self.batches.operator(j.leased_by)] += j.num_samples
         return {operator for operator, n in held.items() if n >= self.batches.size(operator)}
 
@@ -810,9 +811,11 @@ class BaseMarket:
     def _share(self, miner: str, in_hand: Mapping[str, InHand], firsts: frozenset[str] = frozenset()) -> Share:
         """What every operator holds and may hold, and the other miners in contact."""
         now, trust, batches, others = self.clock(), self.admission.trust, self.batches, []
-        operators, held = {hk: batches.operator(hk) for hk in {miner, *in_hand, *self.rooms}}, defaultdict(int)
+        operators = {hk: batches.operator(hk) for hk in {miner, *in_hand, *self.rooms}}
+        held, clients = defaultdict(int), defaultdict(int)
         for hk, hand in list(in_hand.items()):
             held[operators[hk]] += sum(j.num_samples for j in hand.leased)
+            clients[operators[hk]] += sum(j.num_samples for j in hand.leased if j.job_class != "background")
         for hk, room in self.rooms.items():
             if hk == miner or now - room.at > CALLS_S or hk in self._silent:
                 continue
@@ -831,7 +834,7 @@ class BaseMarket:
                 other.soon = CLIENT_WAIT_S * self._rate(self._rates, other.hotkey, now, of=3)
         return Share(operators[miner], others, held, {operator: batches.may_hold(operator) for operator in known},
                      {operator: batches.size(operator) for operator in known},
-                     step=self.admission.step_of(miner) if priced else 0)
+                     step=self.admission.step_of(miner) if priced else 0, clients=clients)
 
     def _in_hand(self) -> dict[str, InHand]:
         """Each miner's ``InHand``. After a restart of the market every job gets its time again."""

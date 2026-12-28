@@ -1,5 +1,7 @@
 """Which miner a job just queued is for, when there are not enough of them: the one whose operator holds the least for
-its size (``HoldCap``), the base task's jobs included, among those with room for it.
+its size (``HoldCap``), among those with room for it. For a customer's job, what it holds of customers' jobs: the base
+task fills the room nothing else takes, and a miner full of it may not lose the customers for it. Each gets the share of
+them that its size is of all, the same however many hotkeys or coldkeys it has: its size adds up (``batch.py``).
 
 From the offers' date, a customer's job goes first to the lowest price, by steps (``admission.price_step``), and only
 then to the one that holds the least. A price counts only while its miner holds less than it delivers in the time a job
@@ -43,8 +45,10 @@ class Other:
 
 class Share:
     def __init__(self, operator: str, others: list[Other], held: Mapping[str, int], may: Mapping[str, float],
-                 size: Mapping[str, float], *, step: int = 0) -> None:
+                 size: Mapping[str, float], *, step: int = 0, clients: Mapping[str, int] | None = None) -> None:
+        """``held``: the sequences each operator holds; ``clients``: of customers' jobs (all of them if not given)."""
         self.operator, self.held, self.may, self.size, self.step = operator, dict(held), may, size, step
+        self.clients = dict(held if clients is None else clients)
         self._by = {o.hotkey: o for o in others}
         self.step = self._step(operator, step)
         # The base task has no price: its jobs are dealt out in another order than the customers'.
@@ -55,7 +59,7 @@ class Share:
             heapq.heapify(heap)
 
     def _step(self, operator: str, step: int) -> int:
-        return NO_PRICE if step and self._filled(operator) >= 1 else step
+        return NO_PRICE if step and self._filled(operator, True) >= 1 else step
 
     def _soon(self, job, first_only: bool) -> bool:
         """The cheaper miners that may take ``job`` should end one in time for it: together, for a small one ends few.
@@ -73,22 +77,32 @@ class Share:
         return True
 
     def _may(self, other: Other, job, first_only: bool) -> bool:
+        client = job.job_class != "background"
         return (len(job.prompt_tokens) + job.max_tokens <= other.context and len(job.images) <= other.images
-                and (other.first or not first_only) and self.held.get(other.operator, 0) < self.may[other.operator]
+                and (other.first or not first_only) and self._held(other.operator, client) < self.may[other.operator]
                 and (other.units > 0 if job.job_class == "background" else job.units <= other.client_units))
 
     def _rank(self, operator: str, step: int, client: bool) -> tuple[int, float]:
-        return self._step(operator, step) if client else 0, self._filled(operator)
+        return self._step(operator, step) if client else 0, self._filled(operator, client)
 
-    def _filled(self, operator: str) -> float:
-        return self.held.get(operator, 0) / self.size[operator]
+    def _held(self, operator: str, client: bool) -> int:
+        return (self.clients if client else self.held).get(operator, 0)
+
+    def _filled(self, operator: str, client: bool) -> float:
+        return self._held(operator, client) / self.size[operator]
 
     def _nearly_full(self, operator: str) -> bool:
-        return self.held.get(operator, 0) >= NEARLY_FULL * self.may[operator]
+        """Of customers' jobs: a customer's job waits behind those, the base task makes room for it."""
+        return self._held(operator, True) >= NEARLY_FULL * self.may[operator]
+
+    def _add(self, operator: str, job) -> None:
+        self.held[operator] = self.held.get(operator, 0) + job.num_samples
+        if job.job_class != "background":
+            self.clients[operator] = self.clients.get(operator, 0) + job.num_samples
 
     def took(self, job) -> None:
         """The miner that asks got ``job``."""
-        self.held[self.operator] = self.held.get(self.operator, 0) + job.num_samples
+        self._add(self.operator, job)
 
     def kept_for(self, hotkey: str, job, need: float) -> None:
         """``job`` already waits for ``hotkey`` (``BaseMarket._awaits``)."""
@@ -138,4 +152,4 @@ class Share:
         other.units -= job.units
         if job.job_class != "background":
             other.client_units -= job.units
-        self.held[other.operator] = self.held.get(other.operator, 0) + job.num_samples
+        self._add(other.operator, job)

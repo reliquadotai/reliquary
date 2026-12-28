@@ -6,6 +6,12 @@ longest sequence at ``SLOW_TOK_S``, a wide engine's speed, and ``AHEAD_S`` of wo
 short of work holds less than that, whatever the length of the answers. What a miner declares changes nothing: holding
 more raises no limit, delivering more does.
 
+The measure is what was delivered over the last ``WINDOW_S``, the same time for all, so that it adds up: one engine
+counts once however many hotkeys or coldkeys it delivers under, and whichever of them it moves its work to. A highest
+pace kept for hours did not add up: an engine whose work went round its hotkeys counted for each of them, and so did
+one read over the time since its first job, for a new hotkey. A new operator is measured in full after ``WINDOW_S``; it
+may hold ``floor`` meanwhile. After a restart, what was measured before it counts, less and less, for one ``WINDOW_S``.
+
 ``filled`` is what it holds over what it may: the lowest is served first (``share.py``)."""
 from __future__ import annotations
 
@@ -24,7 +30,6 @@ WINDOW_S = 1800.0              # the deliveries a pace is read from
 SIZE_MIN = 16                  # an operator is never compared as smaller than this, nor a new one as bigger
 START_SEQUENCES = 1024         # an operator not measured yet may hold this many when the market has just started
 SPAN_MIN_S = 600.0             # over no less than this: a first burst is no pace
-HALF_LIFE_S = 6 * 3600.0       # a pace once measured counts half as much this much later: no work is no smaller engine
 TELL_EVERY_S = 600.0           # an operator at its limit, and all the measures, are logged this often
 EVERY_S = 10.0                 # a pace is measured again at most this often
 
@@ -42,7 +47,9 @@ class HoldCap:
         self.mode = mode
         self.clock, self.coldkey_of, self.floor = clock, coldkey_of, floor
         self._jobs: dict[str, deque] = {}                      # hotkey -> (at, leased at, sequences, tokens, longest)
-        self._may: dict[str, tuple[float, float]] = {}         # hotkey -> the sequences it may hold, when measured
+        self._may: dict[str, float] = {}                       # hotkey -> the sequences it may hold, as last measured
+        self._before: dict[str, float] = {}                    # hotkey -> its measure before this start
+        self._started = clock()
         self._measured_at = -math.inf
         self._since: float | None = None                       # the first delivery seen: none is known before it
         self._restored: set[str] = set()                       # the hotkeys measured before this start
@@ -77,25 +84,24 @@ class HoldCap:
         if now - self._measured_at < EVERY_S:
             return
         self._measured_at = now
-        told = []
+        told, may = [], {}
         for hotkey, jobs in list(self._jobs.items()):
             while jobs and now - jobs[0][0] > WINDOW_S:
                 jobs.popleft()
             if not jobs:
                 del self._jobs[hotkey]
                 continue
-            # Its deliveries before ``_since`` are not known: the time before it does not count either.
-            began = max(now - WINDOW_S, self._since, min(leased_at for _, leased_at, *_ in jobs))
-            span = max(SPAN_MIN_S, now - began)
-            pace = sum(sequences for _, _, sequences, *_ in jobs) / span
-            longest = sum(job[4] for job in jobs) / len(jobs)
-            may = pace * (AHEAD_S + longest / SLOW_TOK_S)
-            # The highest it was, not the highest pace: that of short answers says nothing of long ones.
-            self._may[hotkey] = max(may, self._aged(hotkey, now)), now
-            told.append(f"{hotkey[:8]} of {self.operator(hotkey)[:8]} may {self._aged(hotkey, now):.0f} "
-                        f"({sum(job[3] for job in jobs) / span:.0f} tok/s, {longest:.0f} tokens the longest, "
-                        f"{len(jobs)} jobs)")
-        self._may = {hk: m for hk, m in self._may.items() if self._aged(hk, now) >= 0.5}
+            # The same time for all: before ``_since`` nothing is known.
+            span = max(SPAN_MIN_S, now - max(now - WINDOW_S, self._since))
+            # Each sequence for the time it should take: a sum over the jobs, as the measure of the operator is one.
+            may[hotkey] = sum(sequences * (AHEAD_S + longest / SLOW_TOK_S)
+                              for _, _, sequences, _, longest in jobs) / span
+            told.append(f"{hotkey[:8]} of {self.operator(hotkey)[:8]} may {self._read(hotkey, may, now):.0f} "
+                        f"({sum(job[3] for job in jobs) / span:.0f} tok/s, "
+                        f"{sum(job[4] for job in jobs) / len(jobs):.0f} tokens the longest, {len(jobs)} jobs)")
+        self._may = may
+        fade = self._fade(now)
+        self._before = {hk: m for hk, m in self._before.items() if fade > 0.0}
         if told and now - self._told_all >= TELL_EVERY_S and now - self._since >= SPAN_MIN_S:
             self._told_all = now
             logger.info("holds (%s): %s", self.mode, "; ".join(sorted(told)))
@@ -104,16 +110,20 @@ class HoldCap:
                     f"{operator[:8]} {n}" for operator, n in sorted(self._left.items())))
                 self._left = {}
 
-    def _aged(self, hotkey: str, now: float) -> float:
-        may, at = self._may.get(hotkey, (0.0, now))
-        return may * 0.5 ** (max(0.0, now - at) / HALF_LIFE_S)
+    def _fade(self, now: float) -> float:
+        """What counts still of the measures from before this start."""
+        return max(0.0, 1.0 - (now - self._started) / WINDOW_S)
+
+    def _read(self, hotkey: str, may: Mapping[str, float], now: float) -> float:
+        return max(may.get(hotkey, 0.0), self._before.get(hotkey, 0.0) * self._fade(now))
 
     # ---- reads -----------------------------------------------------------------------------------------------
     def measured(self, operator: str) -> float:
         """The sequences ``operator`` may hold by what it delivers alone (0: nothing yet)."""
         self._measure()
         now = self.clock()
-        return sum(self._aged(hk, now) for hk in self._may if self.operator(hk) == operator)
+        return sum(self._read(hk, self._may, now) for hk in {*self._may, *self._before}
+                   if self.operator(hk) == operator)
 
     def may_hold(self, operator: str) -> float:
         return max(float(self.floor), self.measured(operator))
@@ -155,11 +165,15 @@ class HoldCap:
 
     # ---- state -----------------------------------------------------------------------------------------------
     def snapshot(self) -> dict:
-        return {hk: list(m) for hk, m in self._may.items()}
+        self._measure()
+        now = self.clock()
+        # hotkey -> [measure, when]: before 28 December, its highest measure; a market rolled back reads this one so.
+        return {hk: [self._read(hk, self._may, now), now] for hk in {*self._may, *self._before}}
 
     def restore(self, d: Mapping) -> None:
-        self._may = {str(hk): (float(m[0]), float(m[1])) for hk, m in d.items()}
-        self._restored = set(self._may)
+        self._before = {str(hk): float(m[0]) for hk, m in d.items()}
+        self._restored = set(self._before)
+        self._started = self.clock()
 
 
 def rise(held: Iterable[tuple[float, float, float]]) -> float:
