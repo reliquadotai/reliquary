@@ -3,6 +3,7 @@
 The gateway serves a customer version by running, in the task's own box of the version's image:
 
     python -I -m reliquary.customer_env.episode <setup|finalize|grading_setup|score> <task key>
+    python -I -m reliquary.customer_env.episode tool <task key> <tool name> <base64 canonical JSON arguments>
 
 It loads the taskset of the image's manifest, runs that hook of the task on a local runtime of this box and writes
 one JSON line on its protocol descriptor (the original stdout; fd 1 then points at stderr, so nothing the customer's
@@ -10,7 +11,14 @@ code or the agent's prints reads as the result):
 
 * ``{"ok": true, "result": "done"}``: setup, grading_setup or finalize returned;
 * ``{"ok": true, "result": "scored", "rewards": {...}, "metrics": {...}, "reward": x}``: ``Task.score`` ran;
-* ``{"ok": false, "kind": "raised" | "load_failed" | "unknown_task" | "usage", "detail": "..."}``.
+* ``{"ok": true, "result": "tool", "output": "..."}``: a tool of the task (a method marked ``@vf.tool``) answered;
+* ``{"ok": false, "kind": "raised" | "load_failed" | "unknown_task" | "unknown_tool" | "bad_arguments" | "usage",
+  "detail": "..."}``.
+
+Grading files (docs 2026-12-28-customer-grading-files-and-tools.md, in reliquary-envhub): the package's files kept out of
+its image sit in ``RELIQUARY_GRADING_DIR`` when the gateway staged them: in the grading box for every hook, in the
+agent's box for the tools only (they run as the grader uid; the agent, ``setup`` and ``finalize`` cannot read them).
+A tool reads what the agent wrote with ``read_agent_file``.
 
 The gateway classifies the outcome as for a bridged task (``reliquary_sandbox_verifiers.bridge``): no line, or
 ``load_failed``, is ours before the agent's state is applied, graded 0 after.
@@ -29,6 +37,13 @@ from typing import IO, Any
 MANIFEST_PATH = "/opt/reliquary/manifest.json"
 HOOKS = ("setup", "grading_setup", "finalize", "score")
 MAX_DETAIL_CHARS = 2000
+GRADING_DIR_ENV = "RELIQUARY_GRADING_DIR"
+MAX_TOOLS = 32
+MAX_TOOL_OUTPUT_CHARS = 1_000_000
+RESERVED_TOOL_NAMES = frozenset({"bash", "edit", "step"})
+_TOOL_NAME = __import__("re").compile(r"\A[A-Za-z_][A-Za-z0-9_.-]{0,63}\Z")
+_PARAMETER_TYPES = {str: "string", int: "integer", float: "number", bool: "boolean"}
+_CONTEXT_PARAMETERS = frozenset({"self", "runtime", "trace"})
 
 
 class NotServed(ValueError):
@@ -79,14 +94,163 @@ def declaration(task, index: int) -> dict:
     if not isinstance(env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
         raise NotServed("its runtime env is not a mapping of strings")
     turns = messages(task)
+    tools = declared_tools(task)
     body = {
         "key": str(task.key), "index": int(index), "name": data.name, "messages": turns,
         "prompt_sha256": hashlib.sha256(_canonical(turns)).hexdigest(),
         "workdir": data.workdir, "resources": resources, "timeout": data.timeout.model_dump(mode="json"),
         "artifacts": [a.model_dump(mode="json") for a in data.artifacts], "runtime_env": env,
         "task_hash": str(task.hash),
+        # Only when the task has tools: a declaration without keeps its content_sha256.
+        **({"tools": tools} if tools else {}),
     }
     return {**body, "content_sha256": hashlib.sha256(_canonical(body)).hexdigest()}
+
+
+def _tool_methods(task) -> dict[str, Any]:
+    """The task's methods marked ``@vf.tool`` (verifiers' marker: ``tool`` and ``tool_name`` attributes), by tool name.
+    Read from the class, as verifiers' ``discover_decorated`` does, so no property of the task runs."""
+    names = {name for klass in type(task).__mro__ for name, fn in vars(klass).items()
+             if callable(fn) and getattr(fn, "tool", False) is True}
+    found: dict[str, Any] = {}
+    for name in sorted(names):
+        method = getattr(task, name)
+        if getattr(method, "tool", False) is not True:
+            continue  # an undecorated override
+        tool = getattr(method, "tool_name", None) or name
+        if tool in found:
+            raise NotServed(f"two tools are named {tool!r}")
+        found[tool] = method
+    return found
+
+
+def _parameter_schema(annotation: Any, where: str) -> dict:
+    import typing
+
+    if annotation in _PARAMETER_TYPES:
+        return {"type": _PARAMETER_TYPES[annotation]}
+    if typing.get_origin(annotation) is list:
+        (item,) = typing.get_args(annotation) or (None,)
+        if item in _PARAMETER_TYPES:
+            return {"type": "array", "items": {"type": _PARAMETER_TYPES[item]}}
+    raise NotServed(f"{where}: a tool parameter is str, int, float, bool or a list of those")
+
+
+def _signature(method) -> tuple[dict, list[str]]:
+    """(properties, required) of a tool's arguments: every parameter but ``self``, ``runtime`` and ``trace``."""
+    import inspect
+    import typing
+
+    hints = typing.get_type_hints(method)
+    properties, required = {}, []
+    for name, parameter in inspect.signature(method).parameters.items():
+        if name in _CONTEXT_PARAMETERS:
+            continue
+        if parameter.kind not in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY):
+            raise NotServed(f"tool {method.__name__}: *args and **kwargs are not served")
+        if name not in hints:
+            raise NotServed(f"tool {method.__name__}: parameter {name!r} has no annotation")
+        properties[name] = _parameter_schema(hints[name], f"tool {method.__name__}, parameter {name!r}")
+        if parameter.default is parameter.empty:
+            required.append(name)
+    return properties, required
+
+
+def declared_tools(task) -> list[dict]:
+    """The functions the task offers the model besides ``bash`` and ``edit``, as the env spec shows them:
+    ``[{name, description, parameters}]`` sorted by name, or NotServed."""
+    import inspect
+
+    tools = []
+    for name, method in sorted(_tool_methods(task).items()):
+        if not _TOOL_NAME.match(name) or name in RESERVED_TOOL_NAMES:
+            raise NotServed(f"tool name {name!r} is not allowed (bash, edit and step are ours)")
+        properties, required = _signature(method)
+        tools.append({"name": name, "description": (inspect.getdoc(method) or "").strip()[:4000],
+                      "parameters": {"type": "object", "properties": properties, "required": required,
+                                     "additionalProperties": False}})
+    if len(tools) > MAX_TOOLS:
+        raise NotServed(f"more than {MAX_TOOLS} tools")
+    return tools
+
+
+def _arguments(method, raw: str) -> dict:
+    """The call's arguments, checked against the tool's signature (ValueError says why)."""
+    import base64
+
+    try:
+        arguments = json.loads(base64.b64decode(raw, validate=True).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise ValueError("the arguments are not base64 JSON") from None
+    if not isinstance(arguments, dict):
+        raise ValueError("the arguments are a JSON object")
+    properties, required = _signature(method)
+    if unknown := sorted(set(arguments) - set(properties)):
+        raise ValueError(f"unknown arguments {unknown}")
+    if missing := [n for n in required if n not in arguments]:
+        raise ValueError(f"missing arguments {missing}")
+    for name, value in arguments.items():
+        schema = properties[name]
+        values = value if schema["type"] == "array" and isinstance(value, list) else [value]
+        kind = schema["items"]["type"] if schema["type"] == "array" else schema["type"]
+        if (schema["type"] == "array" and not isinstance(value, list)) or not all(_is(v, kind) for v in values):
+            raise ValueError(f"argument {name!r} is not of type {schema['type']}")
+    return arguments
+
+
+def _is(value: Any, kind: str) -> bool:
+    """Whether a JSON value is of a JSON Schema type (a bool is no number)."""
+    if isinstance(value, bool):
+        return kind == "boolean"
+    return isinstance(value, {"string": str, "integer": int, "number": (int, float), "boolean": bool}[kind])
+
+
+def read_agent_file(path: str, max_bytes: int = 1 << 20) -> str:
+    """What the agent wrote at ``path``, for a tool (it runs as another uid than the agent): a regular file of a user
+    other than this process's, opened without following a link, at most ``max_bytes``; else ValueError. Without this
+    check, the agent points a link (or a hard link) at a grading file and the tool shows it."""
+    import stat
+
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as exc:
+        raise ValueError(f"cannot open {path}: {exc.strerror}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid == os.geteuid() or st.st_nlink != 1:
+            raise ValueError(f"{path} is not a file the agent wrote")
+        data = os.read(fd, max_bytes + 1)
+    finally:
+        os.close(fd)
+    if len(data) > max_bytes:
+        raise ValueError(f"{path} is over {max_bytes} bytes")
+    return data.decode("utf-8", "replace")
+
+
+async def run_tool(task, name: str, raw_arguments: str) -> dict:
+    """Run the task's tool ``name`` here with the call's arguments; its exception is a ``raised`` result."""
+    from verifiers.v1.utils.decorators import invoke
+
+    method = _tool_methods(task).get(name)
+    if method is None:
+        return {"ok": False, "kind": "unknown_tool", "detail": name[:200]}
+    try:
+        arguments = _arguments(method, raw_arguments)
+    except (ValueError, NotServed) as exc:
+        return {"ok": False, "kind": "bad_arguments", "detail": str(exc)[:MAX_DETAIL_CHARS]}
+    runtime = box_runtime(task.data.workdir or "/")
+    await runtime.start()
+    try:
+        context = {"runtime": runtime, **arguments}
+        if "trace" in __import__("inspect").signature(method).parameters:
+            context["trace"] = grading_trace(task)
+        result = invoke(method, context)
+        if __import__("inspect").isawaitable(result):
+            result = await result
+    except Exception as exc:
+        return {"ok": False, "kind": "raised", "detail": f"{type(exc).__name__}: {exc}"[:MAX_DETAIL_CHARS]}
+    output = result if isinstance(result, str) else json.dumps(result, default=str)
+    return {"ok": True, "result": "tool", "output": output[:MAX_TOOL_OUTPUT_CHARS]}
 
 
 def grading_trace(task):
@@ -171,10 +335,12 @@ def main(argv: list[str] | None = None, *, load_task=_load_task, out: IO[bytes] 
         from reliquary.customer_env.worker import protocol_stdout
 
         out = protocol_stdout()
-    if len(args) != 2 or args[0] not in HOOKS:
-        _write(out, {"ok": False, "kind": "usage", "detail": f"usage: <{'|'.join(HOOKS)}> <task key>"})
+    tool = len(args) == 4 and args[0] == "tool"
+    if not tool and (len(args) != 2 or args[0] not in HOOKS):
+        _write(out, {"ok": False, "kind": "usage",
+                     "detail": f"usage: <{'|'.join(HOOKS)}> <task key> | tool <task key> <name> <base64 JSON>"})
         return 2
-    hook, key = args
+    hook, key = args[:2]
     try:
         task = load_task(key)
     except KeyError:
@@ -182,6 +348,13 @@ def main(argv: list[str] | None = None, *, load_task=_load_task, out: IO[bytes] 
         return 0
     except Exception as exc:
         _write(out, {"ok": False, "kind": "load_failed", "detail": f"{type(exc).__name__}: {exc}"[:MAX_DETAIL_CHARS]})
+        return 0
+    if tool:
+        mask = os.umask(0o077)  # what the tool writes (a temporary copy of a grading file) stays its own
+        try:
+            _write(out, asyncio.run(run_tool(task, args[2], args[3])))
+        finally:
+            os.umask(mask)
         return 0
     if hook == "grading_setup" and not callable(getattr(task, "grading_setup", None)):
         _write(out, {"ok": True, "result": "done"})
@@ -195,4 +368,5 @@ if __name__ == "__main__":  # pragma: no cover
     sys.exit(main())
 
 
-__all__ = ["HOOKS", "NotServed", "declaration", "main", "messages", "run_hook", "summary"]
+__all__ = ["GRADING_DIR_ENV", "HOOKS", "NotServed", "declaration", "declared_tools", "main", "messages",
+           "read_agent_file", "run_hook", "run_tool", "summary"]
