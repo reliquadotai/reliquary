@@ -69,6 +69,14 @@ def test_the_judge_reads_the_jobs_thresholds():
     assert eval_draw.judge([edit], DrawJudge(0.98, 8, 6.0, 3.0))[0]
 
 
+def test_two_far_misses_are_refused_and_charged_whatever_the_tolerance():
+    wide = DrawJudge(0.94, 8, 8.0, 3.0)
+    base = dict(n_positions=1000, n_stochastic=500, n_drawn_exact_match=998, max_cdf_miss=1 - math.exp(-6.0))
+    assert eval_draw.judge([_diag(**base, n_far_miss=1)], wide)[0]
+    ok, detail = eval_draw.judge([_diag(**base, n_far_miss=2)], wide)
+    assert not ok and detail["penalty"] is True
+
+
 def test_the_auditor_judges_with_the_jobs_thresholds():
     from reliquary.validator.corpus_auditor import CorpusAuditor
 

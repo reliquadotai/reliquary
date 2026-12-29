@@ -196,7 +196,8 @@ class AuditCoordinator:
                  load_tests: Callable[[], Iterable[str]] | None = None,
                  clock: Callable[[], float] = time.time, state_path: str | Path,
                  on_routing_stats: Callable[[str, str, int, int, int, int], object] | None = None,
-                 replay_floor: float | None = None,
+                 replay_floor: float | None = None, base_floor: float | None = None,
+                 base_gap: float | None = None,
                  lease_s: float = AUDIT_LEASE_S, token_budget: int = MAX_LEASE_TOKENS, pool=None,
                  customers: Callable[[str], bool] = lambda order: True) -> None:
         self.base, self.model_id, self.model_revision = base, model_id, model_revision
@@ -206,6 +207,7 @@ class AuditCoordinator:
         self.reveals, self.commitment_of, self.load_tests = reveals, commitment_of, load_tests
         self.clock, self.state_path = clock, Path(state_path)
         self.on_routing_stats, self.replay_floor = on_routing_stats, replay_floor
+        self.base_floor, self.base_gap = base_floor, base_gap
         self.lease_s, self.token_budget = float(lease_s), int(token_budget)
         self.customers = customers                       # whether an order is a customer's, not the base task
         self._verdict_s = HOLD_S                         # from a customer's delivery to its verdict, the slow ones more
@@ -528,7 +530,8 @@ class AuditCoordinator:
                                               score.routing.cells_over, score.routing.cells, item["prompt_len"] - 1)
                     except Exception:  # noqa: BLE001 - the verdict does not wait on the group window
                         logger.exception("base market audit: routing statistic not recorded")
-                ok, detail = judge([diagnostics_from_wire(score.draw)], self._policy(item["order"], replay))
+                ok, detail = judge([diagnostics_from_wire(score.draw)],
+                                   self._policy(item["order"], replay, item.get("adapter")))
                 outcome = {"passed": ok, "audited": True, "reason": None if ok else REASON_DRAW_MISMATCH,
                            "forced_draw": detail, "charge": not ok and bool(detail.get("penalty", True))}
             counts["passed" if outcome["passed"] else "refused"] += 1
@@ -591,7 +594,7 @@ class AuditCoordinator:
         from reliquary.corpus.draw_audit import diagnostics_from_wire
         from reliquary.corpus.eval_draw import REASON_DRAW_MISMATCH, judge
 
-        policy = self._policy(item["order"], replay)
+        policy = self._policy(item["order"], replay, item.get("adapter"))
         outs = [None if o is None else dict(o) for o in item["skipped"]]
         for part in item["parts"]:
             if part["state"] != "scored":
@@ -617,18 +620,24 @@ class AuditCoordinator:
                 "reason": failed[0]["reason"] if failed else None, "charge": any(o.get("charge") for o in outs),
                 "spans": outs}
 
-    def _policy(self, order: str, replay: bool):
-        """The order's judge; on a replay base its match floor is the family's."""
+    def _policy(self, order: str, replay: bool, adapter: str | None = None):
+        """The order's judge; on a replay base its match floor is the family's, and a sequence served without an
+        adapter takes the family's base judge (``MoeAudit.base_draw_floor``, ``base_gap_tolerance``)."""
         policy = self.judge_of(order)
         if not replay or self.replay_floor is None:
             return policy
+        floor, gap = self.replay_floor, None
+        if adapter is None:
+            floor, gap = self.base_floor if self.base_floor is not None else floor, self.base_gap
         if policy is not None:
-            return dataclasses.replace(policy, floor_rate=self.replay_floor)
+            return dataclasses.replace(policy, floor_rate=floor,
+                                       gap_tolerance=policy.gap_tolerance if gap is None else gap)
         from reliquary.corpus import eval_draw
         from reliquary.corpus.job import DrawJudge
 
-        return DrawJudge(floor_rate=self.replay_floor, grace=eval_draw.EVAL_MATCH_GRACE,
-                         gap_tolerance=eval_draw.EVAL_GAP_TOLERANCE, terminal_gap=eval_draw.EVAL_TERMINAL_GAP)
+        return DrawJudge(floor_rate=floor, grace=eval_draw.EVAL_MATCH_GRACE,
+                         gap_tolerance=eval_draw.EVAL_GAP_TOLERANCE if gap is None else gap,
+                         terminal_gap=eval_draw.EVAL_TERMINAL_GAP)
 
     # ---- upkeep ----------------------------------------------------------------------------------------------
     async def sweep(self, *, finish: bool = True) -> None:
@@ -1237,6 +1246,7 @@ def for_market(market, *, records_of: Callable[[str], Any], params_of: Callable[
                load_tests: Callable[[], Iterable[str]] | None = None) -> AuditCoordinator:
     """The coordinator of a ``BaseMarket``'s orders, on its ledger, trust ramp, reveals and board; set as
     ``market.audit``."""
+    moe = market.family.moe_audit if market.reveals is not None and market.family is not None else None
     coordinator = AuditCoordinator(
         base=f"{market.model_id}@{market.revision}", model_id=market.model_id, model_revision=market.revision,
         records_of=records_of, params_of=params_of, judge_of=judge_of, randomness=randomness,
@@ -1245,8 +1255,9 @@ def for_market(market, *, records_of: Callable[[str], Any], params_of: Callable[
         load_tests=load_tests, clock=market.clock, state_path=market.state / "audit.json", pool=market.audit_pool,
         customers=lambda order: _customers(market, order),
         on_routing_stats=market.on_routing_stats if market.reveals is not None else None,
-        replay_floor=(market.family.moe_audit.draw_floor if market.reveals is not None and market.family is not None
-                      and market.family.moe_audit is not None else None))
+        replay_floor=moe.draw_floor if moe is not None else None,
+        base_floor=moe.base_draw_floor if moe is not None else None,
+        base_gap=moe.base_gap_tolerance if moe is not None else None)
     market.audit = coordinator
     return coordinator
 

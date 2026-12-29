@@ -98,11 +98,14 @@ FAMILIES: tuple[Family, ...] = (
                 vision_provider="miles_plugins.models.qwen3_8_next.model_provider.get_qwen3_8_next_mm_model_provider"),
         stack="qwen4",
         moe_audit=MoeAudit(
-            replay=True, draw_floor=0.95, inv_epsilon=0.1, group_size=16, group_threshold=0.0030, top_k=8,
+            # Room for FP8 weights on the base model: 260 answers replayed (2026-12-29), refused at 0.94 / 8 against
+            # 0.95 / 4: bf16 0 % (0 %), FP8 1.5 % (4.6 %). Routing cells over: bf16 0.22 %, FP8 0.83 % (windows of
+            # 16: at most 1.0 %), GPTQ 4-bit 3.6 %, NVFP4 17 %.
+            replay=True, draw_floor=0.95, base_draw_floor=0.94, base_gap_tolerance=8.0,
+            inv_epsilon=0.1, group_size=16, group_threshold=0.0150, top_k=8,
             calibrated_on="2026-12-16 H200: replay match 0.992; V2 forced-draw trace 2026-12-18; "
                           "rank-32 adapters worst 0.960 (2026-12-18); multi-turn episodes to 60k (2026-12-19)",
-            group_bands=(32768,), group_thresholds=(0.0030, 0.0040), group_min_rows=32768,
-            group_early_factor=2.0,
+            group_min_rows=32768, group_early_factor=2.0,
         ),
         # 1x H200, full batches, no prefix cache (LoRA market phase 0, 2026-12-18)
         market_factors=MarketFactors((8192, 32768, 65536), (1.00, 2.05, 3.06, 5.45), 0.076),

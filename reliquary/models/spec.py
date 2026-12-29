@@ -75,7 +75,11 @@ class MoeAudit:
     ``group_bands`` (increasing row positions) and ``group_thresholds`` (one more than the bounds) give the group
     threshold of a row by its position: ``group_thresholds[b]`` holds for rows below ``group_bands[b]`` and at or
     past the previous bound, the last one for rows at or past the last bound. With no bands every row takes
-    ``group_threshold``."""
+    ``group_threshold``.
+
+    ``draw_floor`` is the match floor of a sequence served with an adapter; ``base_draw_floor`` and
+    ``base_gap_tolerance`` judge one served on the base model alone (None: as with an adapter). They leave room for
+    faithful optimised weights (FP8), which are not measured under an adapter."""
     replay: bool
     draw_floor: float
     inv_epsilon: float
@@ -91,6 +95,8 @@ class MoeAudit:
     group_min_rows: int = 0
     # Short of group_min_rows, the window still fails over this many times its allowance (0: it waits).
     group_early_factor: float = 0.0
+    base_draw_floor: float | None = None
+    base_gap_tolerance: float | None = None
 
     def group_allowance(self, *, first_row: int, rows: int, layers: int) -> float:
         """The cells over a sequence may carry in its group window: ``layers`` times the threshold of each of rows

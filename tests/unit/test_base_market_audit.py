@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -684,6 +685,21 @@ def test_replay_item_feeds_routing_stats_and_uses_the_family_floor(tmp_path):
     plain.deliver()
     plain.sweep()
     assert plain.score(plain.claim(), LONG) == {"passed": 0, "refused": 1, "requeued": 0}, "0.98 floor elsewhere"
+
+
+@pytest.mark.parametrize("adapter, exact, gap, passed", [
+    (None, 945, 6.0, 1), (None, 935, 0.5, 0), (None, 945, 9.0, 0),            # the base judge: 0.94, 8
+    ("a" * 64, 945, 0.5, 0), ("a" * 64, 960, 6.0, 0), ("a" * 64, 960, 0.5, 1),   # with an adapter: 0.95, 4
+])
+def test_a_sequence_without_an_adapter_takes_the_base_judge(tmp_path, adapter, exact, gap, passed):
+    env, _, _ = _replay_env(tmp_path)
+    env.coord.base_floor, env.coord.base_gap = 0.94, 8.0
+    lease = env.claim()
+    for item in env.coord._items.values():
+        item["adapter"] = adapter
+    out = _score_routing(env, lease, {**LONG, "exact": exact, "max_miss": 1 - math.exp(-gap)},
+                         {"cells_over": 2, "cells": 400})
+    assert (out["passed"], out["refused"]) == (passed, 1 - passed)
 
 
 def test_replay_item_without_routing_stats_is_requeued(tmp_path):

@@ -171,10 +171,28 @@ def _allowances(groups):
     return [row[0] for row in groups.db.execute("SELECT allowance FROM groups ORDER BY seq")]
 
 
+def test_qwen4s_window_takes_fp8_and_not_four_bits(tmp_path):
+    """Cells over measured on 2026-12-29: FP8 0.83 %, at most 1.0 % over 16 answers; GPTQ 4-bit 3.6 %."""
+    from reliquary.models.registry import family_by_id
+
+    _, groups, _, on_stats = _books(tmp_path, family_by_id("qwen4-35b-a3b"))
+    cells = 2400 * 40
+    for k in range(40):
+        on_stats("fp8", f"j{k}", 0, int(cells * 0.010), cells, 100)
+    assert groups.strikes() == []
+    for k in range(16):
+        on_stats("int4", f"j{k}", 0, int(cells * 0.036), cells, 100)
+    assert [s.hotkey for s in groups.strikes()] == ["int4"]
+
+
 def test_a_banded_familys_statistic_carries_the_allowance_of_its_rows(tmp_path):
+    from dataclasses import replace
+
     from reliquary.models.registry import family_by_id
 
     family = family_by_id("qwen4-35b-a3b")
+    family = replace(family, moe_audit=replace(family.moe_audit, group_bands=(32768,),
+                                               group_thresholds=(0.0030, 0.0040)))
     _, groups, _, on_stats = _books(tmp_path, family)
     on_stats("5M", "j1", 0, 3, 100 * 40, 32700)
     on_stats("5M", "j2", 0, 3, 100 * 40, None)            # first row unknown: cells times the threshold

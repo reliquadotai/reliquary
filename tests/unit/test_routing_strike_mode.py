@@ -10,7 +10,7 @@ from tests.unit.test_base_market_runtime import _pay_recorder, _replay_market
 
 def _fail_group(m):
     """Sixteen sequences over the threshold: a failing window."""
-    verdicts = [m.on_routing_stats("5X", f"j{i}", 0, 1000, 1000 * 40, None) for i in range(16)]
+    verdicts = [m.on_routing_stats("5X", f"j{i}", 0, 2000, 1000 * 40, None) for i in range(16)]
     assert verdicts == [None] * 16
 
 

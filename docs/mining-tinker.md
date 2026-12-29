@@ -46,6 +46,29 @@ Useful options: `--max-loras` (adapters in one batch, default 8), `--max-jobs` (
 most 64 and fewer than the next one), `--max-adapters-on-disk` (LRU cache, default 64), `--work-dir` (the adapters, and
 the routings the audit can ask for: keep it across restarts), `--max-num-seqs`, `--gpu-memory-utilization`.
 
+### Faster weights (FP8)
+
+You choose how you run the model, as long as your samples stay faithful to the original weights. The official FP8
+weights do:
+
+```sh
+  --base-model Qwen/Qwen4-35B-A3B --weights Qwen/Qwen4-35B-A3B-FP8
+```
+
+`--base-model` stays the market's model: it is what your samples are audited against. What the audit asks of a sample
+served on the base model alone:
+
+- at least 94 % of its drawn tokens are the ones the original model draws, on the routing you committed;
+- no token is further than 8 from the draw's pick (Gumbel score), and fewer than two are further than 4;
+- over your last 16 audited samples or more, at most 1.5 % of the routing choices are ones the original model would
+  not make.
+
+On 260 answers (29 December 2026), the original weights had none refused and FP8 1.5 %. The two 4-bit versions tried
+had 18 % and 45 % refused: a refused sample is not paid, and one far from the draw counts as a confirmed failure.
+
+**Samples served with a LoRA adapter keep a stricter rule** (95 %, no token further than 4): FP8 has not been measured
+under an adapter. The market may give you such jobs at any time, so expect more refusals on them with FP8.
+
 ### Image prompts (Qwen4)
 
 Some Qwen4 jobs show images: an agentic env's screenshots or renders, a managed LoRA order's image prompts. Start the
