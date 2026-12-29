@@ -1145,3 +1145,33 @@ def test_verdicts_are_written_beside_a_long_upkeep_and_one_order_failing_does_no
 
     asyncio.run(run())
     assert flushed.count("o1") >= 2 and flushed.count("o2") >= 2 and len(pruned) >= 2
+
+
+def test_dropping_expired_routings_leaves_the_book_free_most_of_the_time(tmp_path, monkeypatch):
+    """The book is locked while one is dropped: on 2026-12-29 every reveal waited behind the clean-up."""
+    import time
+    import types
+
+    from reliquary.base_market import runtime as rt
+
+    m = _market(tmp_path, {"o1": _task("o1")})
+    spans = []
+
+    def prune():
+        began = time.monotonic()
+        time.sleep(0.02)
+        spans.append((began, time.monotonic()))
+        return 1
+
+    m.reveals = types.SimpleNamespace(prune=prune)
+
+    async def run():
+        loop = asyncio.create_task(m.prune_forever())
+        await asyncio.sleep(0.7)
+        loop.cancel()
+        await asyncio.gather(loop, return_exceptions=True)
+
+    asyncio.run(run())
+    assert len(spans) >= 2
+    for (began, ended), (after, _) in zip(spans, spans[1:]):
+        assert after - ended >= (ended - began) * (1 / rt.PRUNE_SHARE - 1) * 0.9

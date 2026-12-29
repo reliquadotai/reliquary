@@ -75,6 +75,7 @@ SETTLED_RECHECK_S = 3600.0        # a retired order with nothing left to pay is 
 # out, so that the records only grew).
 JOURNAL_COMPACT_S, JOURNAL_COMPACT_BYTES = 60.0, 256 << 20
 JOURNAL_COMPACT_SHARE = 0.02
+PRUNE_SHARE = 0.1                 # of the time spent dropping expired routings: the book is locked meanwhile
 PAY_FLUSH_DOCS = 2048             # verdict documents of one order written before the next order's turn
 PROBATION_VIEW_S = 2.0            # whether new miners are let in, read by every auction view, is at most this old
 # The base task's jobs on the board: those leased plus BACKGROUND_QUEUED_PER_MINER queued per live miner (at least
@@ -1708,12 +1709,13 @@ class BaseMarket:
 
     async def prune_forever(self) -> None:
         while True:
-            dropped = 0
+            dropped, began = 0, time.monotonic()
             try:
                 dropped = await self._prune_reveals()
             except Exception:  # noqa: BLE001 - the next pass retries
                 logger.exception("base market: expired routings not dropped; retried")
-            await asyncio.sleep(0.2 if dropped else UPKEEP_EVERY_S)
+            took = time.monotonic() - began
+            await asyncio.sleep(took * (1 / PRUNE_SHARE - 1) if dropped else UPKEEP_EVERY_S)
 
     async def upkeep_once(self, *, alone: bool = True) -> None:
         """``alone``: no ``pay_forever`` nor ``prune_forever`` runs beside it, so it does their work as well."""

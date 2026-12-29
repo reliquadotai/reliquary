@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS reveals (base TEXT NOT NULL, job_id TEXT NOT NULL, id
 CREATE INDEX IF NOT EXISTS reveals_open ON reveals(base, state, requested);
 CREATE INDEX IF NOT EXISTS reveals_closed ON reveals(base, closed) WHERE closed IS NOT NULL;
 """
-PRUNE_BATCH = 16                  # closed rows dropped in one transaction (some hundred KB of routing each)
+PRUNE_BATCH = 1                   # closed rows dropped in one transaction: the book is locked meanwhile (MB each)
 WAL_KEPT_BYTES = 256 << 20        # the write-ahead file is cut back to this once copied to the database
 
 _OUTCOME = {"revealed": "revealed", "missed": "missed", "failed": "invalid"}
@@ -50,6 +50,7 @@ class RevealBook:
         self.db = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.execute("PRAGMA secure_delete=OFF")     # a dropped routing's pages are freed, not written over
         self.db.execute(f"PRAGMA journal_size_limit={WAL_KEPT_BYTES}")
         self.db.executescript(_SCHEMA)
 
