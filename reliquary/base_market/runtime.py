@@ -1460,6 +1460,23 @@ class BaseMarket:
                                task_id, job.job_id, now - job.created)
                 self.board._leave(job.job_id, failure=UNSERVED)
 
+    def _spend_tail(self, task_id: str, runtime: OrderRuntime) -> None:
+        """The base task's last jobs, once its shard has nothing left to issue: one a miner already let go, or one
+        queued for ``UNSERVED_SPEND_S`` that no miner took (too long for every engine), is given up, its slots spent.
+        Its shard then ends as any, its verdicts and records taken, and the plan's next one starts: the miners' engines
+        never wait empty for a straggler. A job given up while leased is lost to its miner: one sequence of the base
+        task."""
+        from reliquary.base_market.orders import UNSERVED, UNSERVED_SPEND_S
+
+        if runtime.source.to_issue():
+            return
+        now = self.clock()
+        for job in [j for j in self.board._jobs.values() if j.order_id == task_id and not j.episode_id]:
+            if job.let_go or (job.leased_by is None and now - _free_since(job) >= UNSERVED_SPEND_S):
+                logger.warning("base market: base task %s: its last job %s given up (let go %d times); its slots spent",
+                               task_id, job.job_id, len(job.let_go))
+                self.board._leave(job.job_id, failure=UNSERVED)
+
     def _refill(self, task_id: str, runtime: OrderRuntime, doubt: tuple[int, Any] | None = None,
                 rooms: deque = deque()) -> int:
         """Up to the order's window of jobs on the board: the jobs queued. Leased ones are counted, until the offers'
@@ -1537,6 +1554,8 @@ class BaseMarket:
                     await self._finish(task_id, runtime)
                     continue
                 self._spend_unserved(task_id)
+                if runtime.background:
+                    self._spend_tail(task_id, runtime)
                 self._refill(task_id, runtime)
             if task_id in self._journals and not getattr(source, "episodic", False) and source.drained():
                 self._close_journal(task_id)

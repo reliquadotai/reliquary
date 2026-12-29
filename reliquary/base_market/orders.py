@@ -401,6 +401,10 @@ class OrderSource:
             left += effort * sum(self._status(p, s) in (TODO, ISSUED) for s in range(n))
         return left, whole
 
+    def to_issue(self) -> bool:
+        """A slot is left to do: a job of the order may still be queued."""
+        return any(self._has_todo(p) for p in self._open)
+
     @property
     def complete(self) -> bool:
         """Every slot passed or spent."""
