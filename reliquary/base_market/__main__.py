@@ -7,6 +7,7 @@ and rates), ``RELIQUARY_BASE_MARKET_COMPAT_UNTIL`` (epoch: from then on miners w
 ``RELIQUARY_BASE_MARKET_BATCH_LIMIT``: a miner holds what it delivers in the time a job should take, and whoever holds
 the least is served first (``batch.py``, ``share.py``): ``enforce`` (default), ``observe`` (measured and logged, nothing
 changed) or ``off``;
+``RELIQUARY_BASE_MARKET_FRONTS``: the processes that hold its port before it (``front.py``; default 3, 0: none);
 ``RELIQUARY_BASE_MARKET_MAX_CONTEXT``: the base's context in tokens (else the family's largest RL fit).
 
 Agentic (signed-sandbox) orders of the base are played here by the orchestrator (``episodes.EpisodeSource``): its
@@ -31,6 +32,8 @@ from reliquary.agentic.runner import runner_factory_for  # noqa: F401 - re-expor
 from reliquary.sandbox.orchestrator import (  # noqa: F401 - re-exported (shared with the loop)
     ORCHESTRATOR_SESSION_PREFIX, orchestrator_sessions, orchestrator_sessions_on, orchestrator_status,
 )
+
+from reliquary.base_market.front import CORE_KEEPALIVE_S
 
 logger = logging.getLogger("reliquary.base_market")
 
@@ -441,9 +444,24 @@ def serve(args) -> None:
     # them. An order let go is still freed, by its reference count.
     gc.collect()
     gc.freeze()
-    app = build_base_app(market, validator_hotkey=args.validator_hotkey, verify=not args.no_verify)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info", loop=LOOP,
+    fronts = market_fronts(market, args, os.environ)
+    app = build_base_app(market, validator_hotkey=args.validator_hotkey, verify=not args.no_verify, fronts=fronts)
+    where = {"host": args.host, "port": args.port} if fronts is None else {"uds": fronts.core}
+    uvicorn.run(app, **where, log_level="info", loop=LOOP, timeout_keep_alive=CORE_KEEPALIVE_S,
                 timeout_graceful_shutdown=SHUTDOWN_REQUESTS_S)
+
+
+def market_fronts(market, args, env: Mapping):
+    """The processes that hold the market's port before it (``front``), None when set to 0."""
+    from reliquary.base_market.front import FrontPool, fronts_from_env
+
+    count = fronts_from_env(env)
+    if not count:
+        return None
+    book = market.reveals
+    return FrontPool(count, host=args.host, port=args.port, validator_hotkey=args.validator_hotkey,
+                     verify=not args.no_verify,
+                     book=None if book is None else (str(book.path.resolve()), book.base, book.deadline_s))
 
 
 # How long a stop waits for the requests in flight. Without a bound the miners' open calls held it until it was killed,

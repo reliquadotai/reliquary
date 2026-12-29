@@ -97,12 +97,14 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
                  view: Callable[[], dict] = lambda: {"kind": "tinker", "open": True, "environments": {}},
                  verify: bool = True, now: Callable[[], float] = time.time,
                  checkpoints: OrderCheckpoints | None = None, reveals: RevealBook | None = None,
-                 routing_stats: Callable[[str, str, int, int, int, int], object] | None = None) -> APIRouter:
+                 routing_stats: Callable[[str, str, int, int, int, int], object] | None = None,
+                 checked: Callable[[], bool] = lambda: False) -> APIRouter:
     """``gateway_auth(token)``: the gateway pod's bearer (``executor_trainer_auth`` of the task). ``admit``: may this hotkey mine here (registered, not banned): True, or the refusal's reason (a str), sync or
     async. ``on_delivery(job_id, miner, tokens per sequence)``: a submission accepted (the ledger's record of who
     delivered what). ``on_verdicts``: the pay ledger's intake; its return value is sent back to the gateway.
     ``routing_stats(miner, job_id, index, cells_over, cells, first_row)``: one replayed sequence's statistic over
-    its completion rows (``first_row``: its prompt's last token)."""
+    its completion rows (``first_row``: its prompt's last token). ``checked()``: a front of this market already
+    checked this request's signature (``base_market.front``)."""
     router = APIRouter()
 
     async def gateway(request: Request) -> bool:
@@ -119,7 +121,7 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
         at = body.get("at")
         if type(at) is not int or abs(now() - at) > CLOCK_SKEW_S:
             return _error(401, "stale or missing 'at'")
-        if verify and not check(body, validator_hotkey=validator_hotkey, path=path):
+        if verify and not checked() and not check(body, validator_hotkey=validator_hotkey, path=path):
             return _error(401, "bad signature")
         verdict = admit(hotkey)
         if inspect.isawaitable(verdict):

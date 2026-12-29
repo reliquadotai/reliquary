@@ -6,6 +6,10 @@ the routing (``revealed`` when it decodes, has the sequence's row count and matc
 moves the pending deadlines (``extend``). Each closed request is reported
 once to ``on_outcome(hotkey, outcome, sequence_key)`` with outcome ``"revealed" | "missed" | "invalid"``.
 
+Several processes may open the same file (the base market's fronts take the reveals, its core asks for them). One
+opened with ``on_outcome`` None reports nothing: what it closes waits in the file, in the same transaction, for the
+``report`` of the process that has a callback.
+
 Rows are keyed by ``(base, job_id, idx)`` in one SQLite file (WAL, one connection, its own lock); closed rows are
 kept ``retention_s`` after they close.
 """
@@ -25,8 +29,11 @@ CREATE TABLE IF NOT EXISTS reveals (base TEXT NOT NULL, job_id TEXT NOT NULL, id
     state TEXT NOT NULL, closed REAL, routing BLOB, PRIMARY KEY (base, job_id, idx));
 CREATE INDEX IF NOT EXISTS reveals_open ON reveals(base, state, requested);
 CREATE INDEX IF NOT EXISTS reveals_closed ON reveals(base, closed) WHERE closed IS NOT NULL;
+CREATE TABLE IF NOT EXISTS outcomes (seq INTEGER PRIMARY KEY AUTOINCREMENT, base TEXT NOT NULL,
+    job_id TEXT NOT NULL, idx INTEGER NOT NULL, miner TEXT NOT NULL, outcome TEXT NOT NULL);
 """
 PRUNE_BATCH = 1                   # closed rows dropped in one transaction: the book is locked meanwhile (MB each)
+BUSY_S = 30.0                     # how long a write waits for another process's
 WAL_KEPT_BYTES = 256 << 20        # the write-ahead file is cut back to this once copied to the database
 
 _OUTCOME = {"revealed": "revealed", "missed": "missed", "failed": "invalid"}
@@ -39,7 +46,7 @@ def sequence_key(job_id: str, idx: int) -> str:
 class RevealBook:
     def __init__(self, path: str | Path, *, base: str, shape: RoutingShape, deadline_s: float,
                  now: Callable[[], float] = time.time,
-                 on_outcome: Callable[[str, str, str], None] = lambda hotkey, outcome, key: None,
+                 on_outcome: Callable[[str, str, str], None] | None = lambda hotkey, outcome, key: None,
                  retention_s: float = 14400.0) -> None:
         self.base, self.shape, self.deadline_s = base, shape, float(deadline_s)
         self.retention_s = float(retention_s)
@@ -47,7 +54,7 @@ class RevealBook:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.Lock()
-        self.db = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None)
+        self.db = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None, timeout=BUSY_S)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.execute("PRAGMA secure_delete=OFF")     # a dropped routing's pages are freed, not written over
@@ -121,13 +128,29 @@ class RevealBook:
                             (float(gap_s), self.base))
 
     def sweep(self) -> None:
-        """Requests past their deadline become ``missed``. ``prune`` drops the closed ones."""
+        """What the other processes closed, reported; then requests past their deadline become ``missed``. ``prune``
+        drops the closed ones."""
+        self.report()
         now = self._now()
         with self.lock:
             late = self.db.execute("SELECT job_id, idx, miner FROM reveals WHERE base=? AND state='pending' "
                                    "AND requested<?", (self.base, now - self.deadline_s)).fetchall()
         for job_id, idx, miner in late:
             self._close(job_id, int(idx), miner, "missed")
+
+    def report(self) -> int:
+        """The outcomes left by the processes that report nothing, in the order they closed; how many. Taken from the
+        file first: one is never counted twice against its miner."""
+        if self._on_outcome is None:
+            return 0
+        with self.lock:
+            if self.db.execute("SELECT 1 FROM outcomes WHERE base=? LIMIT 1", (self.base,)).fetchone() is None:
+                return 0
+            taken = sorted(self.db.execute("DELETE FROM outcomes WHERE base=? RETURNING seq, miner, outcome, job_id, "
+                                           "idx", (self.base,)).fetchall())
+        for _, miner, outcome, job_id, idx in taken:
+            self._on_outcome(miner, outcome, sequence_key(job_id, idx))
+        return len(taken)
 
     def prune(self, limit: int = PRUNE_BATCH) -> int:
         """At most ``limit`` rows closed ``retention_s`` ago dropped; how many were. A backlog dropped in one
@@ -145,15 +168,25 @@ class RevealBook:
 
     def _close(self, job_id: str, index: int, miner: str, state: str, routing: bytes | None = None) -> str:
         """Close a pending row; the outcome is reported only by the call that closed it."""
+        outcome = _OUTCOME[state]
         with self.lock:
-            changed = self.db.execute(
-                "UPDATE reveals SET state=?, closed=?, routing=? WHERE base=? AND job_id=? AND idx=? "
-                "AND state='pending'", (state, self._now(), routing, self.base, job_id, int(index))).rowcount
-            if not changed:
-                current = self.db.execute("SELECT state FROM reveals WHERE base=? AND job_id=? AND idx=?",
-                                          (self.base, job_id, int(index))).fetchone()
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                changed = self.db.execute(
+                    "UPDATE reveals SET state=?, closed=?, routing=? WHERE base=? AND job_id=? AND idx=? "
+                    "AND state='pending'", (state, self._now(), routing, self.base, job_id, int(index))).rowcount
+                if not changed:
+                    current = self.db.execute("SELECT state FROM reveals WHERE base=? AND job_id=? AND idx=?",
+                                              (self.base, job_id, int(index))).fetchone()
+                elif self._on_outcome is None:
+                    self.db.execute("INSERT INTO outcomes(base, job_id, idx, miner, outcome) VALUES(?,?,?,?,?)",
+                                    (self.base, job_id, int(index), miner, outcome))
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
         if not changed:
             return _OUTCOME[current[0]]
-        outcome = _OUTCOME[state]
-        self._on_outcome(miner, outcome, sequence_key(job_id, index))
+        if self._on_outcome is not None:
+            self._on_outcome(miner, outcome, sequence_key(job_id, index))
         return outcome

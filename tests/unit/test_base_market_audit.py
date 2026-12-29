@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import threading
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -586,11 +587,19 @@ def test_validating_adapter_in_the_registry_gets_a_load_test(tmp_path):
     add("e3" * 32, "validating", family="qwen3-8b")
     env = Env(tmp_path, kind="eval")
     env.coord.load_tests = validating_lister(registry, "qwen4-35b-a3b", clock=env.clock)
+    listed, main = [], threading.get_ident()
+    real = registry.list
+    registry.list = lambda status: listed.append(threading.get_ident()) or real(status)
+    env.coord.load_tests()
+    env.coord.load_tests.wait()
     lease = env.claim()
     assert [(i.load_test, i.adapter["sha256"]) for i in lease.items] == [(True, "e1" * 32)]
     add("e4" * 32, "validating")
     assert env.claim() is None, "listed again only after its cache"
     env.clock.t += 61
+    env.coord.load_tests()
+    env.coord.load_tests.wait()
+    assert len(listed) == 2 and main not in listed, "read beside the market's loop, one adapter after the other"
     assert env.claim().items[0].adapter["sha256"] == "e4" * 32
 
 

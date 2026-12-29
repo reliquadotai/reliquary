@@ -172,3 +172,39 @@ def test_expired_rows_are_dropped_a_batch_at_a_time_the_oldest_first(tmp_path):
     assert book.prune(3) == 3 and book.state("j2", 0) is None and book.state("j3", 0) == "revealed"
     assert book.prune(3) == 1 and book.prune(3) == 0
     assert book.routing("j4", 0) == canon and book.state("open", 0) == "missed"
+
+
+def test_what_a_front_closed_is_counted_once_by_the_core(tmp_path):
+    core, outcomes = _book(tmp_path)
+    front = RevealBook(tmp_path / "routing.sqlite3", base=BASE, shape=SHAPE, deadline_s=600.0, now=Clock(),
+                       on_outcome=None)
+    canon = _canonical(3)
+    for job in ("j1", "j2"):
+        core.request(job, 0, _commitment(canon))
+    assert front.open_for("5Miner") == [("j1", 0), ("j2", 0)]
+    assert front.reveal("5Miner", "j2", 0, encode_routing(canon)) == "revealed"
+    assert front.reveal("5Miner", "j1", 0, encode_routing(bytes([0, 1, 2, 4] * 3))) == "invalid"
+    assert front.reveal("5Miner", "j2", 0, encode_routing(canon)) == "revealed", "asked again: the same answer"
+    assert core.routing("j2", 0) == canon and outcomes == []
+    assert front.report() == 0
+    core.sweep()
+    core.sweep()
+    assert outcomes == [("5Miner", "revealed", "j2/0"), ("5Miner", "invalid", "j1/0")], "in the order they closed"
+
+
+def test_an_outcome_whose_count_fails_is_not_counted_twice(tmp_path):
+    seen = []
+
+    def on_outcome(*a):
+        seen.append(a)
+        raise OSError("disk")
+
+    core = RevealBook(tmp_path / "routing.sqlite3", base=BASE, shape=SHAPE, deadline_s=600.0, now=Clock(),
+                      on_outcome=on_outcome)
+    front = RevealBook(tmp_path / "routing.sqlite3", base=BASE, shape=SHAPE, deadline_s=600.0, now=Clock(),
+                       on_outcome=None)
+    core.request("j1", 0, _commitment(_canonical(3)))
+    front.reveal("5Miner", "j1", 0, "junk")
+    with pytest.raises(OSError):
+        core.report()
+    assert core.report() == 0 and len(seen) == 1
