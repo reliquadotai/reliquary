@@ -16,8 +16,9 @@ ARG MILES_IMAGE=radixark/miles:v0.2.0
 FROM ${MILES_IMAGE}
 
 ARG MILES_REPO=https://github.com/reliquadotai/miles.git
-# main after #8 (Qwen4 LoRA RL on image prompts: --tinker-vision, the Qwen4 mm provider), with #7 (sample deadline)
-ARG MILES_COMMIT=286554cff181b81f969ed6f13352c24fd2ded2dc
+# main after #9 (layer inputs no longer pinned through the backward, chunked QSA scoring: 64k-token LoRA episodes)
+# and #8 (Qwen4 LoRA RL on image prompts: --tinker-vision, the Qwen4 mm provider), with #7 (sample deadline)
+ARG MILES_COMMIT=da947658b03601613cd162817fa83bb026f702b8
 
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 

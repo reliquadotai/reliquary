@@ -88,11 +88,13 @@ FAMILIES: tuple[Family, ...] = (
         (Base("Qwen/Qwen4-35B-A3B", "c93e56b88723044caa5fb44d752795e41f7a0cc8", "qwen4-35B-A3B"),),
         # Turns rendered by the harness's own qwen4 module, under native@1 only (agentic.renderers)
         _tasks(("batch", "eval", "agentic", "rl_lora")), "reliquary-harness:qwen4@", (),
-        # EP2 on 2 H200, 32768 tokens per GPU: on one H200 (a ~114 GB base) a managed run filled the card and its
-        # trainer died at step 11 (OOM, 2026-12-20); two hold the experts in halves with room for multi-turn
-        # episodes. TP stays 1: TP2 turns on sequence parallel, which the routing stats refuse.
+        # EP2 on 2 H200: on one H200 (a ~114 GB base) a managed run filled the card and its trainer died at step 11
+        # (OOM, 2026-12-20); two hold the experts in halves. 65536 tokens per GPU with fused log-probs on the Miles
+        # commit of Dockerfile.trainer-miles-qwen4 (reliquadotai/miles#9, layer inputs no longer pinned through the
+        # backward): one 65536-token datum peaked at 119.7 GB per card (2026-12-29), 38.9 GB idle. TP stays 1: TP2
+        # turns on sequence parallel, which the routing stats refuse.
         LoraSpec(("H200",), 1, 32, "reliquary_qwen4", "reliquary_qwen4_disable_thinking", native_targets="attn,mlp",
-                allowed_targets=QWEN4_LORA_TARGETS, gateway_context=32768, ep=2,
+                allowed_targets=QWEN4_LORA_TARGETS, gateway_context=65536, ep=2, log_probs_backend="fused",
                 vision_provider="miles_plugins.models.qwen3_8_next.model_provider.get_qwen3_8_next_mm_model_provider"),
         stack="qwen4",
         moe_audit=MoeAudit(

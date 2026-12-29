@@ -343,5 +343,5 @@ def test_a_harbor_version_trains_native_on_qwen4(served_registry):
                          customer_env=lambda name, account: _record("harbor"),
                          customer_source=lambda name: _Source([BUILDABLE]))["environments"]
     assert row["episode"]["episode"]["harness"] == QWEN4_PIN
-    # The quote says what an episode can hold: the LoRA gateway's 32768 tokens, under the RL cap of 65536.
-    assert row["episode"]["episode"]["max_episode_tokens"] == 65536 and row["max_episode_tokens"] == 32768
+    # The quote says what an episode can hold: the RL cap of 65536, which the LoRA gateway now holds.
+    assert row["episode"]["episode"]["max_episode_tokens"] == 65536 and row["max_episode_tokens"] == 65536

@@ -901,7 +901,7 @@ def test_a_loop_bounds_episodes_by_its_gateway_context():
     from reliquary.models.registry import family_for_repo
 
     qwen4 = family_for_repo("Qwen/Qwen4-35B-A3B")
-    assert agentic_rl.loop_context(qwen4, {}) == 32768
+    assert agentic_rl.loop_context(qwen4, {}) == 65536
     assert agentic_rl.loop_context(qwen4, {"RELIQUARY_BASE_MARKET_MAX_CONTEXT": "16384"}) == 16384
     from reliquary.base_market.__main__ import base_context
 
