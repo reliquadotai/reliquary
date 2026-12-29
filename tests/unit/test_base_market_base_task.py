@@ -621,3 +621,76 @@ def test_a_retired_base_shard_turns_final_once_settled_and_is_never_reloaded(tmp
     again = _market(tmp_path, records, clock=clock, base_prompts=1, retired=retired, active=active)
     assert BASE_ORDER not in again.orders, "nor after a restart"
     again.close()
+
+
+# ---- a shard's last jobs never keep the engines waiting -----------------------------------------------------------
+
+def _let_go(m, clock, job_id, miner):
+    """``miner`` let ``job_id`` go: its lease ran out."""
+    m.board.job(job_id).lease_expires = clock.t - 1.0
+    m.board.note_contact(miner, clock.t, heartbeat=True)
+    m.board.sweep(clock.t)
+
+
+def _verdicts(m):
+    for sid in list(m.orders[BASE_ORDER].source.awaiting()):
+        m.on_order_verdict(BASE_ORDER, sid, True)
+
+
+def test_a_shards_last_job_a_miner_let_go_is_given_up_and_the_next_shard_starts(tmp_path):
+    clock, retired = Clock(), []
+    m = _market(tmp_path, Records(), clock=clock, base_prompts=2, retired=retired)
+    asyncio.run(m.upkeep_once())
+    first, last = (j["job_id"] for j in m.board.lease("5Miner", max_jobs=10, free_tokens=100_000))
+    m.board.submit_result("5Miner", first, _seqs(4))
+    _let_go(m, clock, last, "5Miner")
+    assert [j["job_id"] for j in m.board.lease("5Other", max_jobs=10, free_tokens=100_000)] == [last]
+    asyncio.run(m.upkeep_once())
+    assert m.board.job(last) is None, "let go once, its shard has nothing more to issue: given up while leased"
+    _verdicts(m)
+    asyncio.run(m.upkeep_once())
+    assert retired == [BASE_ORDER]
+    m.close()
+
+
+def test_a_shards_last_jobs_in_hand_are_waited_for_until_let_go(tmp_path):
+    clock, retired = Clock(), []
+    m = _market(tmp_path, Records(), clock=clock, base_prompts=2, retired=retired)
+    asyncio.run(m.upkeep_once())
+    leases = [j["job_id"] for j in m.board.lease("5Miner", max_jobs=10, free_tokens=100_000)]
+    asyncio.run(m.upkeep_once())
+    assert all(m.board.job(job_id) is not None for job_id in leases), "never let go: they should come"
+    m.close()
+
+
+def test_a_job_let_go_is_not_given_up_while_its_shard_has_more_to_issue(tmp_path):
+    clock = Clock()
+    m = _market(tmp_path, Records(), clock=clock, base_prompts=80)      # more than a window (64)
+    asyncio.run(m.upkeep_once())
+    [job_id] = [j["job_id"] for j in m.board.lease("5Miner", max_jobs=1, free_tokens=100_000)]
+    _let_go(m, clock, job_id, "5Miner")
+    asyncio.run(m.upkeep_once())
+    assert m.orders[BASE_ORDER].source.to_issue()
+    assert m.board.job(job_id) is not None and m.board.job(job_id).let_go
+    m.close()
+
+
+def test_a_shards_last_job_no_engine_takes_is_given_up_in_the_end(tmp_path):
+    from reliquary.base_market.orders import UNSERVED_SPEND_S
+
+    clock, retired = Clock(), []
+    m = _market(tmp_path, Records(), clock=clock, base_prompts=2, retired=retired)
+    asyncio.run(m.upkeep_once())
+    first, last = sorted(m.board._jobs)
+    [lease] = m.board.lease("5Miner", max_jobs=1, free_tokens=100_000)
+    m.board.submit_result("5Miner", lease["job_id"], _seqs(4))
+    left = last if lease["job_id"] == first else first
+    asyncio.run(m.upkeep_once())
+    assert m.board.job(left) is not None, "queued a while only"
+    clock.t += UNSERVED_SPEND_S
+    asyncio.run(m.upkeep_once())
+    assert m.board.job(left) is None
+    _verdicts(m)
+    asyncio.run(m.upkeep_once())
+    assert retired == [BASE_ORDER]
+    m.close()
