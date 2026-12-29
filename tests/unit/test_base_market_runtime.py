@@ -1175,3 +1175,115 @@ def test_dropping_expired_routings_leaves_the_book_free_most_of_the_time(tmp_pat
     assert len(spans) >= 2
     for (began, ended), (after, _) in zip(spans, spans[1:]):
         assert after - ended >= (ended - began) * (1 / rt.PRUNE_SHARE - 1) * 0.9
+
+
+def test_an_orders_long_record_write_does_not_hold_the_others_upkeep(tmp_path):
+    """2026-12-29: no episode started for 7 minutes, behind the records of a burst."""
+    import types
+
+    m = _market(tmp_path, {"o1": _task("o1"), "o2": _task("o2")})
+    started, flushing = [], []
+
+    async def run():
+        release = asyncio.Event()
+
+        async def slow():
+            flushing.append("o1")
+            await release.wait()
+
+        async def failing():
+            flushing.append("o2")
+            raise OSError("bucket down")
+
+        async def upkeep():
+            started.append(1)
+
+        m.save_source = lambda *_a, **_k: None
+        m._drop_orphan_turns = lambda *_a, **_k: None
+        m.orders["o1"].source = types.SimpleNamespace(flush=slow, episodic=True, settle=lambda: None,
+                                                      upkeep=upkeep, running=set)
+        m.orders["o2"].source = types.SimpleNamespace(flush=failing, episodic=True, settle=lambda: None,
+                                                      upkeep=upkeep, running=set)
+        for _ in range(3):
+            await asyncio.wait_for(m._source_upkeep(alone=False), 1.0)
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        assert len(started) == 6, "each order's episodes start at every pass"
+        assert flushing.count("o1") == 1, "one write at a time an order"
+        assert flushing.count("o2") >= 2, "a failed one is tried again"
+        release.set()
+        await asyncio.gather(*m._flushes.values())
+        await m._source_upkeep(alone=False)
+        await asyncio.sleep(0)
+        assert flushing.count("o1") == 2
+        await asyncio.gather(*m._flushes.values())
+
+    asyncio.run(run())
+
+
+def test_a_stop_ends_the_running_episodes_although_a_miner_keeps_a_call_open(tmp_path, monkeypatch):
+    """Killed after a minute behind open calls, the market never ended them: their boxes kept 30 of a gateway's 32
+    places (2026-12-29)."""
+    import inspect
+    import socket
+    import time
+    import types
+
+    import uvicorn
+
+    from reliquary.base_market import __main__ as serve
+    from reliquary.base_market import runtime as rt
+    from reliquary.base_market.runtime import build_base_app
+
+    monkeypatch.setattr(rt, "STOP_EPISODES_S", 0.5)
+
+    text = inspect.getsource(serve)
+    assert text.count("uvicorn.run(") == text.count("timeout_graceful_shutdown=SHUTDOWN_REQUESTS_S") == 2
+    m = _market(tmp_path, {"o1": _task("o1"), "o2": _task("o2"), "o3": _task("o3")})
+    ended, saved = [], []
+
+    async def forever():
+        await asyncio.sleep(3600)
+
+    def source(name, fails):
+        async def stop():
+            ended.append(name)
+            if fails:
+                raise OSError("gateway down")
+            if name == "o3":
+                await asyncio.sleep(3600)
+        return types.SimpleNamespace(episodic=True, stop=stop)
+
+    m.run_forever = forever
+    m.save = lambda: saved.append(len(ended))
+    app = build_base_app(m, validator_hotkey="5V", verify=False)
+
+    @app.get("/held")
+    async def held():
+        await asyncio.sleep(3600)
+
+    async def run():
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error",
+                                               timeout_graceful_shutdown=1))
+        serving = asyncio.create_task(server.serve())
+        while not server.started:
+            await asyncio.sleep(0.01)
+        for name in m.orders:
+            m.orders[name].source = source(name, name == "o1")
+        saved.clear()
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"GET /held HTTP/1.1\r\nHost: x\r\n\r\n")
+        await writer.drain()
+        await asyncio.sleep(0.2)
+        began = time.monotonic()
+        server.should_exit = True
+        await asyncio.wait_for(serving, 10)
+        writer.close()
+        return time.monotonic() - began
+
+    assert asyncio.run(run()) < 5
+    assert sorted(ended) == ["o1", "o2", "o3"], "one that fails or lasts does not keep the others"
+    assert saved and saved[-1] == 3, "the state is written after them"

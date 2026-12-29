@@ -233,7 +233,8 @@ def serve_lab(args) -> None:
         market.on_verdicts = logged
     asyncio.run(market.refresh())
     app = build_base_app(market, validator_hotkey=args.validator_hotkey or "5Lab", verify=not args.no_verify)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info", loop=LOOP)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info", loop=LOOP,
+                timeout_graceful_shutdown=SHUTDOWN_REQUESTS_S)
 
 
 def market_settler_kw(task, market) -> dict | None:
@@ -441,9 +442,13 @@ def serve(args) -> None:
     gc.collect()
     gc.freeze()
     app = build_base_app(market, validator_hotkey=args.validator_hotkey, verify=not args.no_verify)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info", loop=LOOP)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info", loop=LOOP,
+                timeout_graceful_shutdown=SHUTDOWN_REQUESTS_S)
 
 
+# How long a stop waits for the requests in flight. Without a bound the miners' open calls held it until it was killed,
+# before the running episodes were ended: their boxes kept their gateway's places for hours (2026-12-29).
+SHUTDOWN_REQUESTS_S = 5
 DRAND_ROUNDS_KEPT = 4096             # over three hours of rounds
 
 
