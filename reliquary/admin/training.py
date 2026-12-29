@@ -615,6 +615,19 @@ def native_agentic_block(name: str, template: Mapping[str, Any], *, max_turns: i
     return validate_episode_block(episode_env_alias(name), block)
 
 
+def episode_token_limit(family, episode: Mapping[str, Any], environ: Mapping[str, str] | None = None) -> int:
+    """The tokens one episode of a managed loop can hold, prompt, turns and tool outputs together: the block's
+    ``max_episode_tokens`` bounded by the loop's context (``agentic_rl.loop_context``: the base's and the family's
+    LoRA gateway's), as the loop itself bounds it. A turn longer than this ends on context length."""
+    import os
+
+    from reliquary.lora_rl.agentic_rl import loop_context
+
+    context = loop_context(family, os.environ if environ is None else environ)
+    limit = int(episode["max_episode_tokens"])
+    return limit if context is None else min(limit, int(context))
+
+
 def lora_mix_check(model: str, environments, training: LoraTraining | None, *, account: str | None,
                    customer_env, runner: Mapping[str, Any] | None, running: int, limit: int,
                    now: float | None = None, customer_source=None, customer_identity=None,
@@ -757,7 +770,8 @@ def lora_mix_check(model: str, environments, training: LoraTraining | None, *, a
         row = {"name": env.name, "share_bps": env.share_bps,
                "max_new_tokens": length if cap is None else min(length, cap), "thinking": thinking}
         if episode is not None:
-            row.update(max_turns=int(env.max_turns), episode=episode)
+            row.update(max_turns=int(env.max_turns), episode=episode,
+                       max_episode_tokens=episode_token_limit(family, episode["episode"]))
         if images:
             row["images"] = True
         if served is not None:
