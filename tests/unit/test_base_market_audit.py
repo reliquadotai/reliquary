@@ -1287,6 +1287,27 @@ def test_verdict_writes_go_out_in_parallel_and_a_failed_one_stays_in_the_outbox(
     assert env.ledger.unwritten() == 0 and len(records.verdicts) == pending
 
 
+def test_a_verdict_waits_for_its_record_and_a_flush_takes_the_oldest_first(tmp_path):
+    records = LatentRecords(latency=0.0)
+    env = Env(tmp_path, kind="gen", prompts=24, samples=2, records=records)
+    env.sampled()
+    env.deliver()
+    env.sweep()
+    env.clock.t += HOLD_S + 1
+    env.sweep()
+    sids = [s for (s,) in env.ledger.db.execute("SELECT submission_id FROM outbox ORDER BY received_at")]
+    outbox = env.source._outbox
+    assert len(sids) > 10 and set(sids) <= set(outbox), "no record written yet"
+    held = outbox.__contains__
+    assert asyncio.run(env.ledger.flush(records, JOB, held=held)) == 0 and not set(records.verdicts) & set(sids)
+    for sid in sids[1:8]:
+        del outbox[sid]
+    assert asyncio.run(env.ledger.flush(records, JOB, held=held, limit=5)) == 5
+    assert set(records.verdicts) & set(sids) == set(sids[1:6])
+    assert asyncio.run(env.ledger.flush(records, JOB, held=held)) == 2
+    assert env.ledger.unwritten() == len(sids) - 7
+
+
 def test_base_task_load_drains_at_bucket_latency(tmp_path):
     """Two minutes of a base task at ~200 sequences a minute, every bucket call 90 ms: each upkeep turn (records,
     decisions, verdict documents) stays short and the held backlog drains; the verdicts finish on their own task."""

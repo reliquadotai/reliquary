@@ -75,6 +75,7 @@ SETTLED_RECHECK_S = 3600.0        # a retired order with nothing left to pay is 
 # out, so that the records only grew).
 JOURNAL_COMPACT_S, JOURNAL_COMPACT_BYTES = 60.0, 256 << 20
 JOURNAL_COMPACT_SHARE = 0.02
+PAY_FLUSH_DOCS = 2048             # verdict documents of one order written before the next order's turn
 PROBATION_VIEW_S = 2.0            # whether new miners are let in, read by every auction view, is at most this old
 # The base task's jobs on the board: those leased plus BACKGROUND_QUEUED_PER_MINER queued per live miner (at least
 # BACKGROUND_WINDOW_MIN), BACKGROUND_WINDOW_MAX in all. A hotkey's share is bounded by its trust, not a job count.
@@ -1674,7 +1675,48 @@ class BaseMarket:
             self.reveals.extend(gap)
         return gap
 
-    async def upkeep_once(self) -> None:
+    async def _flush_pay(self) -> int:
+        """Every order's verdict documents written, ``PAY_FLUSH_DOCS`` an order, the shortest queues first; how many.
+        A sequence's waits for its record: a reader of the bucket never finds the verdict alone."""
+        written = 0
+        orders = [(t, o) for t, o in [*self.orders.items(), *self.detached.items()] if o.pay is not None]
+        for task_id, order in sorted(orders, key=lambda pair: self.ledger.unwritten(pair[0])):
+            queued = getattr(order.source, "_outbox", None) or {}
+            try:
+                written += await self.ledger.flush(order.pay.records, order.pay.job_id,
+                                                   self._observer(task_id, order), only_order=task_id,
+                                                   held=queued.__contains__, limit=PAY_FLUSH_DOCS)
+            except Exception:  # noqa: BLE001 - retried next pass, the documents stay queued
+                logger.exception("base market: order %s verdicts not written; retried", task_id)
+        return written
+
+    async def pay_forever(self) -> None:
+        """On its own loop: behind a burst's records, in the upkeep, 100,000 verdicts waited for hours
+        (2026-12-29)."""
+        while True:
+            written = 0
+            try:
+                written = await self._flush_pay()
+            except Exception:  # noqa: BLE001 - the next pass retries
+                logger.exception("base market verdict flush failed")
+            await asyncio.sleep(1.0 if written >= PAY_FLUSH_DOCS else UPKEEP_EVERY_S)
+
+    async def _prune_reveals(self) -> int:
+        """A batch of expired routings dropped, off the loop."""
+        prune = getattr(self.reveals, "prune", None)
+        return 0 if prune is None else await asyncio.to_thread(prune)
+
+    async def prune_forever(self) -> None:
+        while True:
+            dropped = 0
+            try:
+                dropped = await self._prune_reveals()
+            except Exception:  # noqa: BLE001 - the next pass retries
+                logger.exception("base market: expired routings not dropped; retried")
+            await asyncio.sleep(0.2 if dropped else UPKEEP_EVERY_S)
+
+    async def upkeep_once(self, *, alone: bool = True) -> None:
+        """``alone``: no ``pay_forever`` nor ``prune_forever`` runs beside it, so it does their work as well."""
         steps: dict[str, float] = {}
         mark = time.monotonic()
 
@@ -1701,11 +1743,10 @@ class BaseMarket:
             self.reveals.sweep()
         self.ledger.prune()
         lap("reveals")
-        for task_id, order in [*self.orders.items(), *self.detached.items()]:
-            if order.pay is not None:
-                await self.ledger.flush(order.pay.records, order.pay.job_id, self._observer(task_id, order),
-                                        only_order=task_id)
-        lap("ledger")
+        if alone:
+            await self._prune_reveals()
+            await self._flush_pay()
+            lap("ledger")
         if sum(steps.values()) > SLOW_UPKEEP_STEP_S:
             logger.warning("base market: slow upkeep %.1fs (%s)", sum(steps.values()),
                            ", ".join(f"{k} {v:.1f}s" for k, v in steps.items()))
@@ -1932,6 +1973,8 @@ class BaseMarket:
         audit = asyncio.create_task(self.audit_forever())
         settle = asyncio.create_task(self.settle_forever())
         bans = asyncio.create_task(self.bans_forever())
+        pay = asyncio.create_task(self.pay_forever())
+        prune = asyncio.create_task(self.prune_forever())
         try:
             await self._run_loops()
         finally:
@@ -1940,6 +1983,8 @@ class BaseMarket:
             audit.cancel()
             settle.cancel()
             bans.cancel()
+            pay.cancel()
+            prune.cancel()
 
     async def _run_loops(self) -> None:
         last = {"refresh": 0.0, "tick": 0.0}
@@ -1957,7 +2002,7 @@ class BaseMarket:
                 except Exception:  # noqa: BLE001 - the next pass retries
                     logger.exception("base market %s failed", name)
             try:
-                await self.upkeep_once()
+                await self.upkeep_once(alone=False)
             except Exception:  # noqa: BLE001
                 logger.exception("base market upkeep failed")
             await asyncio.sleep(UPKEEP_EVERY_S)

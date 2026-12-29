@@ -24,7 +24,10 @@ CREATE TABLE IF NOT EXISTS reveals (base TEXT NOT NULL, job_id TEXT NOT NULL, id
     miner TEXT NOT NULL, routing_sha256 TEXT NOT NULL, rows INTEGER NOT NULL, requested REAL NOT NULL,
     state TEXT NOT NULL, closed REAL, routing BLOB, PRIMARY KEY (base, job_id, idx));
 CREATE INDEX IF NOT EXISTS reveals_open ON reveals(base, state, requested);
+CREATE INDEX IF NOT EXISTS reveals_closed ON reveals(base, closed) WHERE closed IS NOT NULL;
 """
+PRUNE_BATCH = 16                  # closed rows dropped in one transaction (some hundred KB of routing each)
+WAL_KEPT_BYTES = 256 << 20        # the write-ahead file is cut back to this once copied to the database
 
 _OUTCOME = {"revealed": "revealed", "missed": "missed", "failed": "invalid"}
 
@@ -47,6 +50,7 @@ class RevealBook:
         self.db = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.execute(f"PRAGMA journal_size_limit={WAL_KEPT_BYTES}")
         self.db.executescript(_SCHEMA)
 
     def close(self) -> None:
@@ -116,15 +120,22 @@ class RevealBook:
                             (float(gap_s), self.base))
 
     def sweep(self) -> None:
-        """Requests past their deadline become ``missed``; rows closed ``retention_s`` ago are dropped."""
+        """Requests past their deadline become ``missed``. ``prune`` drops the closed ones."""
         now = self._now()
         with self.lock:
             late = self.db.execute("SELECT job_id, idx, miner FROM reveals WHERE base=? AND state='pending' "
                                    "AND requested<?", (self.base, now - self.deadline_s)).fetchall()
-            self.db.execute("DELETE FROM reveals WHERE base=? AND state!='pending' AND closed<?",
-                            (self.base, now - self.retention_s))
         for job_id, idx, miner in late:
             self._close(job_id, int(idx), miner, "missed")
+
+    def prune(self, limit: int = PRUNE_BATCH) -> int:
+        """At most ``limit`` rows closed ``retention_s`` ago dropped; how many were. A backlog dropped in one
+        transaction, 30 GB of routings, held the market for more than a quarter of an hour (2026-12-29)."""
+        with self.lock:
+            return self.db.execute(
+                "DELETE FROM reveals WHERE rowid IN (SELECT rowid FROM reveals WHERE base=? AND closed<? "
+                "AND closed IS NOT NULL ORDER BY closed LIMIT ?)",
+                (self.base, self._now() - self.retention_s, int(limit))).rowcount
 
     def _row(self, job_id: str, index: int, columns: str):
         with self.lock:

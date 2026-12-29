@@ -1097,7 +1097,7 @@ def test_the_upkeep_does_not_wait_for_a_settle_pass(tmp_path, monkeypatch):
     m, _ = _settled_market(tmp_path, lambda: 1_000_000.0, settle)
     beats = []
 
-    async def upkeep():
+    async def upkeep(**_):
         beats.append(m._settling)
 
     m.upkeep_once = upkeep
@@ -1110,3 +1110,38 @@ def test_the_upkeep_does_not_wait_for_a_settle_pass(tmp_path, monkeypatch):
 
     asyncio.run(run())
     assert beats.count("o1") >= 3
+
+
+def test_verdicts_are_written_beside_a_long_upkeep_and_one_order_failing_does_not_stop_the_others(tmp_path,
+                                                                                                  monkeypatch):
+    import types
+
+    from reliquary.base_market import runtime as rt
+
+    monkeypatch.setattr(rt, "UPKEEP_EVERY_S", 0.01)
+    m = _market(tmp_path, {"o1": _task("o1"), "o2": _task("o2")})
+    flushed, pruned = [], []
+
+    async def flush(records, job_id, observe, *, only_order, held, limit):
+        flushed.append(only_order)
+        if only_order == "o1":
+            raise OSError("bucket down")
+        return 0
+
+    async def upkeep(**_):
+        await asyncio.sleep(3600)
+
+    for order in m.orders.values():
+        order.pay = types.SimpleNamespace(records=None, job_id="j")
+    m.ledger.flush, m.upkeep_once = flush, upkeep
+    m.reveals = types.SimpleNamespace(prune=lambda: pruned.append(1) or 0, extend=lambda gap: None)
+
+    async def run():
+        loops = asyncio.gather(asyncio.create_task(m.pay_forever()), asyncio.create_task(m.prune_forever()),
+                               asyncio.create_task(m.upkeep_once()))
+        await asyncio.sleep(0.2)
+        loops.cancel()
+        await asyncio.gather(loops, return_exceptions=True)
+
+    asyncio.run(run())
+    assert flushed.count("o1") >= 2 and flushed.count("o2") >= 2 and len(pruned) >= 2
