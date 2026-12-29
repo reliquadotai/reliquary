@@ -154,3 +154,21 @@ def test_extend_shifts_the_pending_requests_only(tmp_path):
     assert book.reveal("5Miner", "j1", 0, encode_routing(canon)) == "revealed"
     assert book.state("j2", 0) == "revealed"
     book.extend(0.0)                           # no gap: nothing to do
+
+
+def test_expired_rows_are_dropped_a_batch_at_a_time_the_oldest_first(tmp_path):
+    clock = Clock()
+    book, _ = _book(tmp_path, clock)
+    canon = _canonical(3)
+    for k in range(5):
+        book.request(f"j{k}", 0, _commitment(canon))
+        assert book.reveal("5Miner", f"j{k}", 0, encode_routing(canon)) == "revealed"
+        clock.t += 1
+    book.request("open", 0, _commitment(canon))
+    assert book.prune() == 0
+    clock.t = 1000.0 + book.retention_s + 3.5          # the first four are past their retention
+    book.sweep()
+    assert book.state("j0", 0) == "revealed", "a sweep drops nothing"
+    assert book.prune(3) == 3 and book.state("j2", 0) is None and book.state("j3", 0) == "revealed"
+    assert book.prune(3) == 1 and book.prune(3) == 0
+    assert book.routing("j4", 0) == canon and book.state("open", 0) == "missed"

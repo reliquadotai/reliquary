@@ -34,6 +34,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -59,18 +60,24 @@ class LedgerConfig:
     delivery_ttl_s: float = 4 * 3600.0     # past the gateway's sample TTL: a later verdict finds nothing
 
 
-WRITE_CONCURRENCY = 16      # bucket writes of one flush in flight at once (~90 ms each: serial, ~11 a second)
+WRITE_CONCURRENCY = 32      # bucket writes of one flush in flight at once (~90 ms each: serial, ~11 a second)
 
 
 async def bounded_gather(items, write, limit: int = WRITE_CONCURRENCY) -> list:
     """``write(item)`` for each item, at most ``limit`` at once; each result or the exception it raised."""
-    gate = asyncio.Semaphore(limit)
+    items = list(items)
+    results: list = [None] * len(items)
+    left = iter(range(len(items)))          # shared: a task per slot, not per item (a backlog holds 100,000)
 
-    async def one(item):
-        async with gate:
-            return await write(item)
+    async def worker() -> None:
+        for k in left:
+            try:
+                results[k] = await write(items[k])
+            except Exception as error:  # noqa: BLE001 - the caller's, in its item's place
+                results[k] = error
 
-    return await asyncio.gather(*(one(item) for item in items), return_exceptions=True)
+    await asyncio.gather(*(worker() for _ in range(min(limit, len(items)))))
+    return results
 
 
 def raise_first(results: list) -> None:
@@ -96,6 +103,8 @@ class TinkerLedger:
             self.db.execute("ALTER TABLE deliveries ADD COLUMN order_id TEXT NOT NULL DEFAULT ''")
         if "order_id" not in {row[1] for row in self.db.execute("PRAGMA table_info(outbox)")}:
             self.db.execute("ALTER TABLE outbox ADD COLUMN order_id TEXT NOT NULL DEFAULT ''")
+        # An order's oldest document is asked for at every status and settle: not a read of the whole outbox.
+        self.db.execute("CREATE INDEX IF NOT EXISTS outbox_order ON outbox(order_id, received_at)")
 
     def close(self) -> None:
         self.db.close()
@@ -297,17 +306,25 @@ class TinkerLedger:
         return None if row is None or row[0] is None else float(row[0])
 
     async def flush(self, records, job_id: str, observe: Callable[[str, dict], None] = lambda sid, doc: None, *,
-                    job_of: Callable[[str], str] | None = None, only_order: str | None = None) -> int:
+                    job_of: Callable[[str], str] | None = None, only_order: str | None = None,
+                    held: Callable[[str], bool] = lambda sid: False, limit: int | None = None) -> int:
         """Write the outbox to the job's record store (create-only: a retried write is a no-op). ``job_of``: an
-        order's job id (per-base market), for documents that name an order."""
+        order's job id (per-base market), for documents that name an order. ``held``: a document that waits (its
+        sequence's record is not in the store yet). At most ``limit`` documents, the oldest first."""
         with self.lock:
-            pending = self.db.execute("SELECT submission_id, doc, order_id FROM outbox ORDER BY received_at"
-                                      ).fetchall()
-        if only_order is not None:
-            pending = [row for row in pending if row[2] == only_order]
+            rows = (self.db.execute("SELECT submission_id, order_id FROM outbox ORDER BY received_at")
+                    if only_order is None else
+                    self.db.execute("SELECT submission_id, order_id FROM outbox WHERE order_id=? "
+                                    "ORDER BY received_at", (only_order,))).fetchall()
+        pending = list(islice((row for row in rows if not held(row[0])), limit))
+
         async def write(row) -> None:
-            sid, raw, order_id = row
-            doc = json.loads(raw)
+            sid, order_id = row
+            with self.lock:
+                found = self.db.execute("SELECT doc FROM outbox WHERE submission_id=?", (sid,)).fetchone()
+            if found is None:
+                return                                        # another flush wrote it
+            doc = json.loads(found[0])
             await records.write_verdict(job_of(order_id) if order_id and job_of else job_id, store_id(sid), doc)
             observe(store_id(sid), doc)
             with _Tx(self):
