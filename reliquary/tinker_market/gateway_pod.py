@@ -59,12 +59,38 @@ def pod_settings(env: Mapping[str, str] = os.environ) -> dict:
             "tunnel_token": str(env.get(TUNNEL_TOKEN_ENV, "")).strip() or None}
 
 
-def read_config(pod: dict, get: Callable[..., object] | None = None) -> dict:
-    """The task this pod serves, from its market."""
+CONFIG_WAIT_S = 1800.0
+"""How long a starting pod waits for its market to know its order (within the platform's hour to be ready)."""
+CONFIG_RETRY_S = 15.0
+_CONFIG_RETRIED = frozenset({404, 429, 500, 502, 503, 504})
+"""404: a just-placed order the base market has not read yet (its registry pass can take minutes); the rest:
+the front or the market briefly down. Any other status (a refused token) fails at once."""
+
+
+def read_config(pod: dict, get: Callable[..., object] | None = None, *, wait_s: float = CONFIG_WAIT_S,
+                sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic) -> dict:
+    """The task this pod serves, from its market. A pod is rented as soon as its order is placed, and its market
+    may learn of the order minutes later: an unknown order, or a market out of reach, is asked again every
+    ``CONFIG_RETRY_S`` for up to ``wait_s`` (exiting would end the pod, and the platform would not rent the same
+    node again)."""
     import httpx
 
-    response = (get or httpx.get)(f"{pod['trainer_url']}/trainer/tinker/config",
-                                  headers={"Authorization": f"Bearer {pod['token']}"}, timeout=30)
+    deadline = clock() + wait_s
+    while True:
+        try:
+            response = (get or httpx.get)(f"{pod['trainer_url']}/trainer/tinker/config",
+                                          headers={"Authorization": f"Bearer {pod['token']}"}, timeout=30)
+            status, problem = response.status_code, f"HTTP {response.status_code}"
+        except httpx.TransportError as exc:
+            status, problem = None, f"{type(exc).__name__}: {exc}"
+        if status is not None and status not in _CONFIG_RETRIED:
+            break
+        if clock() >= deadline:
+            if status is None:
+                raise RuntimeError(f"the market stayed out of reach for {wait_s:.0f} s ({problem})")
+            break
+        logger.warning("tinker gateway pod: no config yet (%s); asking again in %.0f s", problem, CONFIG_RETRY_S)
+        sleep(CONFIG_RETRY_S)
     response.raise_for_status()
     config = response.json()
     if not config.get("model_id"):
@@ -176,7 +202,7 @@ def keep_alive(pod: dict, alive: Callable[[], bool], *, get: Callable[..., objec
 
     while alive():
         try:
-            config = read_config(pod, get=get)
+            config = read_config(pod, get=get, wait_s=0)
             if config.get("stopped") and (worker is None or not worker.is_alive()) and not result.get("done"):
                 worker = threading.Thread(target=_save, daemon=True)
                 worker.start()

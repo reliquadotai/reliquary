@@ -23,6 +23,8 @@ def test_the_config_comes_from_its_market_with_the_executor_token():
     seen = {}
 
     class Reply:
+        status_code = 200
+
         def raise_for_status(self):
             pass
 
@@ -77,6 +79,8 @@ def test_the_pod_beats_while_its_gateway_lives():
     calls, beats = [], iter([True, True, True, False])
 
     class Reply:
+        status_code = 200
+
         def raise_for_status(self):
             if len(calls) == 2:
                 raise RuntimeError("market down")
@@ -100,14 +104,69 @@ def test_a_rented_pod_reaches_its_task_through_the_front_root_and_its_task_id():
 
 
 class Reply:
-    def __init__(self, body=None):
+    def __init__(self, body=None, status_code=200):
         self.body = body or {}
+        self.status_code = status_code
 
     def raise_for_status(self):
-        pass
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
 
     def json(self):
         return self.body
+
+
+class Clock:
+    def __init__(self):
+        self.now, self.slept = 0.0, []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, s):
+        self.slept.append(s)
+        self.now += s
+
+
+def test_a_starting_pod_waits_for_its_market_to_know_its_order():
+    """The pod is rented as soon as the order is placed; the base market reads it minutes later (404 until then,
+    seen in production): the pod asks again instead of exiting, through a market blip too."""
+    import httpx
+
+    replies = iter([Reply(status_code=404), httpx.ConnectError("down"), Reply(status_code=503),
+                    Reply({"task_id": "order-tinker-t1", "model_id": "Qwen/Qwen3-8B"})])
+
+    def get(url, headers, timeout):
+        reply = next(replies)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    clock = Clock()
+    config = gateway_pod.read_config(gateway_pod.pod_settings(ENV), get=get, sleep=clock.sleep, clock=clock)
+    assert config["model_id"] == "Qwen/Qwen3-8B"
+    assert clock.slept == [gateway_pod.CONFIG_RETRY_S] * 3
+
+
+def test_a_refused_token_or_a_long_absence_still_fails_the_start():
+    clock = Clock()
+    with pytest.raises(RuntimeError, match="401"):
+        gateway_pod.read_config(gateway_pod.pod_settings(ENV), get=lambda *a, **k: Reply(status_code=401),
+                                sleep=clock.sleep, clock=clock)
+    assert clock.slept == [], "a refused token is not retried"
+    clock = Clock()
+    with pytest.raises(RuntimeError, match="404"):
+        gateway_pod.read_config(gateway_pod.pod_settings(ENV), get=lambda *a, **k: Reply(status_code=404),
+                                wait_s=60, sleep=clock.sleep, clock=clock)
+    assert clock.now >= 60 and len(clock.slept) == 4
+
+
+def test_a_heartbeat_never_waits():
+    clock = Clock()
+    with pytest.raises(RuntimeError, match="404"):
+        gateway_pod.read_config(gateway_pod.pod_settings(ENV), get=lambda *a, **k: Reply(status_code=404),
+                                wait_s=0, sleep=clock.sleep, clock=clock)
+    assert clock.slept == []
 
 
 def _run_keep_alive(configs, post, passes):
