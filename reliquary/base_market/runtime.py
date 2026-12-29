@@ -69,8 +69,13 @@ SLOW_UPKEEP_STEP_S = 5.0          # an upkeep step this slow is logged with its 
 SLOW_SETTLE_S = 60.0              # so is a settle pass
 SETTLED_RECHECK_S = 3600.0        # a retired order with nothing left to pay is read again this often, not every pass
 # An order source's changes go to its journal as they happen; its full state is written (and the journal emptied)
-# at most this often, or once the journal passes JOURNAL_COMPACT_BYTES.
+# at most this often, or once the journal passes JOURNAL_COMPACT_BYTES. Writing it holds the loop: a state slow
+# to write is written for at most JOURNAL_COMPACT_SHARE of the time, or once the journal is as big as the state
+# (2026-12-29: 1.8 GB of records the bucket had not taken, written whole every minute, made the bucket's calls time
+# out, so that the records only grew).
 JOURNAL_COMPACT_S, JOURNAL_COMPACT_BYTES = 60.0, 256 << 20
+JOURNAL_COMPACT_SHARE = 0.02
+PROBATION_VIEW_S = 2.0            # whether new miners are let in, read by every auction view, is at most this old
 # The base task's jobs on the board: those leased plus BACKGROUND_QUEUED_PER_MINER queued per live miner (at least
 # BACKGROUND_WINDOW_MIN), BACKGROUND_WINDOW_MAX in all. A hotkey's share is bounded by its trust, not a job count.
 BACKGROUND_QUEUED_PER_MINER, BACKGROUND_WINDOW_MIN, BACKGROUND_WINDOW_MAX = 16, 64, 8192
@@ -87,6 +92,13 @@ class _Journal:
     def __init__(self, path: Path, *, truncate: bool, now: float, seq: int) -> None:
         self.handle = open(path, "w" if truncate else "a", buffering=1)  # noqa: SIM115
         self.compacted_at, self.seq = now, seq          # when, and at which change, the state was last written
+        self.state_bytes, self.write_s = 0, 0.0         # what that write took
+
+    def due(self, now: float) -> bool:
+        """Whether the state is to be written again."""
+        if self.size() >= max(JOURNAL_COMPACT_BYTES, self.state_bytes):
+            return True
+        return now - self.compacted_at >= max(JOURNAL_COMPACT_S, self.write_s / JOURNAL_COMPACT_SHARE)
 
     def append(self, op: dict) -> None:
         line = json.dumps(op, separators=(",", ":")) + "\n"
@@ -526,7 +538,7 @@ class BaseMarket:
         shape = routing_shape(family) if family is not None else None
         self.admission = Admission(ceiling_usd=ceiling_usd, reliability=reliability, trust=trust or TrustRamp(),
                                    coldkey_of=coldkey_of, clock=clock)
-        self.admission.probation_open = lambda: self._audit_demand()["probation_open"]
+        self.admission.probation_open = self._probation_open
         self.batches = HoldCap(clock=clock, coldkey_of=self.admission.coldkey_of, mode=batch_limit)
         self.lengths = Lengths()
         self.targets = Targets(clock=clock)                 # when each order should be done, the pace it needs
@@ -1097,6 +1109,13 @@ class BaseMarket:
                 "audit_cards_wanted": pool["audit_cards_target"], **pool,
                 "probation_open": not b["oldest_s"] > HOLD_S / 2}
 
+    def _probation_open(self) -> bool:
+        """``_audit_demand``'s, at most ``PROBATION_VIEW_S`` old: it goes through every item the audit holds."""
+        now, seen = self.clock(), getattr(self, "_probation_seen", None)
+        if seen is None or not 0 <= now - seen[0] < PROBATION_VIEW_S:
+            seen = self._probation_seen = (now, self._audit_demand()["probation_open"])
+        return seen[1]
+
     def signals(self) -> dict:
         now = self.clock()
         cached = getattr(self, "_signals", None)
@@ -1260,9 +1279,9 @@ class BaseMarket:
 
     def save_source(self, task_id: str, *, force: bool = False) -> None:
         """The source's full state. A journaled source (an eval, batch or base task order: its every change is
-        already in its journal) is compacted only past ``JOURNAL_COMPACT_S`` or ``JOURNAL_COMPACT_BYTES``, or when
-        ``force``d: its snapshot written, then its journal emptied (the snapshot's ``journal_seq`` makes a journal
-        left by a crash in between harmless)."""
+        already in its journal) is compacted only when its journal is ``due``, or when ``force``d: its snapshot
+        written, then its journal emptied (the snapshot's ``journal_seq`` makes a journal left by a crash in between
+        harmless)."""
         runtime = self.orders.get(task_id) or self.detached.get(task_id)
         if runtime is None or runtime.source is None:
             return
@@ -1271,19 +1290,21 @@ class BaseMarket:
         if seq is not None and not force and self._saved_seq.get(task_id) == seq:
             return                                          # nothing changed since its state was written
         journal = self._journals.get(task_id)
-        if journal is not None and not force:
-            if self.clock() - journal.compacted_at < JOURNAL_COMPACT_S and journal.size() < JOURNAL_COMPACT_BYTES:
-                return
+        if journal is not None and not force and not journal.due(self.clock()):
+            return
         path = self._source_path(task_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(source.snapshot()))
+        began = time.monotonic()
+        size = tmp.write_text(json.dumps(source.snapshot()))
         tmp.replace(path)
         if seq is not None:
             self._saved_seq[task_id] = seq
         if journal is not None:
             journal.close()
             self._open_journal(task_id, source, truncate=True)
+            journal = self._journals[task_id]
+            journal.state_bytes, journal.write_s = size, time.monotonic() - began
 
     def _open_journal(self, task_id: str, source, *, truncate: bool) -> None:
         journal = _Journal(self._journal_path(task_id), truncate=truncate, now=self.clock(), seq=source._seq)

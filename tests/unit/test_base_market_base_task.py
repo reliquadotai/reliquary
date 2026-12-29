@@ -433,6 +433,26 @@ def test_deliveries_append_to_the_journal_and_a_crash_loses_nothing(tmp_path, mo
     again.close()
 
 
+def test_a_state_slow_to_write_is_written_less_often(tmp_path):
+    """2026-12-29: 1.8 GB written whole every minute held the loop until the bucket's calls timed out."""
+    from reliquary.base_market import runtime as rt
+
+    m = _market(tmp_path, Records(), base_prompts=2)
+    journal = m._journals[BASE_ORDER]
+    at = journal.compacted_at
+    assert not journal.due(at + 59) and journal.due(at + 60)
+    journal.write_s = 30.0
+    assert not journal.due(at + 1499) and journal.due(at + 1500), "2 % of the time at most"
+    journal.size = lambda: rt.JOURNAL_COMPACT_BYTES
+    assert journal.due(at)
+    journal.state_bytes = 2 * rt.JOURNAL_COMPACT_BYTES
+    assert not journal.due(at), "a journal still smaller than the state waits"
+    m.save_source(BASE_ORDER, force=True)
+    journal = m._journals[BASE_ORDER]
+    assert journal.write_s > 0 and journal.state_bytes == m._source_path(BASE_ORDER).stat().st_size
+    m.close()
+
+
 # ---- pre-deploy review: window, journal failures, idle journals, final shards ------------------------------------
 
 @pytest.mark.parametrize("offer", [False, True])

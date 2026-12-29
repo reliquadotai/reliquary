@@ -702,6 +702,47 @@ def test_a_sequence_without_an_adapter_takes_the_base_judge(tmp_path, adapter, e
     assert (out["passed"], out["refused"]) == (passed, 1 - passed)
 
 
+def test_a_bursts_routings_are_encoded_off_the_loop(tmp_path):
+    import threading
+
+    from reliquary.base_market.audit import REVEAL_BATCH
+
+    reveals, threads = Reveals(), set()
+    env = Env(tmp_path, kind="eval", prompts=REVEAL_BATCH + 4, samples=1, reveals=reveals)
+    jobs = [job for job, _ in env.deliver()]
+    env.sweep()
+    known = reveals.routing
+    reveals.routing = lambda job, seq: (threads.add(threading.get_ident()), known(job, seq))[1]
+    for k, job in enumerate(jobs):
+        reveals.states[(job.job_id, 0)] = "missed" if k == 0 else "revealed"
+        if k > 1:                                      # the second one's row is gone
+            reveals.routings[(job.job_id, 0)] = bytes([k])
+    asyncio.run(env.coord._reveal_step())
+    assert threads and threading.get_ident() not in threads
+    items = {i["board_job"]: i for i in env.coord._items.values()}
+    states = [(items[j.job_id]["state"], bool(items[j.job_id].get("routing"))) for j in jobs]
+    assert states == [("verdict", False)] * 2 + [("queued", True)] * (len(jobs) - 2)
+    assert [items[j.job_id]["outcome"]["reason"] for j in jobs[:2]] == ["routing_missed", "routing_revealed"]
+
+
+def test_a_burst_asks_each_drand_round_once(monkeypatch):
+    import time
+
+    from reliquary.base_market import __main__ as serve
+    from reliquary.validator import corpus_validator
+
+    asked, answers = [], [None, "ab", "cd"]
+    monkeypatch.setattr(corpus_validator, "LazyRoundAt", lambda: lambda t: int(t // 3))
+    monkeypatch.setattr(corpus_validator, "drand_beacon", lambda n: (asked.append(n), answers.pop(0))[1])
+    randomness, old = serve.drand_randomness(), (time.time() - 600) // 3 * 3
+
+    async def burst():
+        return [await randomness(old + d) for d in (0, 1, 2, 3, 0)]
+
+    assert asyncio.run(burst()) == [None, "ab", "ab", "cd", "ab"], "a failed read is not kept"
+    assert len(asked) == 3 and asked[0] == asked[1] == asked[2] - 1
+
+
 def test_replay_item_without_routing_stats_is_requeued(tmp_path):
     env, job, sids = _replay_env(tmp_path)
     out = _score_routing(env, env.claim(), GOOD, None)

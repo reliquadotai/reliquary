@@ -86,6 +86,8 @@ def test_probation_closes_when_audit_late(tmp_path):
     m.audit = _Backlog(oldest_s=10.0)
     assert m.admission.post("new1", 0.1) is None
     m.audit = _Backlog(oldest_s=301.0)
+    assert m.admission.view()["probation_open"] is True, "at most PROBATION_VIEW_S old"
+    m._probation_seen = None
     assert m._audit_demand()["probation_open"] is False and m.admission.view()["probation_open"] is False
     assert m.admission.post("new2", 0.1) == "probation_full"
     assert m.admission.post("new1", 0.1) is None             # a live offer is not a first offer
