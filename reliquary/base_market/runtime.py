@@ -76,6 +76,8 @@ SETTLED_RECHECK_S = 3600.0        # a retired order with nothing left to pay is 
 JOURNAL_COMPACT_S, JOURNAL_COMPACT_BYTES = 60.0, 256 << 20
 JOURNAL_COMPACT_SHARE = 0.02
 PRUNE_SHARE = 0.1                 # of the time spent dropping expired routings: the book is locked meanwhile
+STOP_EPISODES_S = 40.0            # a stop waits this long for its episodes to end: the container is killed at 60 s
+FLUSHES_AT_ONCE = 2               # orders whose records are written at the same time, beside the upkeep
 PAY_FLUSH_DOCS = 2048             # verdict documents of one order written before the next order's turn
 PROBATION_VIEW_S = 2.0            # whether new miners are let in, read by every auction view, is at most this old
 # The base task's jobs on the board: those leased plus BACKGROUND_QUEUED_PER_MINER queued per live miner (at least
@@ -1557,15 +1559,36 @@ class BaseMarket:
                 queued += n
         return queued
 
-    async def _source_upkeep(self) -> None:
+    async def _flush_records(self, task_id: str, source) -> None:
+        try:
+            await source.flush()
+        except Exception:  # noqa: BLE001 - retried next pass, the records stay queued
+            logger.exception("base market: order %s records not written; retried", task_id)
+
+    def _flush_beside(self, task_id: str, source) -> None:
+        """The order's records written on a task of their own, one at a time an order. In the upkeep, a burst's
+        records held every other order for 7 minutes, the start of its episodes included (2026-12-29)."""
+        self._flushes = {k: t for k, t in getattr(self, "_flushes", {}).items() if not t.done()}
+        if task_id in self._flushes:
+            return
+        if getattr(self, "_flush_gate", None) is None:
+            self._flush_gate = asyncio.Semaphore(FLUSHES_AT_ONCE)
+
+        async def run() -> None:
+            async with self._flush_gate:
+                await self._flush_records(task_id, source)
+
+        self._flushes[task_id] = asyncio.create_task(run())
+
+    async def _source_upkeep(self, *, alone: bool = True) -> None:
         for task_id, runtime in [*self.orders.items(), *self.detached.items()]:
             source = runtime.source
             if source is None:
                 continue
-            try:
-                await source.flush()
-            except Exception:  # noqa: BLE001 - retried next pass, the records stay queued
-                logger.exception("base market: order %s records not written; retried", task_id)
+            if alone:
+                await self._flush_records(task_id, source)
+            else:
+                self._flush_beside(task_id, source)
             if getattr(source, "episodic", False) and not (
                     task_id in self.orders and runtime.stopped_at is None and runtime.task.open):
                 source.settle()                     # a closed order's unsettled episodes still settle
@@ -1724,7 +1747,8 @@ class BaseMarket:
             await asyncio.sleep(took * (1 / PRUNE_SHARE - 1) if dropped else UPKEEP_EVERY_S)
 
     async def upkeep_once(self, *, alone: bool = True) -> None:
-        """``alone``: no ``pay_forever`` nor ``prune_forever`` runs beside it, so it does their work as well."""
+        """``alone``: no ``pay_forever`` nor ``prune_forever`` runs beside it, so it does their work as well, and
+        waits for the records' writes."""
         steps: dict[str, float] = {}
         mark = time.monotonic()
 
@@ -1744,7 +1768,7 @@ class BaseMarket:
         lap("strikes")
         await self.audit_once()                     # saved before the sources flush their records
         lap("audit")
-        await self._source_upkeep()
+        await self._source_upkeep(alone=alone)
         lap("sources")
         self._audit_demand()                        # the audit pool's windows run on every upkeep
         if self.reveals is not None:
@@ -1993,6 +2017,8 @@ class BaseMarket:
             bans.cancel()
             pay.cancel()
             prune.cancel()
+            for flush in getattr(self, "_flushes", {}).values():
+                flush.cancel()
 
     async def _run_loops(self) -> None:
         last = {"refresh": 0.0, "tick": 0.0}
@@ -2116,9 +2142,18 @@ def build_base_app(market: BaseMarket, *, validator_hotkey: str, verify: bool = 
                 task.cancel()
             if market._finish_task is not None:
                 market._finish_task.cancel()
-            for order in [*market.orders.values(), *market.detached.values()]:
-                if getattr(order.source, "episodic", False):
-                    await order.source.stop()
+            # Together: each running episode is ended on its gateway, which frees its place there.
+            stops = [asyncio.create_task(order.source.stop()) for order in
+                     [*market.orders.values(), *market.detached.values()] if getattr(order.source, "episodic", False)]
+            if stops:
+                done, late = await asyncio.wait(stops, timeout=STOP_EPISODES_S)
+                for stop in done:
+                    if stop.exception() is not None:
+                        logger.error("base market: an order's episodes not stopped", exc_info=stop.exception())
+                if late:                              # told to end; the restart releases their slots
+                    logger.warning("base market: %d orders' episodes still ending; not waited for", len(late))
+                for stop in late:
+                    stop.cancel()
             market.save()
             market.close()
 
