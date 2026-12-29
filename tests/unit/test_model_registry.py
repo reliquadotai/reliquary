@@ -201,7 +201,8 @@ def test_replay_on_the_v1_stack_is_refused():
 
 
 @pytest.mark.parametrize("bad", [{"draw_floor": 1.2}, {"draw_floor": 0.0}, {"group_threshold": 1.0},
-                                 {"group_threshold": -0.1}, {"group_size": 0}])
+                                 {"group_threshold": -0.1}, {"group_size": 0}, {"base_draw_floor": 0.0},
+                                 {"base_draw_floor": 1.2}, {"base_gap_tolerance": 0.0}, {"base_gap_tolerance": 65.0}])
 def test_moe_audit_bounds_are_checked(bad):
     with pytest.raises(ValueError):
         r.validate([replace(_moe(), stack="qwen4", moe_audit=replace(_AUDIT, **bad))])
@@ -212,7 +213,7 @@ def test_the_document_carries_stack_and_moe_audit():
     for family in doc["families"]:
         assert family["stack"] in r.STACKS
         audit = family["moe_audit"]
-        assert audit is None or set(audit) == {"replay", "draw_floor", "inv_epsilon", "group_size",
+        assert audit is None or set(audit) == {"replay", "draw_floor", "base_draw_floor", "base_gap_tolerance", "inv_epsilon", "group_size",
                                                "group_threshold", "group_bands", "group_thresholds", "group_min_rows", "group_early_factor", "top_k",
                                                "reveal_deadline_s", "commitment_ttl_s"}
     json.dumps(doc)
@@ -250,6 +251,51 @@ def test_the_miner_command_refuses_a_job_count_the_market_or_its_own_cache_canno
     assert past.exit_code == 2 and str(MAX_JOBS_PER_LEASE) in past.output
     full = CliRunner().invoke(app, [*args, "--max-jobs", str(MAX_JOBS_PER_LEASE)])
     assert full.exit_code == 2 and "must be above --max-jobs" in full.output
+
+
+def test_the_miner_loads_the_weights_named_and_stops_as_the_base_model_does(monkeypatch, tmp_path):
+    """``--weights``: another repository's weights in the engine, the base model's stop ids."""
+    import sys
+    from types import SimpleNamespace
+
+    from typer.testing import CliRunner
+
+    from reliquary.cli import main as cli
+    from reliquary.tinker_market import follow
+
+    calls, eos, loaded = [], [], []
+
+    class Stop(Exception):
+        pass
+
+    def download(repo, revision=None, **kw):
+        calls.append((repo, revision, kw))
+        return f"/models/{repo}"
+
+    def engine(path, **kw):
+        loaded.append(path)
+        return SimpleNamespace()
+
+    def stop_ids(path):
+        eos.append(path)
+        raise Stop
+
+    monkeypatch.setitem(sys.modules, "bittensor",
+                        SimpleNamespace(Wallet=lambda **k: SimpleNamespace(hotkey=SimpleNamespace(ss58_address="5M"))))
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(snapshot_download=download))
+    monkeypatch.setitem(sys.modules, "reliquary.miner.vllm_generation", SimpleNamespace(VLLMRolloutGenerator=engine))
+    monkeypatch.setattr(follow, "first_revision", lambda *a, **k: "rev")
+    monkeypatch.setattr("httpx.get", lambda *a, **k: SimpleNamespace(raise_for_status=lambda: None, json=lambda: []))
+    monkeypatch.setattr("reliquary.tinker_market.miner.vllm_max_lora_rank", lambda *a, **k: 32)
+    monkeypatch.setattr(cli, "_model_eos_ids", stop_ids)
+    base, args = "Qwen/Qwen4-35B-A3B", ["mine-tinker", "--validator-url", "http://127.0.0.1:9",
+                                        "--validator-hotkey", "5x"]
+    for extra in ([], ["--weights", f"{base}-FP8@abc"]):
+        ran = CliRunner().invoke(cli.app, [*args, "--work-dir", str(tmp_path), *extra])
+        assert isinstance(ran.exception, Stop), ran.output
+    assert loaded == [f"/models/{base}", f"/models/{base}-FP8"] and eos == [f"/models/{base}"] * 2
+    assert calls == [(base, "rev", {}), (f"{base}-FP8", "abc", {}),
+                     (base, "rev", {"ignore_patterns": ["*.safetensors"]})]
 
 
 def test_the_miner_pages_name_one_validator_address():
@@ -308,8 +354,10 @@ def test_qwen4_adapters_are_published_in_vllm_form():
 
 # -- group thresholds by position band -----------------------------------------------------------------------------
 
-def test_only_qwen4_has_bands():
-    assert [f.id for f in r.FAMILIES if f.moe_audit and f.moe_audit.group_bands] == ["qwen4-35b-a3b"]
+def test_no_family_has_bands_and_qwen4_judges_the_base_model_apart():
+    assert not [f.id for f in r.FAMILIES if f.moe_audit and f.moe_audit.group_bands]
+    audit = r.family_by_id("qwen4-35b-a3b").moe_audit
+    assert (audit.draw_floor, audit.base_draw_floor, audit.base_gap_tolerance) == (0.95, 0.94, 8.0)
 
 
 def test_no_bands_allow_cells_times_the_threshold():

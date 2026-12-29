@@ -3526,6 +3526,9 @@ def mine_tinker(
     wallet_path: str = typer.Option(os.getenv("BT_WALLET_PATH", ""), help="Optional wallet base path"),
     base_model: str = typer.Option("Qwen/Qwen4-35B-A3B", "--base-model",
                                    help="The base model this GPU serves: every open Tinker market of it"),
+    weights: str = typer.Option("", "--weights", help="The weights this GPU loads for --base-model, REPO or "
+                                "REPO@REVISION, e.g. Qwen/Qwen4-35B-A3B-FP8 (default: the base model's own). Your "
+                                "samples are audited against the base model all the same"),
     rl_task: str = typer.Option("", "--rl-task", help="Mine only while this task is open: the market still gives "
                                 "you its base's other orders, and the miner idles once this one ends"),
     work_dir: str = typer.Option("tinker-work", "--work-dir", help="Customers' adapters (an LRU cache), and the "
@@ -3615,7 +3618,13 @@ def mine_tinker(
     from reliquary.moe.routing import routing_shape
     from reliquary.moe.spool import RoutingSpool, spool_ttl_s
 
-    model_dir = snapshot_download(base_model, revision=revision)
+    if weights:
+        repo, _, pinned_weights = weights.partition("@")
+        model_dir = snapshot_download(repo, revision=pinned_weights or None)
+        # the stop ids are the base model's, whatever the weights' own files say
+        base_dir = snapshot_download(base_model, revision=revision, ignore_patterns=["*.safetensors"])
+    else:
+        model_dir = base_dir = snapshot_download(base_model, revision=revision)
     family = family_for_repo(base_model)
     shape = routing_shape(family) if family is not None else None
     routing = shape is not None
@@ -3631,13 +3640,14 @@ def mine_tinker(
                         validator_hotkey=validator_hotkey, generator=generator,
                         cache=AdapterCache(Path(work_dir) / "adapters", max_adapters=max_adapters_on_disk,
                                            published_vllm_form=bool(family and family.lora_published_vllm_form)),
-                        eos_ids=_model_eos_ids(model_dir), max_jobs=max_jobs,
+                        eos_ids=_model_eos_ids(base_dir), max_jobs=max_jobs,
                         ask_alpha_per_mtoken=ask_alpha_per_mtoken or None, ask_capacity=ask_capacity,
                         routing_shape=shape, spool=spool, ask_usd_per_munits=usd_per_munits or None,
                         max_context=max_context or max_model_len, max_images=max_images)
     follower = TinkerFollower(miner, validator_url=validator_url, fetch=fetch, model_id=base_model,
                               revision=revision, pinned=rl_task or None)
-    logging.info("tinker miner %s on %s@%s via %s", wallet.hotkey.ss58_address, base_model, revision, validator_url)
+    logging.info("tinker miner %s on %s@%s (weights: %s) via %s", wallet.hotkey.ss58_address, base_model, revision,
+                 weights or "its own", validator_url)
     import threading
 
     miner.run(threading.Event(), before_lease=follower.step)   # until killed: leasing, adapters, engine at once

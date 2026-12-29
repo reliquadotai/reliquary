@@ -152,7 +152,8 @@ def judge(diags, policy: Any = None) -> tuple[bool, dict[str, Any]]:
     * follow the draw: at most ``1 - EVAL_MATCH_FLOOR`` of its drawn positions missed, up to ``EVAL_MATCH_GRACE``
       misses allowed in any case (a quarter of a shorter sample);
     * carry no edit: every miss within ``EVAL_GAP_TOLERANCE`` of the pick's score (an honest miss is a near-tie;
-      a token written in place of the draw is far from it);
+      a token written in place of the draw is far from it), and fewer than ``EVAL_EDIT_FAR_MISSES`` far misses
+      before the last token, whatever the job's tolerance;
     * end where the draw ended it: the last token within ``EVAL_TERMINAL_GAP`` (a sample cut short is not a
       near-tie).
 
@@ -176,7 +177,7 @@ def judge(diags, policy: Any = None) -> tuple[bool, dict[str, Any]]:
             worst = detail
         followed = counted > 0 and misses <= allowed_misses(counted, policy)
         ended = _gap(d.last_miss) <= terminal_gap
-        if not followed or not ended or _gap(d.max_cdf_miss) > gap_tolerance:
+        if not followed or not ended or _gap(d.max_cdf_miss) > gap_tolerance or far >= EVAL_EDIT_FAR_MISSES:
             charged = (counted >= EVAL_CHARGE_MIN_POSITIONS and exact < EVAL_CHARGE_FLOOR * counted) \
                 or far >= EVAL_EDIT_FAR_MISSES
             return False, {**detail, "penalty": charged}

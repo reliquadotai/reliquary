@@ -48,6 +48,9 @@ def validate(families: Sequence[Family]) -> None:
                 raise ValueError(f"{f.id}: routing replay needs a stack whose miners return their routing")
             if not 0 < audit.draw_floor <= 1 or not 0 <= audit.group_threshold < 1 or audit.group_size < 1:
                 raise ValueError(f"{f.id}: moe_audit out of bounds")
+            if (audit.base_draw_floor is not None and not 0 < audit.base_draw_floor <= 1) or (
+                    audit.base_gap_tolerance is not None and not 0 < audit.base_gap_tolerance <= 64):
+                raise ValueError(f"{f.id}: moe_audit base judge out of bounds")
             bands, thresholds = audit.group_bands, audit.group_thresholds
             if (len(thresholds) != (len(bands) + 1 if bands else 0) or any(b < 1 for b in bands)
                     or any(a >= b for a, b in zip(bands, bands[1:])) or any(not 0 <= t < 1 for t in thresholds)):
@@ -133,6 +136,8 @@ def to_document() -> dict:
                 else {
                     "replay": f.moe_audit.replay,
                     "draw_floor": f.moe_audit.draw_floor,
+                    "base_draw_floor": f.moe_audit.base_draw_floor,
+                    "base_gap_tolerance": f.moe_audit.base_gap_tolerance,
                     "inv_epsilon": f.moe_audit.inv_epsilon,
                     "group_size": f.moe_audit.group_size,
                     "group_threshold": f.moe_audit.group_threshold,
