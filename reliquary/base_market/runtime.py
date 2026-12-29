@@ -2119,10 +2119,17 @@ def _audit_routes(app, market: BaseMarket) -> None:
         return {"lease_id": lease_id, "outcome": outcome}
 
 
-def build_base_app(market: BaseMarket, *, validator_hotkey: str, verify: bool = True):
+CHECKED: ContextVar[bool] = ContextVar("base_market_checked", default=False)
+
+
+def build_base_app(market: BaseMarket, *, validator_hotkey: str, verify: bool = True, fronts=None):
+    """``fronts``: the processes that hold the public port before this one (``front.FrontPool``), or None."""
+    import hmac
+
     from fastapi import FastAPI
     from fastapi.responses import JSONResponse
 
+    from reliquary.base_market.front import ADMIT_PATH, CHECKED_HEADER
     from reliquary.tinker_market.routes import GATEWAY_PREFIX, build_router
 
     @contextlib.asynccontextmanager
@@ -2136,8 +2143,12 @@ def build_base_app(market: BaseMarket, *, validator_hotkey: str, verify: bool = 
             await market.registered.refresh()
             tasks.append(asyncio.create_task(market.registered.refresh_forever()))
         try:
+            if fronts is not None:
+                fronts.start()
             yield
         finally:
+            if fronts is not None:
+                await fronts.stop()
             for task in tasks:
                 task.cancel()
             if market._finish_task is not None:
@@ -2165,17 +2176,32 @@ def build_base_app(market: BaseMarket, *, validator_hotkey: str, verify: bool = 
         order = prefix[len("/rl/"):] if prefix.startswith("/rl/") else None
         if request.url.path.startswith(GATEWAY_PREFIX) and not market.known(order):
             return JSONResponse({"error": "unknown order"}, status_code=404)
-        token = CURRENT_ORDER.set(order)
+        given = request.headers.get(CHECKED_HEADER, "")
+        front = fronts is not None and hmac.compare_digest(given.encode(), fronts.secret.encode())
+        token, seen = CURRENT_ORDER.set(order), CHECKED.set(front)
         try:
             return await call_next(request)
         finally:
             CURRENT_ORDER.reset(token)
+            CHECKED.reset(seen)
 
     app.include_router(build_router(market.board, gateway_auth=market.gateway_auth, validator_hotkey=validator_hotkey,
                                     admit=market.admit, on_verdicts=market.on_verdicts,
                                     on_delivery=lambda *a, **k: None, config=market.config, view=market.view,
                                     verify=verify, checkpoints=_CurrentCheckpoints(market), reveals=market.reveals,
-                                    routing_stats=market.on_routing_stats))
+                                    routing_stats=market.on_routing_stats, checked=CHECKED.get))
+
+    @app.post(ADMIT_PATH)
+    async def front_admit(request: Request):
+        """A front asks whether a miner is admitted, for the calls it answers itself: they count as its calls."""
+        if not CHECKED.get():
+            return JSONResponse({"error": "not found"}, status_code=404)
+        hotkey = str((await request.json())["hotkey"])
+        verdict = await market.admit(hotkey)
+        if verdict is True:
+            market.board.note_contact(hotkey)
+        return {"admitted": verdict}
+
     @app.get("/rl/market")
     async def signals():
         return market.signals()

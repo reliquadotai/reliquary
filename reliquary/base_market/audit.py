@@ -53,6 +53,7 @@ import logging
 import math
 import secrets
 import sqlite3
+import threading
 import time
 from array import array
 from collections.abc import Callable, Iterable, Mapping
@@ -1287,14 +1288,24 @@ def for_market(market, *, records_of: Callable[[str], Any], params_of: Callable[
 
 def validating_lister(registry, family_id: str, *, clock: Callable[[], float] = time.time,
                       every_s: float = 60.0) -> Callable[[], list[str]]:
-    """``load_tests``: the registry's ``validating`` adapters of this family, listed at most every ``every_s``."""
-    cache: dict[str, Any] = {"at": -math.inf, "shas": []}
+    """``load_tests``: the registry's ``validating`` adapters of this family, listed at most every ``every_s``, in a
+    thread: one read of the bucket per adapter, which held the market's loop. Until a listing ends, the last one."""
+    cache: dict[str, Any] = {"at": -math.inf, "shas": [], "reading": None}
+
+    def read() -> None:
+        try:
+            cache["shas"] = [e.sha256 for e in registry.list("validating") if e.family_id == family_id]
+        except Exception:  # noqa: BLE001 - the last listing stays, read again after ``every_s``
+            logger.exception("base market audit: validating adapters not listed")
 
     def shas() -> list[str]:
-        now = clock()
-        if now - cache["at"] >= every_s:
-            cache["shas"] = [e.sha256 for e in registry.list("validating") if e.family_id == family_id]
+        now, reading = clock(), cache["reading"]
+        if now - cache["at"] >= every_s and (reading is None or not reading.is_alive()):
             cache["at"] = now
+            cache["reading"] = threading.Thread(target=read, name="load-tests", daemon=True)
+            cache["reading"].start()
         return list(cache["shas"])
+
+    shas.wait = lambda: cache["reading"] and cache["reading"].join()      # the tests'
 
     return shas

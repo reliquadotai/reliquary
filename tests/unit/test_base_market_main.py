@@ -228,6 +228,8 @@ def json_period(state_dir):
 def test_the_orders_of_a_market_share_one_record_store_and_leave_the_collector_before_it_serves(monkeypatch, tmp_path):
     """A store per order was a storage client per order, each rebuilt every ten minutes; the orders loaded at start
     were gone through at every full pass of the collector, with the loop stopped."""
+    import tempfile
+    from pathlib import Path
     from types import SimpleNamespace
 
     import uvicorn
@@ -245,7 +247,7 @@ def test_the_orders_of_a_market_share_one_record_store_and_leave_the_collector_b
             stores.append(kwargs)
 
     class Market:
-        pricing, ledger, clock = SimpleNamespace(applied=True), None, None
+        pricing, ledger, clock, reveals = SimpleNamespace(applied=True), None, None, None
 
         def __init__(self, *args, read_tasks, make_order, **kwargs):
             self.read_tasks, self.make_order = read_tasks, make_order
@@ -271,10 +273,15 @@ def test_the_orders_of_a_market_share_one_record_store_and_leave_the_collector_b
     monkeypatch.setattr(pod_delivery, "private_client", lambda: None)
     monkeypatch.setattr(main.gc, "collect", lambda: steps.append("collected"))
     monkeypatch.setattr(main.gc, "freeze", lambda: steps.append("frozen"))
-    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: steps.append(f"served by {kwargs['loop']}"))
+    served = []
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: (served.append(kwargs), steps.append(
+        f"served by {kwargs['loop']}")))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     main.main(["serve", "--model-id", "Qwen/Qwen4-35B-A3B", "--revision", "c93e", "--validator-hotkey", "validator",
                "--state-dir", str(tmp_path)])
     assert steps == ["loaded", "collected", "frozen", "served by asyncio"]
+    assert "port" not in served[0] and Path(served[0]["uds"]).parent.stat().st_mode & 0o777 == 0o700, \
+        "its fronts hold the port"
     assert len(orders) == 3 and len({id(order.pay.records) for order in orders}) == 1
     assert all(order.pay.settler._pay_as_bid for order in orders), "eval, batch and training orders alike"
     assert stores == [{"max_pool_connections": main.STORE_CONNECTIONS}]
