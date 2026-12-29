@@ -54,6 +54,9 @@ class LoraSpec:
     # Expert parallelism of the gateway (``--ep``): an MoE base's experts split over ``tp * ep`` GPUs. TP above 1
     # turns on sequence parallel, which the routing stats refuse; EP keeps TP 1.
     ep: int = 1
+    # Miles ``--log-probs-backend`` of the gateway; None: the launcher's (torch). ``fused`` streams the logits through
+    # Triton kernels instead of keeping an fp32 softmax per chunk, which long episodes need.
+    log_probs_backend: str | None = None
     # Miles multimodal model provider a gateway boots with when the order's envs show images (``--tinker-vision``);
     # None: image envs do not train on this family.
     vision_provider: str | None = None

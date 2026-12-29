@@ -192,7 +192,7 @@ def keep_alive(pod: dict, alive: Callable[[], bool], *, get: Callable[..., objec
 
 def gateway_defaults(model_id: str) -> dict[str, str]:
     """The Miles variables a pod defaults: the registry's Tinker TP (1 for a model outside it), model type, and a
-    family's extra args (its native LoRA targets, its routing replay)."""
+    family's extra args (its native LoRA targets, its gateway context, its log-prob backend, its routing replay)."""
     from reliquary.models.registry import family_for_repo
 
     family = family_for_repo(model_id)
@@ -212,6 +212,9 @@ def gateway_defaults(model_id: str) -> dict[str, str]:
     if context:
         pinned.append(f"--max-tokens-per-gpu {int(context)} --recompute-granularity full --recompute-method uniform "
                       "--recompute-num-layers 1")
+    backend = family.lora.log_probs_backend if family is not None and family.lora is not None else None
+    if backend:
+        pinned.append(f"--log-probs-backend {backend}")
     shape = routing_shape(family) if family is not None else None
     if shape is not None and defaults.get("RELIQUARY_MILES_MODEL_TYPE"):
         pinned.append(
