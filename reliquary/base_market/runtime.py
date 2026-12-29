@@ -848,7 +848,8 @@ class BaseMarket:
         for hk, room in self.rooms.items():
             if hk == miner or now - room.at > CALLS_S or hk in self._silent:
                 continue
-            hand, units = in_hand[hk], self.board.held_by(hk)
+            hand = in_hand[hk]
+            units = sum((j.units for j in hand.leased), 0.0)      # ``held_by``, without a pass over the whole board
             paused = trust.paused(hk, now, hand.held)
             others.append(Other(
                 hk, operators[hk], room.jobs, room.tokens, room.context, room.images,

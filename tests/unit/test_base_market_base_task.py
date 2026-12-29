@@ -433,6 +433,25 @@ def test_deliveries_append_to_the_journal_and_a_crash_loses_nothing(tmp_path, mo
     again.close()
 
 
+def test_a_miners_share_reads_the_board_once_and_counts_what_each_other_holds(tmp_path, monkeypatch):
+    """2026-12-29: a pass over the board for each miner in contact, on every lease call, took half of the loop."""
+    m = _market(tmp_path, Records(), base_prompts=400)
+    asyncio.run(m.upkeep_once())
+    miners = [f"5M{i:02d}" for i in range(8)]
+    m.admission.trust.restore({hk: 1e15 for hk in miners})
+    for hk in miners:
+        m.board.lease(hk, max_jobs=0, free_tokens=10**9)
+    for k, hk in enumerate(miners[:6]):
+        assert len(m.board.lease(hk, max_jobs=k + 1, free_tokens=10**9)) == k + 1
+    held = {hk: m.board.held_by(hk) for hk in miners}
+    assert len(set(held.values())) == 7, "six different loads, and none"
+    allowed = m.admission.trust.allowance
+    monkeypatch.setattr(m.board, "held_by", lambda *_a, **_k: pytest.fail("a pass over the whole board"))
+    share = m._share(miners[0], m._in_hand())
+    assert {hk: o.units for hk, o in share._by.items()} == {hk: allowed(hk, held[hk]) - held[hk] for hk in miners[1:]}
+    m.close()
+
+
 def test_a_state_slow_to_write_is_written_less_often(tmp_path):
     """2026-12-29: 1.8 GB written whole every minute held the loop until the bucket's calls timed out."""
     from reliquary.base_market import runtime as rt
