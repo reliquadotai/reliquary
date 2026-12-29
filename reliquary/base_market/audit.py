@@ -116,6 +116,7 @@ def market_audit_params(audit_params: Mapping, kind: str) -> AuditParams:
     return replace(base, q=q, probation_submissions=PROBATION_SUBMISSIONS, hold_seconds=HOLD_S)
 
 
+REVEAL_BATCH, DECIDE_BATCH = 16, 256         # items a sweep takes between two turns of the loop
 _HEAVY = ("tokens", "routing", "images")   # an item's fields kept in the payload store, not in the state file
 
 
@@ -658,7 +659,7 @@ class AuditCoordinator:
                 del self._seen[key]
         await self._decide(now)
         self._spare(now)
-        self._reveal_step()
+        await self._reveal_step()
         if finish:
             await self.finish_pending()
         self.save()
@@ -717,7 +718,9 @@ class AuditCoordinator:
             except Exception:  # noqa: BLE001 - decided at the next sweep
                 logger.exception("base market audit: order %s miner states unavailable", order)
                 continue
-            for item in items:
+            for k, item in enumerate(items):
+                if k % DECIDE_BATCH == DECIDE_BATCH - 1:
+                    await asyncio.sleep(0)           # the market's routes go on during a burst's decisions
                 if item.get("episode"):
                     choice = await self._episode_choice(item, states, params, now)
                     if choice is not None:
@@ -867,9 +870,11 @@ class AuditCoordinator:
         item["parts"] = [{"end": item["spans"][g[-1]]["end"], "spans": g, "state": "queued"} for g in groups]
         self._ready(item)
 
-    def _reveal_step(self) -> None:
-        from reliquary.moe.routing import encode_routing
-
+    async def _reveal_step(self) -> None:
+        """What each item waiting for its miner's routing becomes once that is known. The routings are read and
+        encoded in a thread, ``REVEAL_BATCH`` at a time, those encoded ready for a card at once: a burst's thousands
+        held the loop for minutes (2026-12-29)."""
+        revealed = []
         for item in self._items.values():
             if item["state"] != "reveal":
                 continue
@@ -883,16 +888,34 @@ class AuditCoordinator:
             state = self.reveals.state(item["board_job"], item["seq"])
             if state == "pending":
                 continue
-            self._dirty = True
-            routing = self.reveals.routing(item["board_job"], item["seq"]) if state == "revealed" else None
-            if routing is not None:
-                item["routing"] = encode_routing(routing)
+            if state == "revealed":
+                revealed.append(item)
+            else:
+                self._no_routing(item, state)
+        for k in range(0, len(revealed), REVEAL_BATCH):
+            batch = revealed[k:k + REVEAL_BATCH]
+            routings = await asyncio.to_thread(self._encoded, [(i["board_job"], i["seq"]) for i in batch])
+            for item, routing in zip(batch, routings):
+                if self._items.get(item["sid"]) is not item or item["state"] != "reveal":
+                    continue                          # decided meanwhile
+                if routing is None:
+                    self._no_routing(item, "revealed")
+                    continue
+                self._dirty = True
+                item["routing"] = routing
                 self._ready(item)
                 self._payloads.put(item)
-            else:
-                item["state"], item["outcome"] = "verdict", {"passed": False, "audited": False,
-                                                             "reason": f"routing_{state or 'missed'}",
-                                                             "charge": False}
+
+    def _encoded(self, refs: list[tuple[str, int]]) -> list[str | None]:
+        from reliquary.moe.routing import encode_routing
+
+        found = (self.reveals.routing(job, seq) for job, seq in refs)
+        return [None if raw is None else encode_routing(raw) for raw in found]
+
+    def _no_routing(self, item: dict, state: str | None) -> None:
+        self._dirty = True
+        item["state"], item["outcome"] = "verdict", {"passed": False, "audited": False,
+                                                     "reason": f"routing_{state or 'missed'}", "charge": False}
 
     # ---- verdicts --------------------------------------------------------------------------------------------
     def _miner_states(self, order: str):

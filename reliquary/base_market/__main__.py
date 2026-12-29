@@ -444,18 +444,29 @@ def serve(args) -> None:
     uvicorn.run(app, host=args.host, port=args.port, log_level="info", loop=LOOP)
 
 
+DRAND_ROUNDS_KEPT = 4096             # over three hours of rounds
+
+
 def drand_randomness():
     """The drand round after a sequence's receipt (the miner cannot know it); LookupError until it is out."""
     from reliquary.validator.corpus_auditor import BEACON_GRACE_SECONDS
     from reliquary.validator.corpus_validator import LazyRoundAt, drand_beacon
 
     round_at = LazyRoundAt()
+    seen: dict[int, str] = {}       # a burst's thousands of sequences share a few rounds: no thread hop for each
 
     async def randomness(received_at: float) -> str | None:
         number = int(round_at(received_at)) + 1
         if int(round_at(time.time() - BEACON_GRACE_SECONDS)) <= number:
             raise LookupError("drand round not out yet")
-        return await asyncio.to_thread(drand_beacon, number)
+        if number not in seen:
+            value = await asyncio.to_thread(drand_beacon, number)
+            if value is None:
+                return None                             # not kept: asked again for the next sequence
+            while len(seen) >= DRAND_ROUNDS_KEPT:
+                seen.pop(next(iter(seen)))
+            seen[number] = value
+        return seen[number]
 
     return randomness
 
