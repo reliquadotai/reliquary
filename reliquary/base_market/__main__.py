@@ -315,7 +315,7 @@ def make_market_order(task, *, market, jobs, decoder, registry=None, archives=r2
                                    job_class=base_task.BACKGROUND if background else "elastic")
         return OrderSource(view, records=records, adapter=adapter, factors=market.factors, clock=market.clock,
                            ledgers=jobs, mint_url=mint, decode=await decoder(spec.eos_token_id),
-                           order_id=task.task_id)
+                           order_id=task.task_id, max_rows=getattr(market, "reveal_max_rows", None))
 
     async def finish():
         await (retire or base_task.retire)(task.task_id, task.job_id)

@@ -68,10 +68,13 @@ class Ledgers:
         return self.etag
 
 
-def _view(prompts=2, samples=3, kind="eval", deadline=None):
-    return CorpusJobView(job_id=ORDER, prompts={i: (1, 2, 3 + i) for i in range(prompts)}, samples_per_prompt=samples,
+def _view(prompts=2, samples=3, kind="eval", deadline=None, long=(), job_class="elastic"):
+    """``long``: prompts of 50 tokens (the others have 3)."""
+    return CorpusJobView(job_id=ORDER, prompts={i: tuple(range(1, 51)) if i in long else (1, 2, 3 + i)
+                                                for i in range(prompts)}, samples_per_prompt=samples,
                          max_new_tokens=8, draw=dict(DRAW), seed=7, eos_ids=(2,), kind=kind, audit_q=1.0,
-                         prompt_start=0, prompt_count=prompts, deadline_at=deadline or 2_000_000.0)
+                         prompt_start=0, prompt_count=prompts, deadline_at=deadline or 2_000_000.0,
+                         job_class=job_class)
 
 
 def _source(view=None, adapter=None, records=None, ledgers=None, clock=None, **kw):
@@ -527,3 +530,36 @@ def test_an_unreadable_record_leaves_the_order_for_the_next_refresh(tmp_path):
     records.read_submission = read
     asyncio.run(again.refresh())
     assert again.orders[ORDER].source is not None and sorted(audit.taken) == sorted(sids)
+
+
+# ---- prompts too long for a routing reveal ------------------------------------------------------------------------
+def test_a_base_task_prompt_too_long_for_a_reveal_is_never_issued_and_its_slots_spent():
+    src = _source(_view(prompts=3, long=(1,), job_class="background"), max_rows=40)   # 50 + 8 - 1 rows > 40
+    jobs = src.pending_jobs(10)
+    assert [j.prompt_tokens[:3] for j in jobs] == [(1, 2, 3), (1, 2, 5)], "prompt 1 is left out"
+    assert not src.to_issue()
+    for job in jobs:
+        for sid in _deliver(src, job):
+            src.on_verdict(sid, True)
+    assert src.complete, "the shard closes without the prompt no engine could get audited"
+    counts = src.status_counts()
+    assert (counts["prompts_complete"], counts["prompts_exhausted"]) == (2, 1)
+    assert src.ledger_snapshot()["slots"] == {"0": 3, "2": 3}
+
+
+def test_a_prompt_that_fits_and_customer_orders_are_issued_as_before():
+    fits = _source(_view(prompts=2, long=(1,), job_class="background"), max_rows=57)  # 50 + 8 - 1 = 57: fits
+    assert len(fits.pending_jobs(10)) == 2
+    customer = _source(_view(prompts=2, long=(1,)), max_rows=40)
+    assert len(customer.pending_jobs(10)) == 2, "only the base task leaves prompts out"
+    unchecked = _source(_view(prompts=2, long=(1,), job_class="background"))
+    assert len(unchecked.pending_jobs(10)) == 2, "no reveal limit: nothing is left out"
+
+
+def test_a_restored_base_task_still_leaves_the_long_prompt_out():
+    src = _source(_view(prompts=2, long=(1,), job_class="background"), max_rows=40)
+    first = src.pending_jobs(10)
+    again = _source(_view(prompts=2, long=(1,), job_class="background"), max_rows=40)
+    again.restore(json.loads(json.dumps(src.snapshot())))
+    assert [j.job_id for j in first] == [f"{ORDER}:0:0"] and again.pending_jobs(10) == []
+    assert not again.to_issue()

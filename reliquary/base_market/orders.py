@@ -160,11 +160,13 @@ class _Slot:
 class OrderSource:
     def __init__(self, job: CorpusJobView, *, records, adapter: Adapter | None, factors, clock,
                  window_jobs: int = 64, ledgers=None, mint_url: Callable[[str], str] | None = None,
-                 decode: Callable[[Sequence[int]], str] | None = None, order_id: str | None = None) -> None:
+                 decode: Callable[[Sequence[int]], str] | None = None, order_id: str | None = None,
+                 max_rows: int | None = None) -> None:
         self.job, self.records, self.adapter, self.factors, self.clock = job, records, adapter, factors, clock
         self.window_jobs, self.ledgers, self.mint_url, self.decode = int(window_jobs), ledgers, mint_url, decode
         self.order_id = order_id or job.job_id
         self.deadline_at = job.deadline_at
+        self.max_rows = max_rows                                 # the most rows a routing reveal carries (None: any)
         self._slots: dict[tuple[int, int], _Slot] = {}
         self._issue: dict[int, int] = {}                         # prompt -> next issue number
         self._jobs: dict[str, tuple[int, list[int]]] = {}        # issued job id -> (prompt, slots)
@@ -176,6 +178,7 @@ class OrderSource:
         self._ledger_sha: str | None = None
         self._open: list[int] = []                               # heap: prompts that may hold a slot to do
         self._opened: set[int] = set()
+        self._spend_unfit()
         self._reopen_all()
         self.journal: Callable[[dict], None] | None = None       # appends one change (the market's journal)
         self._seq = 0                                            # changes made, journaled or not
@@ -193,6 +196,25 @@ class OrderSource:
     def _status(self, p: int, s: int) -> str:
         slot = self._slots.get((p, s))
         return TODO if slot is None else slot.status
+
+    def _spend_unfit(self) -> None:
+        """A base task prompt whose sequences are longer than a routing reveal carries (``max_rows``) is never issued:
+        its slots to do are spent. No engine could get such a sequence audited, and the shard waited on it (a
+        282k-token prompt held the network's base work for 7 h on 2026-12-28)."""
+        if self.max_rows is None or self.job.job_class != "background":
+            return
+        from reliquary.moe.routing import routing_rows
+
+        unfit = [p for p, prompt in self.job.prompts.items()
+                 if routing_rows(len(prompt), self.job.max_new_tokens) > self.max_rows]
+        for p in unfit:
+            for s in range(self.job.samples_per_prompt):
+                slot = self._slot(p, s)
+                if slot.status == TODO:
+                    slot.status = SPENT
+        if unfit:
+            logger.warning("base market: %s: %d prompt(s) too long for a routing reveal of %d rows left out",
+                           self.order_id, len(unfit), self.max_rows)
 
     def _reopen_all(self) -> None:
         self._open = sorted(self.job.prompts)
@@ -517,6 +539,7 @@ class OrderSource:
         self._outbox = dict(doc.get("outbox") or {})
         self._ledger_sha = doc.get("ledger_sha")
         self._seq = int(doc.get("journal_seq") or 0)
+        self._spend_unfit()
         self._reopen_all()
 
     def replay(self, op: Mapping) -> None:

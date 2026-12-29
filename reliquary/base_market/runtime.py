@@ -537,6 +537,11 @@ class BaseMarket:
             family = family_for_repo(model_id)
         self.family = family
         shape = routing_shape(family) if family is not None else None
+        from reliquary.moe.routing import reveal_max_rows
+        from reliquary.validator.rl_front import MAX_BODY_BYTES
+
+        # The longest sequence whose routing a miner can reveal through the front (None: no reveals here).
+        self.reveal_max_rows = None if shape is None else reveal_max_rows(shape, MAX_BODY_BYTES)
         self.admission = Admission(ceiling_usd=ceiling_usd, reliability=reliability, trust=trust or TrustRamp(),
                                    coldkey_of=coldkey_of, clock=clock)
         self.admission.probation_open = self._probation_open
