@@ -75,3 +75,18 @@ def test_cross_repo_vector():
     canonical = rt.canonical_routing(blob, shape, 3)
     assert rt.routing_sha256(canonical) == literal
     assert rt.decode_routing(rt.encode_routing(canonical), shape, 3, max_bytes=len(canonical)) == canonical
+
+
+def test_a_reveal_of_the_most_rows_fits_its_body_whatever_the_routing():
+    shape, body, envelope = rt.RoutingShape(layers=4, top_k=8, experts=256), 400_000, 10_000
+    rows = rt.reveal_max_rows(shape, body, envelope=envelope)
+    rng = np.random.default_rng(0)
+    routed = np.argsort(rng.random((rows * shape.layers, shape.experts)), axis=1)[:, :shape.top_k]
+    canonical = rt.canonical_routing(routed.reshape(rows, shape.layers, shape.top_k), shape, rows)
+    assert len(rt.encode_routing(canonical)) <= body - envelope, "random routing does not compress: the worst case"
+    assert len(base64.b64encode(bytes((rows + 1) * shape.layers * shape.top_k))) > body - envelope - 1000
+
+
+def test_qwen4_reveals_hold_about_157k_rows_in_the_front_s_64_mib():
+    rows = rt.reveal_max_rows(rt.routing_shape(family_by_id("qwen4-35b-a3b")), 64 * 1024 * 1024)
+    assert 150_000 < rows < 160_000

@@ -38,6 +38,15 @@ def routing_rows(prompt_len: int, completion_len: int) -> int:
     return prompt_len + completion_len - 1
 
 
+def reveal_max_rows(shape: RoutingShape, max_body: int, *, envelope: int = 1 << 20) -> int:
+    """The most rows a reveal of ``shape`` carries in a request body of ``max_body`` bytes, whatever the routing:
+    zlib's worst case (stored blocks, 5 bytes per 16383 and 11 more) in base64, ``envelope`` left for the rest of
+    the body. A sequence of more rows cannot be revealed, so it cannot be audited (Qwen4: about 157k rows in 64 MiB:
+    routing barely compresses)."""
+    per_row = shape.layers * shape.top_k * (1 + 5 / 16383)
+    return max(0, int(((max_body - envelope) * 3 / 4 - 11) // per_row))
+
+
 def _validated(arr: np.ndarray, shape: RoutingShape, rows: int) -> bytes:
     if arr.shape != (rows, shape.layers, shape.top_k):
         raise RoutingInvalid(f"routing shape {arr.shape} != {(rows, shape.layers, shape.top_k)}")
