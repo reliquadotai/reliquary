@@ -137,7 +137,11 @@ def test_commitments_follow_the_bases_retention(tmp_path):
     board.sweep()
     assert board._store.commitment("j1", 0) is not None       # past the result's ttl, inside the base's retention
     clock.t += 2
-    board.sweep()
+    board.lease("m1", max_jobs=1)
+    assert board._store.commitment("j1", 0) is not None and board.commitment("j1", 0) is None, \
+        "past its time it is no use; the write waits, not one at every miner's call"
+    clock.t += 10
+    board.lease("m1", max_jobs=1)
     assert board._store.commitment("j1", 0) is None
 
 

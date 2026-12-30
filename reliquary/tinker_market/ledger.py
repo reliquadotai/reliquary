@@ -105,6 +105,11 @@ class TinkerLedger:
             self.db.execute("ALTER TABLE outbox ADD COLUMN order_id TEXT NOT NULL DEFAULT ''")
         # An order's oldest document is asked for at every status and settle: not a read of the whole outbox.
         self.db.execute("CREATE INDEX IF NOT EXISTS outbox_order ON outbox(order_id, received_at)")
+        # Dropped by age at every upkeep, counted by order at every status: not a read of the whole table.
+        self.db.execute("CREATE INDEX IF NOT EXISTS deliveries_at ON deliveries(at)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS deliveries_order ON deliveries(order_id, at)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS verdicts_at ON verdicts(at)")
+        self._writing: set[str] = set()                   # documents a flush is writing
 
     def close(self) -> None:
         self.db.close()
@@ -316,7 +321,15 @@ class TinkerLedger:
                     if only_order is None else
                     self.db.execute("SELECT submission_id, order_id FROM outbox WHERE order_id=? "
                                     "ORDER BY received_at", (only_order,))).fetchall()
-        pending = list(islice((row for row in rows if not held(row[0])), limit))
+        pending = list(islice((row for row in rows if not held(row[0]) and row[0] not in self._writing), limit))
+        self._writing.update(row[0] for row in pending)
+        written: list[str] = []
+
+        def drop() -> None:
+            """The documents written leave the outbox, many in one transaction: each one waits for the disk."""
+            sids, written[:] = list(written), []
+            with _Tx(self):
+                self.db.executemany("DELETE FROM outbox WHERE submission_id=?", [(sid,) for sid in sids])
 
         async def write(row) -> None:
             sid, order_id = row
@@ -327,10 +340,17 @@ class TinkerLedger:
             doc = json.loads(found[0])
             await records.write_verdict(job_of(order_id) if order_id and job_of else job_id, store_id(sid), doc)
             observe(store_id(sid), doc)
-            with _Tx(self):
-                self.db.execute("DELETE FROM outbox WHERE submission_id=?", (sid,))
+            written.append(sid)
+            if len(written) >= WRITE_CONCURRENCY:
+                drop()
 
-        raise_first(await bounded_gather(pending, write))     # a failed write stays in the outbox, retried next flush
+        try:
+            results = await bounded_gather(pending, write)
+        finally:
+            if written:
+                drop()
+            self._writing.difference_update(row[0] for row in pending)
+        raise_first(results)                                  # a failed write stays in the outbox, retried next flush
         return len(pending)
 
     def prune(self, now: float | None = None) -> None:

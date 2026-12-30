@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import signal
 import subprocess
 import tempfile
 import time
@@ -30,7 +31,7 @@ from reliquary.rl_orders.runtime import requires_owned_training_runtime
 logger = logging.getLogger(__name__)
 
 TICK_S = 15.0
-KILL_AFTER_S = 60.0
+KILL_AFTER_S = 90.0              # past what a market takes to end its requests, its episodes and its state
 BACKOFF_START_S = 30.0
 BACKOFF_MAX_S = 600.0
 OPEN_BILL_ALERT_AFTER_S = 24 * 3600.0       # a bill turns final about 80 min after its task retires
@@ -144,6 +145,22 @@ class Supervisor:
             run.proc.terminate()
             del self._running[task_id]
             self._stopping[task_id] = (run, now + KILL_AFTER_S)
+
+    def shutdown(self, *, sleep: Callable[[float], None] = time.sleep) -> None:
+        """Every process told to stop, and waited for up to ``KILL_AFTER_S``: a market ends its episodes on their
+        gateway and writes its state. Killed with the container, it did neither (2026-12-29)."""
+        until = self._clock() + KILL_AFTER_S
+        for task_id, run in self._running.items():
+            logger.info("rl supervisor: stopping %s", task_id)
+            run.proc.terminate()
+        left = [*self._running.items(), *((t, run) for t, (run, _) in self._stopping.items())]
+        while left := [(t, run) for t, run in left if run.proc.poll() is None]:
+            if self._clock() >= until:
+                for task_id, run in left:
+                    logger.error("rl supervisor: %s not stopped in %.0f s; killed", task_id, KILL_AFTER_S)
+                    run.proc.kill()
+                return
+            sleep(0.2)
 
     def _reap_stopping(self, now: float) -> None:
         for task_id, (run, kill_at) in list(self._stopping.items()):
@@ -415,6 +432,24 @@ class Supervisor:
             return
         _write_atomic(self._map_path, body)
         self._written = body
+
+
+def run_until_stopped(supervisor: Supervisor) -> None:
+    """Ticks until SIGTERM or SIGINT, then ``shutdown``. A container's first process that does not handle SIGTERM never
+    gets it: ``docker stop`` waited out its delay, then killed everything."""
+    def stop(signum, _frame) -> None:
+        raise SystemExit(0)
+
+    for name in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(name, stop)
+    try:
+        while True:
+            supervisor.tick()
+            time.sleep(TICK_S)
+    finally:
+        for name in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(name, signal.SIG_IGN)
+        supervisor.shutdown()
 
 
 def _write_atomic(path: Path, body: str) -> None:

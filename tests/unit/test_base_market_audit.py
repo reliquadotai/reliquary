@@ -1599,3 +1599,54 @@ def test_a_payload_store_from_before_images_gains_the_column(tmp_path):
     store.put({"sid": "new", "tokens": [1, 2], "images": [IMG1]})
     store.flush()
     assert store.load("new") == ([1, 2], None, [IMG1])
+
+
+def test_a_save_beside_the_loop_writes_payloads_before_the_state_and_never_an_older_one(tmp_path):
+    env = Env(tmp_path, kind="eval", samples=1)
+    env.deliver()
+    payloads, gate, entered = env.coord._payloads, threading.Event(), threading.Event()
+    real, order = payloads.write, []
+
+    def slow(put, gone):
+        order.append((sorted(put), threading.get_ident()))
+        entered.set()
+        assert gate.wait(10)
+        real(put, gone)
+
+    payloads.write = slow
+    before = env.coord.state_path.read_text() if env.coord.state_path.exists() else None
+
+    async def run():
+        first = asyncio.create_task(env.coord.save_beside())
+        while not entered.is_set():
+            await asyncio.sleep(0.005)              # the loop goes on while the disk is slow
+        now = env.coord.state_path.read_text() if env.coord.state_path.exists() else None
+        assert now == before, "no state names a payload not written yet"
+        env.coord._seen["5Later"] = [env.clock()]
+        env.coord._dirty = True
+        second = asyncio.create_task(env.coord.save_beside())
+        await asyncio.sleep(0.02)
+        gate.set()
+        await asyncio.gather(first, second)
+
+    asyncio.run(run())
+    assert order and order[0][1] != threading.get_ident()
+    doc = json.loads(env.coord.state_path.read_text())
+    assert "5Later" in doc["seen"] and doc["items"] and payloads.load(doc["items"][0]["sid"]) is not None
+    assert env.coord._to_write == [] and env.coord._state_due is None
+
+
+def test_a_save_that_fails_is_written_whole_at_the_next_one(tmp_path):
+    env = Env(tmp_path, kind="eval", samples=1)
+    env.deliver()
+    payloads = env.coord._payloads
+    real, payloads.write = payloads.write, lambda *a: (_ for _ in ()).throw(OSError("disk full"))
+    for _ in range(3):
+        env.coord._dirty = True
+        with pytest.raises(OSError):
+            env.coord.save()
+    assert len(env.coord._to_write) == 1, "the states that waited are not kept"
+    payloads.write = real
+    env.coord.save()
+    doc = json.loads(env.coord.state_path.read_text())
+    assert doc["items"] and all(payloads.load(i["sid"]) is not None for i in doc["items"])

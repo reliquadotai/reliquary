@@ -128,9 +128,10 @@ class _Payloads:
 
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(path), isolation_level=None)
+        self.db = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.execute(f"PRAGMA journal_size_limit={256 << 20}")     # a burst's write-ahead file, cut back once copied
         self.db.execute("CREATE TABLE IF NOT EXISTS payloads (sid TEXT PRIMARY KEY, tokens BLOB NOT NULL, routing TEXT)")
         if "images" not in {row[1] for row in self.db.execute("PRAGMA table_info(payloads)")}:
             self.db.execute("ALTER TABLE payloads ADD COLUMN images TEXT")     # a store from before images
@@ -151,19 +152,27 @@ class _Payloads:
         row = self.db.execute("SELECT tokens, routing, images FROM payloads WHERE sid = ?", (sid,)).fetchone()
         return None if row is None else (array("I", row[0]).tolist(), row[1], json.loads(row[2]) if row[2] else None)
 
-    def flush(self) -> None:
+    def take(self) -> tuple[dict, set] | None:
+        """What waits, for ``write``: from now on the caller's to write."""
         if not self._put and not self._gone:
-            return
+            return None
+        out, self._put, self._gone = (self._put, self._gone), {}, set()
+        return out
+
+    def flush(self) -> None:
+        if (taken := self.take()) is not None:
+            self.write(*taken)
+
+    def write(self, put: dict, gone: set) -> None:
         self.db.execute("BEGIN")
         try:
             self.db.executemany("INSERT OR REPLACE INTO payloads (sid, tokens, routing, images) VALUES (?, ?, ?, ?)",
-                                [(sid, t, r, i) for sid, (t, r, i) in self._put.items()])
-            self.db.executemany("DELETE FROM payloads WHERE sid = ?", [(sid,) for sid in self._gone])
+                                [(sid, t, r, i) for sid, (t, r, i) in put.items()])
+            self.db.executemany("DELETE FROM payloads WHERE sid = ?", [(sid,) for sid in gone])
             self.db.execute("COMMIT")
         except BaseException:
             self.db.execute("ROLLBACK")
             raise
-        self._put, self._gone = {}, set()
 
 
 def image_runs(tokens, pad: int) -> int:
@@ -226,6 +235,9 @@ class AuditCoordinator:
         self._state_locks: dict[str, asyncio.Lock] = {}
         self._locks_loop = None
         self._dirty = False
+        self._to_write: list[tuple[dict, set]] = []       # payloads, the oldest first
+        self._state_due: str | None = None               # the last state, once they are written
+        self._noting, self._saving = threading.Lock(), threading.Lock()
         self.restore()
 
     # ---- intake ----------------------------------------------------------------------------------------------
@@ -663,7 +675,7 @@ class AuditCoordinator:
         await self._reveal_step()
         if finish:
             await self.finish_pending()
-        self.save()
+        await self.save_beside()
 
     def _spare(self, now: float) -> None:
         """Customers' held sequences to the audit, the oldest first, up to ``SPARE_S`` of the live cards' time with what
@@ -1249,14 +1261,44 @@ class AuditCoordinator:
                  for v in found])
 
     def save(self) -> None:
+        self._note_save()
+        self._write_saves()
+
+    async def save_beside(self) -> None:
+        """``save``, its writes in a thread: a burst's payloads held the market's loop up to 0.8 s at a time."""
+        self._note_save()
+        if self._state_due is not None:
+            await asyncio.to_thread(self._write_saves)
+
+    def _note_save(self) -> None:
         if not self._dirty:
             return
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        self._payloads.flush()                  # before the state that names them
-        tmp = self.state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.snapshot()))
-        tmp.replace(self.state_path)
+        state = json.dumps(self.snapshot())
+        with self._noting:
+            if (payloads := self._payloads.take()) is not None:
+                self._to_write.append(payloads)
+            self._state_due = state
         self._dirty = False
+
+    def _write_saves(self) -> None:
+        """The payloads that wait, in order, before the last state, which names them. What fails is written at the
+        next save."""
+        with self._saving:
+            with self._noting:
+                payloads, state = list(self._to_write), self._state_due
+            if state is None:
+                return
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            for batch in payloads:
+                self._payloads.write(*batch)
+                with self._noting:
+                    self._to_write.pop(0)
+            tmp = self.state_path.with_suffix(".tmp")
+            tmp.write_text(state)
+            tmp.replace(self.state_path)
+            with self._noting:
+                if self._state_due is state:
+                    self._state_due = None
 
 
 def _customers(market, order: str) -> bool:

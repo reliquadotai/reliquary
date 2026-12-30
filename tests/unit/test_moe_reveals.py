@@ -208,3 +208,27 @@ def test_an_outcome_whose_count_fails_is_not_counted_twice(tmp_path):
     with pytest.raises(OSError):
         core.report()
     assert core.report() == 0 and len(seen) == 1
+
+
+def test_the_book_answers_while_an_expired_routing_is_dropped(tmp_path):
+    import threading
+
+    clock = Clock()
+    book, _ = _book(tmp_path, clock)
+    canon = _canonical(3)
+    for job in ("old", "new"):
+        book.request(job, 0, _commitment(canon))
+    book.reveal("5Miner", "old", 0, encode_routing(canon))
+    clock.t += book.retention_s + 1
+    entered, gate = threading.Event(), threading.Event()
+    book._prune_db = book._open()
+    book._prune_db.set_trace_callback(lambda q: (entered.set(), gate.wait(10)))
+    dropping = threading.Thread(target=book.prune)
+    dropping.start()
+    assert entered.wait(10)
+    assert book.state("old", 0) == "revealed" and book.routing("old", 0) == canon
+    gate.set()
+    dropping.join(10)
+    assert book.state("old", 0) is None and book.state("new", 0) == "pending"
+    book.close()
+    assert book.prune() == 0, "closed meanwhile"

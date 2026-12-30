@@ -292,3 +292,44 @@ def test_strike_check_seeks_the_last_verdicts(tmp_path):
         "EXPLAIN QUERY PLAN SELECT rowid, admitted FROM verdicts WHERE miner=? AND rowid>? "
         "ORDER BY rowid DESC LIMIT ?", ("m", -1, 50)))
     assert "TEMP B-TREE" not in plan and "rowid>?" in plan
+
+
+def test_written_documents_leave_the_outbox_together_and_a_failed_one_stays(tmp_path):
+    """One transaction per document waited for the disk each time, a burst's thousands with the market's loop held."""
+    ledger = TinkerLedger(tmp_path / "ledger.sqlite3", clock=Clock())
+    ledger.deliver("j", "5A", [1] * 100)
+    sids = [f"{k:064x}" for k in range(100)]
+    ledger.intake([{"meta": {"job_id": "j", "index": k}, "admitted": True, "paid": True, "submission_id": sid,
+                    "doc": {}} for k, sid in enumerate(sids)])
+
+    class Failing(Records):
+        broken, writes = {sids[7]}, 0
+
+        async def write_verdict(self, job_id, sid, verdict):
+            self.writes += 1
+            await asyncio.sleep(0)
+            if sid in self.broken:
+                raise OSError("bucket")
+            return await super().write_verdict(job_id, sid, verdict)
+
+    records, seen, commits = Failing(), [], []
+    ledger.db.set_trace_callback(lambda q: commits.append(q) if q == "COMMIT" else None)
+
+    async def two():
+        return await asyncio.gather(*(ledger.flush(records, "job", lambda sid, doc: seen.append(sid)) for _ in "ab"),
+                                    return_exceptions=True)
+
+    got = asyncio.run(two())
+    assert records.writes == 100 and len(seen) == 99, "two flushes at once write a document once"
+    assert sorted(map(type, got), key=str) == [OSError, int] and len(commits) <= 5
+    assert ledger.unwritten() == 1
+    records.broken = set()
+    assert asyncio.run(ledger.flush(records, "job")) == 1 and ledger.unwritten() == 0
+
+
+def test_the_upkeeps_reads_of_the_ledger_use_an_index(tmp_path):
+    ledger = TinkerLedger(tmp_path / "ledger.sqlite3", clock=Clock())
+    for query in ("DELETE FROM deliveries WHERE at<1", "DELETE FROM verdicts WHERE at<1",
+                  "SELECT COUNT(*) FROM deliveries WHERE order_id='o' AND at>=1"):
+        plan = " ".join(row[3] for row in ledger.db.execute("EXPLAIN QUERY PLAN " + query))
+        assert "SEARCH" in plan and "SCAN" not in plan, (query, plan)

@@ -2396,8 +2396,6 @@ def rl_supervise(
     log_level: str = typer.Option("INFO", help="Log level"),
 ):
     """Run one async RL controller per training task of the registry and keep the front's map file current."""
-    import time
-
     from reliquary.customer_env import registry_watch
     from reliquary.rl_orders.lora_delivery import entry_retired_time
     from reliquary.rl_orders.pod_delivery import PodDeliveries
@@ -2432,9 +2430,7 @@ def rl_supervise(
         retired_time=entry_retired_time, deliveries=PodDeliveries(), registry_watch=watch,
         base_market_of=sup.base_market_from_env(os.environ), standing_bases=sup.standing_bases_from_env(os.environ))
     try:
-        while True:
-            supervisor.tick()
-            time.sleep(sup.TICK_S)
+        sup.run_until_stopped(supervisor)
     finally:
         lock.close()
 

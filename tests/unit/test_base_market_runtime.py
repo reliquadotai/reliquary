@@ -675,7 +675,7 @@ def test_verdicts_finish_on_their_own_task_one_at_a_time(tmp_path):
             calls["finish"] += 1
             await gate.wait()
 
-        def save(self):
+        async def save_beside(self):
             calls["saved"] += 1
 
     m.audit = Audit()

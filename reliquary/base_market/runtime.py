@@ -75,8 +75,10 @@ SETTLED_RECHECK_S = 3600.0        # a retired order with nothing left to pay is 
 # out, so that the records only grew).
 JOURNAL_COMPACT_S, JOURNAL_COMPACT_BYTES = 60.0, 256 << 20
 JOURNAL_COMPACT_SHARE = 0.02
-PRUNE_SHARE = 0.1                 # of the time spent dropping expired routings: the book is locked meanwhile
-STOP_EPISODES_S = 40.0            # a stop waits this long for its episodes to end: the container is killed at 60 s
+# Of the time spent dropping expired routings. Reveals only wait for one drop at a time; a tenth was too little: 15,000
+# waited, and the book grew by 23 GB in three hours (2026-12-29).
+PRUNE_SHARE = 0.5
+STOP_EPISODES_S = 40.0            # a stop waits this long for its episodes to end: the supervisor kills it at 90 s
 FLUSHES_AT_ONCE = 2               # orders whose records are written at the same time, beside the upkeep
 PAY_FLUSH_DOCS = 2048             # verdict documents of one order written before the next order's turn
 PROBATION_VIEW_S = 2.0            # whether new miners are let in, read by every auction view, is at most this old
@@ -1696,7 +1698,7 @@ class BaseMarket:
         except Exception:  # noqa: BLE001 - the verdicts stay decided, finished at the next turn
             logger.exception("base market: audit verdicts not finished; retried")
         finally:
-            self.audit.save()
+            await self.audit.save_beside()
 
     def note_alive(self) -> float:
         """Our liveness; a downtime gap also moves the pending reveal deadlines."""
@@ -1942,7 +1944,7 @@ class BaseMarket:
             except Exception:  # noqa: BLE001 - the next pass retries
                 logger.exception("base market: audit sweep failed")
             finally:
-                self.audit.save()
+                await self.audit.save_beside()
         if self._finish_task is None or self._finish_task.done():
             self._finish_task = asyncio.create_task(self._finish_verdicts())
 
@@ -2170,20 +2172,33 @@ def build_base_app(market: BaseMarket, *, validator_hotkey: str, verify: bool = 
 
     app = FastAPI(lifespan=lifespan)
 
-    @app.middleware("http")
-    async def order_of_request(request, call_next):
-        prefix = request.headers.get("x-forwarded-prefix", "")
-        order = prefix[len("/rl/"):] if prefix.startswith("/rl/") else None
-        if request.url.path.startswith(GATEWAY_PREFIX) and not market.known(order):
-            return JSONResponse({"error": "unknown order"}, status_code=404)
-        given = request.headers.get(CHECKED_HEADER, "")
-        front = fronts is not None and hmac.compare_digest(given.encode(), fronts.secret.encode())
-        token, seen = CURRENT_ORDER.set(order), CHECKED.set(front)
-        try:
-            return await call_next(request)
-        finally:
-            CURRENT_ORDER.reset(token)
-            CHECKED.reset(seen)
+    class OrderOfRequest:
+        """Plain ASGI: ``app.middleware`` runs each request in a task group of its own, a cost every miner's call
+        paid."""
+
+        def __init__(self, app) -> None:
+            self.app = app
+
+        async def __call__(self, scope, receive, send) -> None:
+            if scope["type"] != "http":
+                await self.app(scope, receive, send)
+                return
+            headers = {k: v for k, v in scope["headers"] if k in (b"x-forwarded-prefix", CHECKED_HEADER.encode())}
+            prefix = headers.get(b"x-forwarded-prefix", b"").decode("latin-1")
+            order = prefix[len("/rl/"):] if prefix.startswith("/rl/") else None
+            if scope["path"].startswith(GATEWAY_PREFIX) and not market.known(order):
+                await JSONResponse({"error": "unknown order"}, status_code=404)(scope, receive, send)
+                return
+            front = fronts is not None and hmac.compare_digest(headers.get(CHECKED_HEADER.encode(), b""),
+                                                               fronts.secret.encode())
+            token, seen = CURRENT_ORDER.set(order), CHECKED.set(front)
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                CURRENT_ORDER.reset(token)
+                CHECKED.reset(seen)
+
+    app.add_middleware(OrderOfRequest)
 
     app.include_router(build_router(market.board, gateway_auth=market.gateway_auth, validator_hotkey=validator_hotkey,
                                     admit=market.admit, on_verdicts=market.on_verdicts,
