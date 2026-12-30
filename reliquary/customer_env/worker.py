@@ -209,7 +209,19 @@ def protocol_stdout() -> IO[bytes]:
     return WholeWrites(channel)
 
 
+def run_given_command(argv: list[str], execvp: Callable[[str, list[str]], Any] | None = None) -> None:
+    """A command after the module (``worker sleep infinity``) replaces the worker. Some hosts keep the image's
+    ENTRYPOINT and only append their own command, with no stdin: a Cathedral room runs ``<ENTRYPOINT> sleep
+    infinity``. The worker there would read an empty stdin and exit, and the box would stop with it (PID 1). With
+    no command it is the reward worker, as ``docker run -i <image>`` starts it."""
+    if argv:
+        import os
+
+        (execvp or os.execvp)(argv[0], argv)
+
+
 def main() -> None:
+    run_given_command(sys.argv[1:])
     with open(MANIFEST_PATH, encoding="utf-8") as handle_:
         manifest = json.load(handle_)
     timeout = float(manifest.get("score_timeout_s", 60.0))
