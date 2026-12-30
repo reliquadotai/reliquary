@@ -11,7 +11,7 @@ opened with ``on_outcome`` None reports nothing: what it closes waits in the fil
 ``report`` of the process that has a callback.
 
 Rows are keyed by ``(base, job_id, idx)`` in one SQLite file (WAL, one connection, its own lock); closed rows are
-kept ``retention_s`` after they close.
+kept ``retention_s`` after they close (``prune``), or until their owner no longer needs them (``drop``).
 """
 from __future__ import annotations
 
@@ -166,12 +166,33 @@ class RevealBook:
         with self._prune_lock:
             if self._closed:
                 return 0
-            if self._prune_db is None:
-                self._prune_db = self._open()
-            return self._prune_db.execute(
+            return self._pruner().execute(
                 "DELETE FROM reveals WHERE rowid IN (SELECT rowid FROM reveals WHERE base=? AND closed<? "
                 "AND closed IS NOT NULL ORDER BY closed LIMIT ?)",
                 (self.base, self._now() - self.retention_s, int(limit))).rowcount
+
+    def closed_before(self, when: float) -> list[tuple[int, str, int]]:
+        """The rows closed before ``when``, oldest first, for ``drop``: (row, job_id, idx)."""
+        with self._prune_lock:
+            if self._closed:
+                return []
+            return [(int(row), job_id, int(idx)) for row, job_id, idx in self._pruner().execute(
+                "SELECT rowid, job_id, idx FROM reveals WHERE base=? AND closed<? AND closed IS NOT NULL "
+                "ORDER BY closed", (self.base, float(when)))]
+
+    def drop(self, rows: list[int]) -> int:
+        """These closed rows (``closed_before``) dropped in one transaction."""
+        with self._prune_lock:
+            if self._closed or not rows:
+                return 0
+            return self._pruner().execute(
+                f"DELETE FROM reveals WHERE base=? AND closed IS NOT NULL AND rowid IN ({','.join('?' * len(rows))})",
+                (self.base, *rows)).rowcount
+
+    def _pruner(self) -> sqlite3.Connection:
+        if self._prune_db is None:
+            self._prune_db = self._open()
+        return self._prune_db
 
     def _row(self, job_id: str, index: int, columns: str):
         with self.lock:

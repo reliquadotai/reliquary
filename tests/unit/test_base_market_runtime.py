@@ -1287,3 +1287,28 @@ def test_a_stop_ends_the_running_episodes_although_a_miner_keeps_a_call_open(tmp
     assert asyncio.run(run()) < 5
     assert sorted(ended) == ["o1", "o2", "o3"], "one that fails or lasts does not keep the others"
     assert saved and saved[-1] == 3, "the state is written after them"
+
+
+def test_a_routing_is_dropped_once_no_audit_reads_it_and_that_is_saved(tmp_path, monkeypatch):
+    """Kept four hours whatever their audit, the routings filled the disk (2026-12-30)."""
+    import types
+
+    from reliquary.base_market import runtime as rt
+
+    m = _market(tmp_path, {"o1": _task("o1")})
+    now, asked, dropped = [10_000.0], [], []
+    m.clock = lambda: now[0]
+    rows = [(1, "judged", 0), (2, "waiting", 0), (3, "judged", 1)]
+    m.reveals = types.SimpleNamespace(
+        closed_before=lambda when: asked.append(when) or [r for r in rows if r[0] not in dropped],
+        drop=lambda ids: dropped.extend(ids) or len(ids))
+    m.audit = types.SimpleNamespace(saved=0, needed_routings=lambda: ({("waiting", 0)}, 5))
+    prune = lambda: asyncio.run(m._prune_reveals())
+    assert prune() == 0 and dropped == [], "the state on the disk still names them"
+    m.audit.saved = 5
+    assert [prune() for _ in range(3)] == [1, 1, 0] and dropped == [1, 3]
+    assert asked == [10_000.0 - rt.REVEAL_KEPT_S], "not listed again at every pass"
+    m._useless_next = 0.0
+    m.audit.needed_routings = lambda: (set(), 6)
+    m.audit.saved = 6
+    assert prune() == 1 and dropped == [1, 3, 2]

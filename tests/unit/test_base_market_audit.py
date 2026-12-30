@@ -711,27 +711,53 @@ def test_a_sequence_without_an_adapter_takes_the_base_judge(tmp_path, adapter, e
     assert (out["passed"], out["refused"]) == (passed, 1 - passed)
 
 
-def test_a_bursts_routings_are_encoded_off_the_loop(tmp_path):
-    import threading
-
-    from reliquary.base_market.audit import REVEAL_BATCH
+def test_a_routing_stays_in_the_book_until_its_lease_and_its_verdict(tmp_path):
+    """54,000 revealed routings copied into the items were 25 GB of memory and as much disk (2026-12-30)."""
+    from reliquary.moe.routing import encode_routing
 
     reveals, threads = Reveals(), set()
-    env = Env(tmp_path, kind="eval", prompts=REVEAL_BATCH + 4, samples=1, reveals=reveals)
+    env = Env(tmp_path, kind="eval", prompts=4, samples=1, reveals=reveals)
     jobs = [job for job, _ in env.deliver()]
     env.sweep()
     known = reveals.routing
     reveals.routing = lambda job, seq: (threads.add(threading.get_ident()), known(job, seq))[1]
     for k, job in enumerate(jobs):
         reveals.states[(job.job_id, 0)] = "missed" if k == 0 else "revealed"
-        if k > 1:                                      # the second one's row is gone
-            reveals.routings[(job.job_id, 0)] = bytes([k])
+        reveals.routings[(job.job_id, 0)] = bytes([k + 1])
     asyncio.run(env.coord._reveal_step())
-    assert threads and threading.get_ident() not in threads
     items = {i["board_job"]: i for i in env.coord._items.values()}
-    states = [(items[j.job_id]["state"], bool(items[j.job_id].get("routing"))) for j in jobs]
-    assert states == [("verdict", False)] * 2 + [("queued", True)] * (len(jobs) - 2)
-    assert [items[j.job_id]["outcome"]["reason"] for j in jobs[:2]] == ["routing_missed", "routing_revealed"]
+    assert [items[j.job_id]["state"] for j in jobs] == ["verdict"] + ["queued"] * 3
+    assert not threads and not any(i.get("routing") for i in items.values())
+    needed, save = env.coord.needed_routings()
+    assert needed == {(j.job_id, 0) for j in jobs[1:]} and env.coord.saved < save
+    env.coord.save()
+    assert env.coord.saved == save
+    again = env.make()                              # a restart: still read from the book
+    assert again.needed_routings()[0] == needed
+    lease = json.loads(asyncio.run(again.claim_json(ClaimRequest(
+        executor_id="ex1", model_id=MODEL, model_revision=REV, protocols=[AUDIT_PROTOCOL_V3]))))
+    assert sorted(i["routing"] for i in lease["items"]) == sorted(encode_routing(bytes([k])) for k in (2, 3, 4))
+    assert threads and threading.get_ident() not in threads
+    assert again.needed_routings()[0] == needed, "a lease that runs out is read again"
+
+
+def test_a_failed_save_is_not_counted_as_saved(tmp_path):
+    env = Env(tmp_path, kind="eval", samples=1, reveals=Reveals())
+    env.deliver()
+    _, save = env.coord.needed_routings()
+    payloads = env.coord._payloads
+    real, payloads.write = payloads.write, lambda *a: (_ for _ in ()).throw(OSError("disk full"))
+    for _ in range(2):
+        with pytest.raises(OSError):
+            env.coord.save()
+        env.coord._dirty = True
+    assert env.coord.saved < save
+    payloads.write = real
+    env.coord.save()
+    assert env.coord.saved >= save
+    _, idle = env.coord.needed_routings()
+    env.coord.save()                                # nothing changed: what is on the disk is already the state
+    assert env.coord.saved >= idle
 
 
 def test_a_burst_asks_each_drand_round_once(monkeypatch):

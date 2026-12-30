@@ -232,3 +232,20 @@ def test_the_book_answers_while_an_expired_routing_is_dropped(tmp_path):
     assert book.state("old", 0) is None and book.state("new", 0) == "pending"
     book.close()
     assert book.prune() == 0, "closed meanwhile"
+
+
+def test_named_closed_rows_are_dropped_and_no_open_one(tmp_path):
+    clock = Clock()
+    book, _ = _book(tmp_path, clock)
+    canon = _canonical(3)
+    for job in ("a", "b", "open"):
+        book.request(job, 0, _commitment(canon))
+    book.reveal("5Miner", "a", 0, encode_routing(canon))
+    clock.t += 5
+    book.reveal("5Miner", "b", 0, encode_routing(canon))
+    assert [(j, i) for _, j, i in book.closed_before(clock.t)] == [("a", 0)]
+    rows = book.closed_before(clock.t + 1)
+    assert [j for _, j, _ in rows] == ["a", "b"]
+    every = [r for r, in book.db.execute("SELECT rowid FROM reveals")]
+    assert book.drop([rows[0][0]]) == 1 and book.state("a", 0) is None and book.routing("b", 0) == canon
+    assert book.drop(every) == 1 and book.state("open", 0) == "pending" and book.drop([]) == 0

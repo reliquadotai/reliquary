@@ -78,6 +78,8 @@ JOURNAL_COMPACT_SHARE = 0.02
 # Of the time spent dropping expired routings. Reveals only wait for one drop at a time; a tenth was too little: 15,000
 # waited, and the book grew by 23 GB in three hours (2026-12-29).
 PRUNE_SHARE = 0.5
+USELESS_EVERY_S = 60.0            # the routings of no more use are listed at most this often
+REVEAL_KEPT_S = 600.0             # after its reveal, a miner that asks again gets its answer again
 STOP_EPISODES_S = 40.0            # a stop waits this long for its episodes to end: the supervisor kills it at 90 s
 FLUSHES_AT_ONCE = 2               # orders whose records are written at the same time, beside the upkeep
 PAY_FLUSH_DOCS = 2048             # verdict documents of one order written before the next order's turn
@@ -579,6 +581,8 @@ class BaseMarket:
         self.reveals, self.groups, self.misses, self.on_routing_stats = routing_books(
             family, shape, self.state, clock=clock, stopped_at=self.job_order_stopped_at)
         self.pay_on_from_period: int | None = None
+        self._useless: list[int] = []      # the routings of no more use, the oldest last (``_prune_reveals``)
+        self._useless_save, self._useless_next = 0, -math.inf
         self.audit = None          # the order audit coordinator (``audit.for_market``)
         self._finish_task: asyncio.Task | None = None   # the audit's verdicts being finished (one at a time)
         self._audit_lock = asyncio.Lock()               # one audit sweep at a time (upkeep and its own loop)
@@ -1734,9 +1738,27 @@ class BaseMarket:
             await asyncio.sleep(1.0 if written >= PAY_FLUSH_DOCS else UPKEEP_EVERY_S)
 
     async def _prune_reveals(self) -> int:
-        """A batch of expired routings dropped, off the loop."""
-        prune = getattr(self.reveals, "prune", None)
-        return 0 if prune is None else await asyncio.to_thread(prune)
+        """A routing no longer of use dropped, off the loop: with an audit, once no item of it may read it and that
+        is saved, else once expired. Kept four hours whatever their audit, they filled the disk: 146 GB of 171 were of
+        no more use (2026-12-30)."""
+        needed_by = getattr(self.audit, "needed_routings", None)
+        if self.reveals is None:
+            return 0
+        if needed_by is None:
+            return await asyncio.to_thread(self.reveals.prune)
+        if not self._useless:
+            now = time.monotonic()
+            if now < self._useless_next:
+                return 0
+            self._useless_next = now + USELESS_EVERY_S
+            closed = await asyncio.to_thread(self.reveals.closed_before, self.clock() - REVEAL_KEPT_S)
+            needed, self._useless_save = needed_by()             # after the list: its rows' items exist already
+            self._useless = [row for row, job_id, idx in closed if (job_id, idx) not in needed][::-1]
+        if not self._useless or self.audit.saved < self._useless_save:
+            return 0
+        dropped = await asyncio.to_thread(self.reveals.drop, self._useless[-1:])
+        self._useless.pop()
+        return max(1, dropped)
 
     async def prune_forever(self) -> None:
         while True:
