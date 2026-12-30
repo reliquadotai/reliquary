@@ -58,13 +58,15 @@ weights do:
 `--base-model` stays the market's model: it is what your samples are audited against. What the audit asks of a sample
 served on the base model alone:
 
-- at least 94 % of its drawn tokens are the ones the original model draws, on the routing you committed;
-- no token is further than 8 from the draw's pick (Gumbel score), and fewer than two are further than 4;
+- at least 93 % of its drawn tokens are the ones the original model draws, on the routing you committed;
+- no token is further than 20 from the draw's pick (Gumbel score), and at most 2 in 1,000 are further than 4 (one is
+  always allowed);
 - over your last 16 audited samples or more, at most 1.5 % of the routing choices are ones the original model would
   not make.
 
-On 260 answers (29 December 2026), the original weights had none refused and FP8 1.5 %. The two 4-bit versions tried
-had 18 % and 45 % refused: a refused sample is not paid, and one far from the draw counts as a confirmed failure.
+On 1,000 prompts of real orders (30 December 2026), the original weights had none refused and FP8 0.1 %. The two 4-bit
+versions tried had 21 % and 45 % refused. A refused sample is not paid; one that matches under 90 % also counts as a
+confirmed failure, and three in 7 days ban the hotkey for 7 days. FP8 had none.
 
 **Samples served with a LoRA adapter keep a stricter rule** (95 %, no token further than 4): FP8 has not been measured
 under an adapter. The market may give you such jobs at any time, so expect more refusals on them with FP8.

@@ -98,10 +98,12 @@ FAMILIES: tuple[Family, ...] = (
                 vision_provider="miles_plugins.models.qwen3_8_next.model_provider.get_qwen3_8_next_mm_model_provider"),
         stack="qwen4",
         moe_audit=MoeAudit(
-            # Room for FP8 weights on the base model: 260 answers replayed (2026-12-29), refused at 0.94 / 8 against
-            # 0.95 / 4: bf16 0 % (0 %), FP8 1.5 % (4.6 %). Routing cells over: bf16 0.22 %, FP8 0.83 % (windows of
-            # 16: at most 1.0 %), GPTQ 4-bit 3.6 %, NVFP4 17 %.
-            replay=True, draw_floor=0.95, base_draw_floor=0.94, base_gap_tolerance=8.0,
+            # Room for FP8 weights on the base model: 1,000 prompts of 127 real orders replayed (2026-12-30), refused:
+            # bf16 0 %, FP8 0.1 %, GPTQ 4-bit 21 %, NVFP4 45 %. FP8's match goes from 0.986 (evaluations) to 0.96
+            # (some generation orders). Routing cells over, in windows of 16: FP8 at most 1.44 %, GPTQ
+            # 4-bit at least 2.0 %, NVFP4 at least 9 %.
+            replay=True, draw_floor=0.95, base_draw_floor=0.93, base_gap_tolerance=20.0,
+            base_far_rate=0.002,
             inv_epsilon=0.1, group_size=16, group_threshold=0.0150, top_k=8,
             calibrated_on="2026-12-16 H200: replay match 0.992; V2 forced-draw trace 2026-12-18; "
                           "rank-32 adapters worst 0.960 (2026-12-18); multi-turn episodes to 60k (2026-12-19)",

@@ -199,7 +199,7 @@ class AuditCoordinator:
                  clock: Callable[[], float] = time.time, state_path: str | Path,
                  on_routing_stats: Callable[[str, str, int, int, int, int], object] | None = None,
                  replay_floor: float | None = None, base_floor: float | None = None,
-                 base_gap: float | None = None,
+                 base_gap: float | None = None, base_far_rate: float = 0.0,
                  lease_s: float = AUDIT_LEASE_S, token_budget: int = MAX_LEASE_TOKENS, pool=None,
                  customers: Callable[[str], bool] = lambda order: True) -> None:
         self.base, self.model_id, self.model_revision = base, model_id, model_revision
@@ -209,7 +209,7 @@ class AuditCoordinator:
         self.reveals, self.commitment_of, self.load_tests = reveals, commitment_of, load_tests
         self.clock, self.state_path = clock, Path(state_path)
         self.on_routing_stats, self.replay_floor = on_routing_stats, replay_floor
-        self.base_floor, self.base_gap = base_floor, base_gap
+        self.base_floor, self.base_gap, self.base_far_rate = base_floor, base_gap, float(base_far_rate)
         self.lease_s, self.token_budget = float(lease_s), int(token_budget)
         self.customers = customers                       # whether an order is a customer's, not the base task
         self._verdict_s = HOLD_S                         # from a customer's delivery to its verdict, the slow ones more
@@ -624,22 +624,24 @@ class AuditCoordinator:
 
     def _policy(self, order: str, replay: bool, adapter: str | None = None):
         """The order's judge; on a replay base its match floor is the family's, and a sequence served without an
-        adapter takes the family's base judge (``MoeAudit.base_draw_floor``, ``base_gap_tolerance``)."""
+        adapter takes the family's base judge (``MoeAudit.base_draw_floor``, ``base_gap_tolerance``,
+        ``base_far_rate``)."""
         policy = self.judge_of(order)
         if not replay or self.replay_floor is None:
             return policy
-        floor, gap = self.replay_floor, None
+        floor, gap, far_rate = self.replay_floor, None, 0.0
         if adapter is None:
             floor, gap = self.base_floor if self.base_floor is not None else floor, self.base_gap
+            far_rate = self.base_far_rate
         if policy is not None:
-            return dataclasses.replace(policy, floor_rate=floor,
+            return dataclasses.replace(policy, floor_rate=floor, far_rate=far_rate,
                                        gap_tolerance=policy.gap_tolerance if gap is None else gap)
         from reliquary.corpus import eval_draw
         from reliquary.corpus.job import DrawJudge
 
         return DrawJudge(floor_rate=floor, grace=eval_draw.EVAL_MATCH_GRACE,
                          gap_tolerance=eval_draw.EVAL_GAP_TOLERANCE if gap is None else gap,
-                         terminal_gap=eval_draw.EVAL_TERMINAL_GAP)
+                         terminal_gap=eval_draw.EVAL_TERMINAL_GAP, far_rate=far_rate)
 
     # ---- upkeep ----------------------------------------------------------------------------------------------
     async def sweep(self, *, finish: bool = True) -> None:
@@ -1281,7 +1283,8 @@ def for_market(market, *, records_of: Callable[[str], Any], params_of: Callable[
         on_routing_stats=market.on_routing_stats if market.reveals is not None else None,
         replay_floor=moe.draw_floor if moe is not None else None,
         base_floor=moe.base_draw_floor if moe is not None else None,
-        base_gap=moe.base_gap_tolerance if moe is not None else None)
+        base_gap=moe.base_gap_tolerance if moe is not None else None,
+        base_far_rate=moe.base_far_rate if moe is not None else 0.0)
     market.audit = coordinator
     return coordinator
 

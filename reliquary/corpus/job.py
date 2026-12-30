@@ -88,13 +88,16 @@ class DrawJudge:
     """The thresholds a forced-draw sample is judged under: at most ``1 - floor_rate`` of its drawn positions
     missed (``grace`` misses always allowed, up to a quarter of a short sample), every miss within
     ``gap_tolerance`` of the pick's Gumbel score, the last token within ``terminal_gap``. Under a warp (top-k,
-    top-p, min-p) a cut that moved by ``edge_margin`` (``forced_sampling.Warp.widened``) is drift, not an edit."""
+    top-p, min-p) a cut that moved by ``edge_margin`` (``forced_sampling.Warp.widened``) is drift, not an edit.
+    ``far_rate``: the share of positions that may be far misses (``eval_draw.EVAL_EDIT_FAR_MISSES`` a sample when 0),
+    which are then never charged; the market's own setting, not a contract field."""
 
     floor_rate: float
     grace: int
     gap_tolerance: float
     terminal_gap: float
     edge_margin: float = 0.15                 # DEFAULT_EDGE_MARGIN
+    far_rate: float = 0.0
 
     def to_contract(self) -> dict[str, Any]:
         """Every threshold; ``edge_margin`` only when not the default, so a judge written before it hashes the same."""
