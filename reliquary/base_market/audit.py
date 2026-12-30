@@ -100,6 +100,7 @@ BATCH_Q = 0.2
 AUDIT_STATES = ("reveal", "queued", "leased")
 _CHUNK_TOKENS, _TOPK = 32, 128   # a drawn lease's unread proof fields
 EPISODE_WINDOW_TOKENS = 61_440   # an episode item's new tokens: past it, the next turns go in another item
+STATE_PIECE = 1000               # items written to the state file at a time
 STATE_MAX_AGE_S = 5.0            # a verdict's ban check reads the miners document at most this often (own writes at once)
 
 
@@ -175,6 +176,49 @@ class _Payloads:
             raise
 
 
+class _Item(dict):
+    """An item that knows whether it changed since its JSON was last made (``saved_json``): a save encodes only those
+    that did. Encoding all of 157,000 held the market's loop for more than a second, at every save (2026-12-30). An
+    episode's lists change in place, so it is encoded every time."""
+
+    __slots__ = ("_json",)
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._json: str | None = None
+
+    def _changing(name):  # noqa: N805 - builds the methods below
+        change = getattr(dict, name)
+
+        def method(self, *args, **kwargs):
+            self._json = None
+            return change(self, *args, **kwargs)
+        return method
+
+    __setitem__, __delitem__, __ior__ = _changing("__setitem__"), _changing("__delitem__"), _changing("__ior__")
+    pop, popitem, update = _changing("pop"), _changing("popitem"), _changing("update")
+    setdefault, clear = _changing("setdefault"), _changing("clear")
+    del _changing
+
+    def saved(self) -> dict:
+        """What the state file keeps of it: a lease does not outlive the process."""
+        item = {k: v for k, v in self.items() if k != "lease" and k not in _HEAVY}
+        if item["state"] == "leased":
+            item["state"] = "queued"
+        if item.get("parts"):
+            item["parts"] = [{**{k: v for k, v in p.items() if k != "lease"},
+                              "state": "queued" if p["state"] == "leased" else p["state"]} for p in item["parts"]]
+        return item
+
+    def saved_json(self) -> str:
+        if self._json is not None:
+            return self._json
+        text = json.dumps(self.saved())
+        if not self.get("episode"):
+            self._json = text
+        return text
+
+
 def image_runs(tokens, pad: int) -> int:
     """How many runs of the image placeholder ``pad`` ``tokens`` holds (one per image shown)."""
     return sum(1 for k, t in enumerate(tokens) if t == pad and (k == 0 or tokens[k - 1] != pad))
@@ -236,7 +280,7 @@ class AuditCoordinator:
         self._locks_loop = None
         self._dirty = False
         self._to_write: list[tuple[dict, set]] = []       # payloads, the oldest first
-        self._state_due: tuple[int, str] | None = None   # the last state, once they are written; and its number
+        self._state_due: tuple[int, tuple[list[str], str]] | None = None   # the last state, once they are written; and its number
         self._noted = self.saved = 0                     # the last state's number; the last one's on the disk
         self._noting, self._saving = threading.Lock(), threading.Lock()
         self.restore()
@@ -270,7 +314,7 @@ class AuditCoordinator:
         """One sequence to decide (``sweep``). A submission already known or decided is ignored."""
         if sid in self._items or sid in self._done:
             return
-        self._items[sid] = {**item, "sid": sid, "order": order_id, "state": "undecided", "errors": 0}
+        self._items[sid] = _Item(item, sid=sid, order=order_id, state="undecided", errors=0)
         self._payloads.put(self._items[sid])
         self._jobs[order_id] = item["job_id"]
         self._seen.setdefault(item["hotkey"], []).append(float(item["received_at"]))
@@ -306,7 +350,7 @@ class AuditCoordinator:
         if not spans:                    # no turn found in its tokens: nothing to judge
             entry["state"], entry["outcome"] = "verdict", {"passed": False, "audited": False, "reason": "unplaced",
                                                            "charge": False, "spans": []}
-        self._items[sid] = entry
+        entry = self._items[sid] = _Item(entry)
         self._payloads.put(entry)
         self._jobs[order_id] = item["job_id"]
         for miner in {s["miner"] for s in spans}:
@@ -1200,17 +1244,14 @@ class AuditCoordinator:
         return len(item["tokens"])
 
     def snapshot(self) -> dict:
-        items = []
-        for item in self._items.values():
-            item = {k: v for k, v in item.items() if k != "lease" and k not in _HEAVY}
-            if item["state"] == "leased":
-                item["state"] = "queued"
-            if item.get("parts"):
-                item["parts"] = [{**{k: v for k, v in p.items() if k != "lease"},
-                                  "state": "queued" if p["state"] == "leased" else p["state"]} for p in item["parts"]]
-            items.append(item)
-        return {"items": items, "done": list(self._done), "seen": self._seen, "jobs": self._jobs,
-                "load_tested": self._load_tested}
+        return {"items": [item.saved() for item in self._items.values()], **self._rest()}
+
+    def _rest(self) -> dict:
+        return {"done": list(self._done), "seen": self._seen, "jobs": self._jobs, "load_tested": self._load_tested}
+
+    def _snapshot_json(self) -> tuple[list[str], str]:
+        """``snapshot`` as JSON: each item's, and the rest's (``_state_text`` puts them together)."""
+        return [item.saved_json() for item in self._items.values()], json.dumps(self._rest())
 
     def restore(self) -> None:
         try:
@@ -1218,7 +1259,7 @@ class AuditCoordinator:
         except FileNotFoundError:
             return
         self._items = {}
-        for item in doc.get("items") or ():
+        for item in map(_Item, doc.get("items") or ()):
             if "tokens" in item:                 # a state saved before the payload store: moved into it
                 self._payloads.put(item)
             else:
@@ -1277,7 +1318,7 @@ class AuditCoordinator:
                 self._noted += 1
                 self.saved = self._noted
             return
-        state = json.dumps(self.snapshot())
+        state = self._snapshot_json()
         with self._noting:
             if (payloads := self._payloads.take()) is not None:
                 self._to_write.append(payloads)
@@ -1299,12 +1340,21 @@ class AuditCoordinator:
                 with self._noting:
                     self._to_write.pop(0)
             tmp = self.state_path.with_suffix(".tmp")
-            tmp.write_text(due[1])
+            with tmp.open("w") as out:
+                out.writelines(_state_text(*due[1]))
             tmp.replace(self.state_path)
             with self._noting:
                 self.saved = due[0]
                 if self._state_due is due:
                     self._state_due = None
+
+
+def _state_text(items: list[str], rest: str) -> Iterable[str]:
+    """The state file's text in short pieces: one join of it all would hold the interpreter's lock."""
+    yield '{"items": ['
+    for k in range(0, len(items), STATE_PIECE):
+        yield (", " if k else "") + ", ".join(items[k:k + STATE_PIECE])
+    yield "], " + rest[1:]
 
 
 def _customers(market, order: str) -> bool:

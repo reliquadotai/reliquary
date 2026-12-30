@@ -1690,3 +1690,56 @@ def test_a_save_that_fails_is_written_whole_at_the_next_one(tmp_path):
     env.coord.save()
     doc = json.loads(env.coord.state_path.read_text())
     assert doc["items"] and all(payloads.load(i["sid"]) is not None for i in doc["items"])
+
+
+@pytest.fixture(autouse=True)
+def every_save_is_the_whole_state(monkeypatch):
+    """At each save of every test here: the text put together from what was kept is the state encoded anew."""
+    from reliquary.base_market import audit
+
+    real = AuditCoordinator._snapshot_json
+
+    def checked(self):
+        items, rest = real(self)
+        assert "".join(audit._state_text(items, rest)) == json.dumps(self.snapshot())
+        return items, rest
+
+    monkeypatch.setattr(AuditCoordinator, "_snapshot_json", checked)
+
+
+def test_a_save_encodes_only_the_items_that_changed(tmp_path, monkeypatch):
+    from reliquary.base_market import audit
+
+    env = Env(tmp_path, kind="eval", prompts=5, samples=1)
+    env.deliver()
+    env.coord.save()
+    encoded, real = [], audit._Item.saved
+    monkeypatch.setattr(AuditCoordinator, "snapshot", lambda self: {
+        "items": [json.loads(i.saved_json()) for i in self._items.values()], **self._rest()})
+    monkeypatch.setattr(audit._Item, "saved", lambda self: encoded.append(self["sid"]) or real(self))
+    changed = list(env.coord._items.values())[2]
+    changed["errors"] += 1
+    env.coord._dirty = True
+    env.coord.save()
+    assert encoded == [changed["sid"]]
+    assert json.loads(env.coord.state_path.read_text())["items"][2]["errors"] == 1
+
+
+@pytest.mark.parametrize("change", [
+    lambda i: i.__setitem__("state", "held"), lambda i: i.__delitem__("a"), lambda i: i.pop("a"),
+    lambda i: i.update(a=2), lambda i: i.setdefault("b", 1), lambda i: i.__ior__({"a": 3})])
+def test_every_change_of_an_item_reaches_its_next_save(change):
+    from reliquary.base_market.audit import _Item
+
+    item = _Item({"state": "queued", "a": 1})
+    before = item.saved_json()
+    change(item)
+    assert item.saved_json() == json.dumps(dict(item)) != before
+
+
+def test_a_large_state_is_written_in_pieces_and_read_back():
+    from reliquary.base_market import audit
+
+    for n in (0, 1, audit.STATE_PIECE, 2 * audit.STATE_PIECE + 1):
+        text = "".join(audit._state_text([json.dumps({"k": k}) for k in range(n)], json.dumps({"done": []})))
+        assert json.loads(text) == {"items": [{"k": k} for k in range(n)], "done": []}
