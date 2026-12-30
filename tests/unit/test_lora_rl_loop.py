@@ -811,3 +811,21 @@ def test_real_cookbook_metrics_and_configuration_without_sampling(tmp_path, monk
     assert values["train/env/code/reward_nonzero_ratio"] == 0.5
     assert values["train/env/code/correct_ratio"] == 0
     assert not any("math" in k for k in values)
+
+
+def test_the_loops_failure_reaches_the_log_after_bittensor_muted_it(tmp_path, monkeypatch, caplog):
+    # bittensor's import sets every logger that exists then to CRITICAL: the loop's "the loop failed" was lost.
+    import logging
+
+    path = tmp_path / "spec.json"
+    write_spec_file(path, _spec(tmp_path), admin_url="http://admin", admin_secret=b"s" * 40)
+    monkeypatch.setenv("TINKER_API_KEY", "tml-loop")
+
+    async def fake_run(spec, *, api_key, poll, every_s=15.0):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(loop, "run_loop", fake_run)
+    monkeypatch.setattr(loop.logger, "level", logging.CRITICAL)
+    with caplog.at_level(logging.INFO):
+        assert loop.main(["--spec", str(path)]) == 1
+    assert any(r.name == loop.logger.name and "the loop failed" in r.getMessage() for r in caplog.records)
