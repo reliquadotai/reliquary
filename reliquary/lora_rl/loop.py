@@ -625,11 +625,24 @@ async def _run_loop(spec: LoopSpec, *, api_key: str, poll: Callable[[], Awaitabl
         return reason
 
 
+def _unmute_after_bittensor() -> None:
+    """Import bittensor now, not mid-run: its import sets every logger that exists then to CRITICAL, which silenced
+    this module (the loop's own failure among them) and the episodes' errors. Then give them back."""
+    try:
+        import bittensor  # noqa: F401
+    except ImportError:
+        pass
+    from reliquary.shared.log_levels import unmute_reliquary_loggers
+
+    unmute_reliquary_loggers()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m reliquary.lora_rl.loop")
     parser.add_argument("--spec", required=True, type=Path)
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    _unmute_after_bittensor()
     try:
         from reliquary.eval.operator import AdminClient
 
