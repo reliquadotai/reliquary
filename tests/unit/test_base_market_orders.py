@@ -268,6 +268,9 @@ class Audit:
     async def sweep(self):
         pass
 
+    async def save_beside(self):
+        pass
+
     def save(self):
         pass
 

@@ -522,3 +522,52 @@ def test_a_dead_base_market_restarts_for_a_retired_order_still_draining(tmp_path
     rig.now += 31
     rig.sup.tick()
     assert len(rig.spawned) == 2
+
+
+def test_a_shutdown_waits_for_the_markets_then_kills_what_is_left(tmp_path):
+    from reliquary.validator import rl_supervisor as sup
+
+    clock = [0.0]
+    s = sup.Supervisor(dict, lambda *a: None, ports=range(1, 9), map_path=tmp_path / "map.json",
+                       clock=lambda: clock[0], final_of=lambda e: False)
+    ending, stuck, leaving = Proc(), Proc(), Proc()
+    s._running = {"base:a": sup._Running(ending, 1, 0.0), "base:b": sup._Running(stuck, 2, 0.0)}
+    s._stopping = {"base:c": (sup._Running(leaving, 3, 0.0), 5.0)}
+
+    def sleep(seconds):
+        clock[0] += seconds
+        leaving.code = 0
+        if clock[0] > 47:
+            ending.code = 0
+
+    s.shutdown(sleep=sleep)
+    assert ending.signals == ["term"] and leaving.signals == [] and stuck.signals == ["term", "kill"]
+    assert clock[0] >= sup.KILL_AFTER_S > 47
+
+
+def test_the_supervisor_told_to_stop_lets_its_market_end(tmp_path):
+    """``docker stop`` told only the supervisor, which did not listen: the market was killed with its episodes open."""
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    child = ("import signal,sys,time\n"
+             "def end(*a):\n    time.sleep(0.5); open(sys.argv[1], 'w').write('ended'); sys.exit(0)\n"
+             "signal.signal(signal.SIGTERM, end); open(sys.argv[2], 'w').write('up')\nwhile True: time.sleep(1)\n")
+    code = ("import subprocess, sys, pathlib\n"
+            "from reliquary.validator import rl_supervisor as sup\n"
+            f"s = sup.Supervisor(dict, None, ports=range(1, 9), map_path=pathlib.Path({str(tmp_path / 'm')!r}), "
+            "final_of=lambda e: False)\n"
+            f"p = subprocess.Popen([sys.executable, '-c', {child!r}, {str(tmp_path / 'end')!r}, "
+            f"{str(tmp_path / 'up')!r}])\n"
+            "s._running['base:x'] = sup._Running(p, 1, 0.0); s.tick = lambda: None\n"
+            "sup.run_until_stopped(s)\n")
+    main = subprocess.Popen([sys.executable, "-c", code])
+    until = time.monotonic() + 30
+    while not (tmp_path / "up").exists() and time.monotonic() < until:
+        time.sleep(0.05)
+    time.sleep(0.3)
+    main.send_signal(signal.SIGTERM)
+    assert main.wait(20) == 0
+    assert (tmp_path / "end").read_text() == "ended"

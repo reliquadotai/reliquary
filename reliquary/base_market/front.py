@@ -31,6 +31,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -48,6 +49,7 @@ ADMIT_PATH = "/internal/front/admit"
 CLOCK_SKEW_S = 120
 CORE_KEEPALIVE_S, FRONT_KEEPALIVE_S = 75, 20           # a front lets an idle connection go before the core closes it
 STOP_S = 5.0
+THREADS = 4                                            # a front's, for the signatures and reveals of large requests
 RESTART_S = 1.0
 
 _LEASE, _SUBMIT, _ASK = "/rl/tinker/lease", "/rl/tinker/submit", "/rl/tinker/ask"
@@ -218,6 +220,8 @@ def build_front(*, core: str, secret: str, validator_hotkey: str, reveals=None, 
             return error(503, "market not answering")
 
     async def session(app):
+        # Few threads, few memory pools: each one keeps the largest reveals it read (MB each).
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(THREADS, "front"))
         state["session"] = aiohttp.ClientSession(
             connector=aiohttp.UnixConnector(path=core, limit=0, keepalive_timeout=FRONT_KEEPALIVE_S),
             timeout=aiohttp.ClientTimeout(total=None, sock_connect=5.0), auto_decompress=False,
@@ -266,7 +270,7 @@ class FrontPool:
         return subprocess.Popen([sys.executable, "-m", "reliquary.base_market.front", "--fd", str(fd), "--parent",
                                  str(os.getpid()), *self.args], pass_fds=(fd,), stdin=subprocess.DEVNULL,
                                 env={k: os.environ[k] for k in FRONT_ENV if k in os.environ}
-                                | {SECRET_ENV: self.secret})
+                                | {"MALLOC_ARENA_MAX": "2", SECRET_ENV: self.secret})
 
     async def _keep(self) -> None:
         while True:
@@ -330,7 +334,7 @@ def main(argv=None) -> None:
     listening.setblocking(False)
     web.run_app(build_front(core=args.core, secret=secret, validator_hotkey=args.validator_hotkey, reveals=book,
                             verify=not args.no_verify),
-                sock=listening, access_log=None, print=None, shutdown_timeout=1.0, keepalive_timeout=CORE_KEEPALIVE_S)
+                sock=listening, access_log=None, print=None, shutdown_timeout=1.0, keepalive_timeout=CORE_KEEPALIVE_S, backlog=2048)
 
 
 if __name__ == "__main__":

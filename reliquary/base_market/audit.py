@@ -117,7 +117,7 @@ def market_audit_params(audit_params: Mapping, kind: str) -> AuditParams:
     return replace(base, q=q, probation_submissions=PROBATION_SUBMISSIONS, hold_seconds=HOLD_S)
 
 
-REVEAL_BATCH, DECIDE_BATCH = 16, 256         # items a sweep takes between two turns of the loop
+REVEAL_BATCH, DECIDE_BATCH = 256, 256        # items a sweep takes between two turns of the loop
 _HEAVY = ("tokens", "routing", "images")   # an item's fields kept in the payload store, not in the state file
 
 
@@ -128,9 +128,10 @@ class _Payloads:
 
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(path), isolation_level=None)
+        self.db = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.execute(f"PRAGMA journal_size_limit={256 << 20}")     # a burst's write-ahead file, cut back once copied
         self.db.execute("CREATE TABLE IF NOT EXISTS payloads (sid TEXT PRIMARY KEY, tokens BLOB NOT NULL, routing TEXT)")
         if "images" not in {row[1] for row in self.db.execute("PRAGMA table_info(payloads)")}:
             self.db.execute("ALTER TABLE payloads ADD COLUMN images TEXT")     # a store from before images
@@ -151,19 +152,27 @@ class _Payloads:
         row = self.db.execute("SELECT tokens, routing, images FROM payloads WHERE sid = ?", (sid,)).fetchone()
         return None if row is None else (array("I", row[0]).tolist(), row[1], json.loads(row[2]) if row[2] else None)
 
-    def flush(self) -> None:
+    def take(self) -> tuple[dict, set] | None:
+        """What waits, for ``write``: from now on the caller's to write."""
         if not self._put and not self._gone:
-            return
+            return None
+        out, self._put, self._gone = (self._put, self._gone), {}, set()
+        return out
+
+    def flush(self) -> None:
+        if (taken := self.take()) is not None:
+            self.write(*taken)
+
+    def write(self, put: dict, gone: set) -> None:
         self.db.execute("BEGIN")
         try:
             self.db.executemany("INSERT OR REPLACE INTO payloads (sid, tokens, routing, images) VALUES (?, ?, ?, ?)",
-                                [(sid, t, r, i) for sid, (t, r, i) in self._put.items()])
-            self.db.executemany("DELETE FROM payloads WHERE sid = ?", [(sid,) for sid in self._gone])
+                                [(sid, t, r, i) for sid, (t, r, i) in put.items()])
+            self.db.executemany("DELETE FROM payloads WHERE sid = ?", [(sid,) for sid in gone])
             self.db.execute("COMMIT")
         except BaseException:
             self.db.execute("ROLLBACK")
             raise
-        self._put, self._gone = {}, set()
 
 
 def image_runs(tokens, pad: int) -> int:
@@ -226,6 +235,10 @@ class AuditCoordinator:
         self._state_locks: dict[str, asyncio.Lock] = {}
         self._locks_loop = None
         self._dirty = False
+        self._to_write: list[tuple[dict, set]] = []       # payloads, the oldest first
+        self._state_due: tuple[int, str] | None = None   # the last state, once they are written; and its number
+        self._noted = self.saved = 0                     # the last state's number; the last one's on the disk
+        self._noting, self._saving = threading.Lock(), threading.Lock()
         self.restore()
 
     # ---- intake ----------------------------------------------------------------------------------------------
@@ -399,7 +412,8 @@ class AuditCoordinator:
         wired = {"adapter": {"sha256": adapter, "url": url}} if adapter is not None else {}
         specs = [({"tokens": i["tokens"], "prompt_len": i["prompt_len"], "proofs": [], "draw": i["draw"],
                    **wired, **({"routing": i["routing"]} if i.get("routing") is not None else {}),
-                   **({"images": i["images"]} if i.get("images") else {})}, None)
+                   **({"images": i["images"]} if i.get("images") else {})},
+                  (i["board_job"], i["seq"], None) if i.get("revealed") else None)
                  if part is None else self._part_spec(i, part, wired) for i, part in picked]
 
         def build() -> AuditLease:                   # reads only the snapshot and the reveal book (thread-safe)
@@ -421,9 +435,9 @@ class AuditCoordinator:
             return [None]
         return [k for k, p in enumerate(item["parts"] or ()) if p["state"] == "queued"]
 
-    def _part_spec(self, item: dict, k: int, wired: dict) -> tuple[dict, tuple[str, int] | None]:
+    def _part_spec(self, item: dict, k: int, wired: dict) -> tuple[dict, tuple[str, int, int | None] | None]:
         """One part of an episode as a lease item: the tokens to its last turn, its spans and their draws; and
-        its last turn's reveal to add (``_with_routing``): its board job and byte length."""
+        its last turn's reveal to add (``_with_routing``): its board job, sequence and byte length."""
         part = item["parts"][k]
         spans = [item["spans"][j] for j in part["spans"]]
         wire = {"tokens": item["tokens"][:part["end"]], "prompt_len": item["prompt_len"], "proofs": [],
@@ -435,20 +449,20 @@ class AuditCoordinator:
                 wire["images"] = item["images"][:shown]
         if part.get("routed_by") is None:
             return wire, None
-        return wire, (part["routed_by"], (part["end"] - 1) * item["routing_rb"])
+        return wire, (part["routed_by"], 0, (part["end"] - 1) * item["routing_rb"])
 
-    def _with_routing(self, wire: dict, ref: tuple[str, int] | None) -> dict:
-        """A part's wire with its last turn's whole reveal, read from the book and encoded."""
+    def _with_routing(self, wire: dict, ref: tuple[str, int, int | None] | None) -> dict:
+        """An item's wire with its reveal (a part's: its last turn's, whole), read from the book and encoded."""
         from reliquary.moe.routing import encode_routing
 
         if ref is None:
             return wire
-        routed_by, size = ref
-        raw = self.reveals.routing(routed_by, 0) if self.reveals is not None else None
-        if raw is not None and len(raw) == size:
+        routed_by, seq, size = ref
+        raw = self.reveals.routing(routed_by, seq) if self.reveals is not None else None
+        if raw is not None and size in (None, len(raw)):
             return {**wire, "routing": encode_routing(bytes(raw))}
         # the executor refuses it: an audit error, uncharged
-        logger.error("base market audit: reveal of %s gone; its part goes without routing", routed_by)
+        logger.error("base market audit: reveal of %s gone; its item goes without routing", routed_by)
         return wire
 
     def _load_test_lease(self, executor_id: str, now: float) -> AuditLease | None:
@@ -663,7 +677,7 @@ class AuditCoordinator:
         await self._reveal_step()
         if finish:
             await self.finish_pending()
-        self.save()
+        await self.save_beside()
 
     def _spare(self, now: float) -> None:
         """Customers' held sequences to the audit, the oldest first, up to ``SPARE_S`` of the live cards' time with what
@@ -872,13 +886,15 @@ class AuditCoordinator:
         self._ready(item)
 
     async def _reveal_step(self) -> None:
-        """What each item waiting for its miner's routing becomes once that is known. The routings are read and
-        encoded in a thread, ``REVEAL_BATCH`` at a time, those encoded ready for a card at once: a burst's thousands
-        held the loop for minutes (2026-12-29)."""
-        revealed = []
-        for item in self._items.values():
-            if item["state"] != "reveal":
-                continue
+        """What each item waiting for its miner's routing becomes once that is known. The routing stays in the book
+        and is read when a card takes the item: 54,000 waiting ones copied here would have been 25 GB of memory, and as
+        much disk (2026-12-30)."""
+        waiting = [i for i in self._items.values() if i["state"] == "reveal"]
+        for k, item in enumerate(waiting):
+            if k % REVEAL_BATCH == REVEAL_BATCH - 1:
+                await asyncio.sleep(0)               # the market's routes go on during a burst
+            if self._items.get(item["sid"]) is not item or item["state"] != "reveal":
+                continue                             # decided meanwhile
             if item.get("episode"):
                 states = [mark if mark == "missed" else self.reveals.state(s["board_job"], 0)
                           for mark, s in zip(item["reveal"], item["spans"])]
@@ -889,29 +905,24 @@ class AuditCoordinator:
             state = self.reveals.state(item["board_job"], item["seq"])
             if state == "pending":
                 continue
-            if state == "revealed":
-                revealed.append(item)
-            else:
+            if state != "revealed":
                 self._no_routing(item, state)
-        for k in range(0, len(revealed), REVEAL_BATCH):
-            batch = revealed[k:k + REVEAL_BATCH]
-            routings = await asyncio.to_thread(self._encoded, [(i["board_job"], i["seq"]) for i in batch])
-            for item, routing in zip(batch, routings):
-                if self._items.get(item["sid"]) is not item or item["state"] != "reveal":
-                    continue                          # decided meanwhile
-                if routing is None:
-                    self._no_routing(item, "revealed")
-                    continue
-                self._dirty = True
-                item["routing"] = routing
-                self._ready(item)
-                self._payloads.put(item)
+                continue
+            self._dirty = item["revealed"] = True
+            self._ready(item)
 
-    def _encoded(self, refs: list[tuple[str, int]]) -> list[str | None]:
-        from reliquary.moe.routing import encode_routing
-
-        found = (self.reveals.routing(job, seq) for job, seq in refs)
-        return [None if raw is None else encode_routing(raw) for raw in found]
+    def needed_routings(self) -> tuple[set[tuple[str, int]], int]:
+        """The reveals an audit may still read, and the save (``saved``) from which no other is read again, even
+        after a restart."""
+        needed: set[tuple[str, int]] = set()
+        for item in self._items.values():
+            if item["state"] == "verdict":
+                continue
+            if item.get("episode"):
+                needed.update((s["board_job"], 0) for s in item["spans"])
+            elif item.get("routing") is None:
+                needed.add((item["board_job"], item["seq"]))
+        return needed, self._noted + 1
 
     def _no_routing(self, item: dict, state: str | None) -> None:
         self._dirty = True
@@ -1249,14 +1260,49 @@ class AuditCoordinator:
                  for v in found])
 
     def save(self) -> None:
+        self._note_save()
+        self._write_saves()
+
+    async def save_beside(self) -> None:
+        """``save``, its writes in a thread: a burst's payloads held the market's loop up to 0.8 s at a time."""
+        self._note_save()
+        if self._state_due is not None:
+            await asyncio.to_thread(self._write_saves)
+
+    def _note_save(self) -> None:
         if not self._dirty:
+            if self._state_due is None:
+                self._noted += 1
+                self.saved = self._noted
             return
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        self._payloads.flush()                  # before the state that names them
-        tmp = self.state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.snapshot()))
-        tmp.replace(self.state_path)
+        state = json.dumps(self.snapshot())
+        with self._noting:
+            if (payloads := self._payloads.take()) is not None:
+                self._to_write.append(payloads)
+            self._noted += 1
+            self._state_due = (self._noted, state)
         self._dirty = False
+
+    def _write_saves(self) -> None:
+        """The payloads that wait, in order, before the last state, which names them. What fails is written at the
+        next save."""
+        with self._saving:
+            with self._noting:
+                payloads, due = list(self._to_write), self._state_due
+            if due is None:
+                return
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            for batch in payloads:
+                self._payloads.write(*batch)
+                with self._noting:
+                    self._to_write.pop(0)
+            tmp = self.state_path.with_suffix(".tmp")
+            tmp.write_text(due[1])
+            tmp.replace(self.state_path)
+            with self._noting:
+                self.saved = due[0]
+                if self._state_due is due:
+                    self._state_due = None
 
 
 def _customers(market, order: str) -> bool:

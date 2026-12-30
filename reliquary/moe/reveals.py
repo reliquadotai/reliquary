@@ -11,7 +11,7 @@ opened with ``on_outcome`` None reports nothing: what it closes waits in the fil
 ``report`` of the process that has a callback.
 
 Rows are keyed by ``(base, job_id, idx)`` in one SQLite file (WAL, one connection, its own lock); closed rows are
-kept ``retention_s`` after they close.
+kept ``retention_s`` after they close (``prune``), or until their owner no longer needs them (``drop``).
 """
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ CREATE INDEX IF NOT EXISTS reveals_closed ON reveals(base, closed) WHERE closed 
 CREATE TABLE IF NOT EXISTS outcomes (seq INTEGER PRIMARY KEY AUTOINCREMENT, base TEXT NOT NULL,
     job_id TEXT NOT NULL, idx INTEGER NOT NULL, miner TEXT NOT NULL, outcome TEXT NOT NULL);
 """
-PRUNE_BATCH = 1                   # closed rows dropped in one transaction: the book is locked meanwhile (MB each)
+PRUNE_BATCH = 1                   # closed rows dropped in one transaction: another write waits meanwhile (MB each)
 BUSY_S = 30.0                     # how long a write waits for another process's
 WAL_KEPT_BYTES = 256 << 20        # the write-ahead file is cut back to this once copied to the database
 
@@ -51,19 +51,27 @@ class RevealBook:
         self.base, self.shape, self.deadline_s = base, shape, float(deadline_s)
         self.retention_s = float(retention_s)
         self._now, self._on_outcome = now, on_outcome
-        self.path = Path(path)
+        self.path, self._closed = Path(path), False
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.lock = threading.Lock()
-        self.db = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None, timeout=BUSY_S)
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA synchronous=NORMAL")
-        self.db.execute("PRAGMA secure_delete=OFF")     # a dropped routing's pages are freed, not written over
-        self.db.execute(f"PRAGMA journal_size_limit={WAL_KEPT_BYTES}")
+        self.lock, self._prune_lock = threading.Lock(), threading.Lock()
+        self.db = self._open()
         self.db.executescript(_SCHEMA)
+        self._prune_db: sqlite3.Connection | None = None      # ``prune``'s own: the book's reads never wait for it
+
+    def _open(self) -> sqlite3.Connection:
+        db = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None, timeout=BUSY_S)
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=NORMAL")
+        db.execute("PRAGMA secure_delete=OFF")          # a dropped routing's pages are freed, not written over
+        db.execute(f"PRAGMA journal_size_limit={WAL_KEPT_BYTES}")
+        return db
 
     def close(self) -> None:
-        with self.lock:
+        with self._prune_lock, self.lock:
+            self._closed = True
             self.db.close()
+            if self._prune_db is not None:
+                self._prune_db.close()
 
     def request(self, job_id: str, index: int, commitment) -> None:
         """Ask the committing miner for this sequence's routing (``commitment``: ``store.Commitment``). A second
@@ -155,11 +163,36 @@ class RevealBook:
     def prune(self, limit: int = PRUNE_BATCH) -> int:
         """At most ``limit`` rows closed ``retention_s`` ago dropped; how many were. A backlog dropped in one
         transaction, 30 GB of routings, held the market for more than a quarter of an hour (2026-12-29)."""
-        with self.lock:
-            return self.db.execute(
+        with self._prune_lock:
+            if self._closed:
+                return 0
+            return self._pruner().execute(
                 "DELETE FROM reveals WHERE rowid IN (SELECT rowid FROM reveals WHERE base=? AND closed<? "
                 "AND closed IS NOT NULL ORDER BY closed LIMIT ?)",
                 (self.base, self._now() - self.retention_s, int(limit))).rowcount
+
+    def closed_before(self, when: float) -> list[tuple[int, str, int]]:
+        """The rows closed before ``when``, oldest first, for ``drop``: (row, job_id, idx)."""
+        with self._prune_lock:
+            if self._closed:
+                return []
+            return [(int(row), job_id, int(idx)) for row, job_id, idx in self._pruner().execute(
+                "SELECT rowid, job_id, idx FROM reveals WHERE base=? AND closed<? AND closed IS NOT NULL "
+                "ORDER BY closed", (self.base, float(when)))]
+
+    def drop(self, rows: list[int]) -> int:
+        """These closed rows (``closed_before``) dropped in one transaction."""
+        with self._prune_lock:
+            if self._closed or not rows:
+                return 0
+            return self._pruner().execute(
+                f"DELETE FROM reveals WHERE base=? AND closed IS NOT NULL AND rowid IN ({','.join('?' * len(rows))})",
+                (self.base, *rows)).rowcount
+
+    def _pruner(self) -> sqlite3.Connection:
+        if self._prune_db is None:
+            self._prune_db = self._open()
+        return self._prune_db
 
     def _row(self, job_id: str, index: int, columns: str):
         with self.lock:

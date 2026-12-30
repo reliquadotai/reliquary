@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
 from collections import OrderedDict
@@ -63,6 +64,7 @@ class Adapter:
     rank: int = 32
 
 
+PRUNE_EVERY_S = 10.0          # the old commitments are dropped at most this often
 REREAD_S = 300.0      # a gateway's lost reply is asked again within its request timeout and its backoff
 
 
@@ -178,6 +180,7 @@ class JobBoard:
         self._alive_at: float | None = None   # the last ``note_alive``
         self.routing_shape = routing_shape
         self.commitment_ttl_s = commitment_ttl_s
+        self._pruned_at = -math.inf
         self.lease_s = lease_s
         self.result_ttl_s = result_ttl_s
         self.max_queued = max_queued
@@ -553,7 +556,9 @@ class JobBoard:
                 self._waiters.pop(job_id, None)
         while self._reread and now - next(iter(self._reread.values()))[0] > REREAD_S:
             self._forget(next(iter(self._reread)))
-        if self._store is not None and self.routing_shape is not None:
+        if self._store is not None and self.routing_shape is not None and not (
+                0 <= now - self._pruned_at < PRUNE_EVERY_S):             # not a write at every miner's call
+            self._pruned_at = now
             self._store.prune_commitments(now - self.commitment_ttl_s)
 
     def _finish(self, job_id: str) -> None:
