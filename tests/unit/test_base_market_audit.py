@@ -778,6 +778,20 @@ def test_a_burst_asks_each_drand_round_once(monkeypatch):
     assert len(asked) == 3 and asked[0] == asked[1] == asked[2] - 1
 
 
+@pytest.mark.parametrize("adapter, passed", [(None, 1), ("a" * 64, 0)])
+def test_the_base_judges_far_rate_never_reaches_a_sequence_with_an_adapter(tmp_path, adapter, passed):
+    env, _, _ = _replay_env(tmp_path)
+    env.coord.base_floor, env.coord.base_gap, env.coord.base_far_rate = 0.93, 20.0, 0.002
+    lease = env.claim()
+    for item in env.coord._items.values():
+        item["adapter"] = adapter
+    policy = env.coord._policy(next(iter(env.coord._items.values()))["order"], True, adapter)
+    assert policy.far_rate == (0.002 if adapter is None else 0.0)
+    out = _score_routing(env, lease, {**LONG, "exact": 990, "max_miss": 1 - math.exp(-3.5), "far_misses": 2},
+                         {"cells_over": 2, "cells": 400})
+    assert (out["passed"], out["refused"]) == (passed, 1 - passed)
+
+
 def test_replay_item_without_routing_stats_is_requeued(tmp_path):
     env, job, sids = _replay_env(tmp_path)
     out = _score_routing(env, env.claim(), GOOD, None)

@@ -153,17 +153,19 @@ def judge(diags, policy: Any = None) -> tuple[bool, dict[str, Any]]:
       misses allowed in any case (a quarter of a shorter sample);
     * carry no edit: every miss within ``EVAL_GAP_TOLERANCE`` of the pick's score (an honest miss is a near-tie;
       a token written in place of the draw is far from it), and fewer than ``EVAL_EDIT_FAR_MISSES`` far misses
-      before the last token, whatever the job's tolerance;
+      before the last token, whatever the job's tolerance (or up to the policy's ``far_rate`` of its positions);
     * end where the draw ended it: the last token within ``EVAL_TERMINAL_GAP`` (a sample cut short is not a
       near-tie).
 
     A refused sample's detail says ``penalty``: True only when it matches under ``EVAL_CHARGE_FLOOR`` of at least
     ``EVAL_CHARGE_MIN_POSITIONS`` positions (another model or draw), or carries ``EVAL_EDIT_FAR_MISSES`` far misses
-    before its last token (an edit); any other refusal is never charged to the miner.
+    before its last token (an edit; not under a ``far_rate``: faithful FP8 weights have them on long samples, and
+    three charges ban a hotkey); any other refusal is never charged to the miner.
 
     ``policy``: the job's ``corpus.job.DrawJudge``; None, the defaults."""
     gap_tolerance, terminal_gap = ((EVAL_GAP_TOLERANCE, EVAL_TERMINAL_GAP) if policy is None
                                    else (policy.gap_tolerance, policy.terminal_gap))
+    far_rate = 0.0 if policy is None else policy.far_rate
     worst: dict[str, Any] = {}
     for i, d in enumerate(diags):
         counted, exact = _counted(d)
@@ -177,9 +179,10 @@ def judge(diags, policy: Any = None) -> tuple[bool, dict[str, Any]]:
             worst = detail
         followed = counted > 0 and misses <= allowed_misses(counted, policy)
         ended = _gap(d.last_miss) <= terminal_gap
-        if not followed or not ended or _gap(d.max_cdf_miss) > gap_tolerance or far >= EVAL_EDIT_FAR_MISSES:
+        far_allowed = max(EVAL_EDIT_FAR_MISSES - 1, math.floor(far_rate * counted))
+        if not followed or not ended or _gap(d.max_cdf_miss) > gap_tolerance or far > far_allowed:
             charged = (counted >= EVAL_CHARGE_MIN_POSITIONS and exact < EVAL_CHARGE_FLOOR * counted) \
-                or far >= EVAL_EDIT_FAR_MISSES
+                or (not far_rate and far >= EVAL_EDIT_FAR_MISSES)
             return False, {**detail, "penalty": charged}
     return True, worst
 

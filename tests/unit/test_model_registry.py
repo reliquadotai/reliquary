@@ -202,7 +202,8 @@ def test_replay_on_the_v1_stack_is_refused():
 
 @pytest.mark.parametrize("bad", [{"draw_floor": 1.2}, {"draw_floor": 0.0}, {"group_threshold": 1.0},
                                  {"group_threshold": -0.1}, {"group_size": 0}, {"base_draw_floor": 0.0},
-                                 {"base_draw_floor": 1.2}, {"base_gap_tolerance": 0.0}, {"base_gap_tolerance": 65.0}])
+                                 {"base_draw_floor": 1.2}, {"base_gap_tolerance": 0.0}, {"base_gap_tolerance": 65.0},
+                                 {"base_far_rate": -0.1}, {"base_far_rate": 1.0}])
 def test_moe_audit_bounds_are_checked(bad):
     with pytest.raises(ValueError):
         r.validate([replace(_moe(), stack="qwen4", moe_audit=replace(_AUDIT, **bad))])
@@ -213,7 +214,7 @@ def test_the_document_carries_stack_and_moe_audit():
     for family in doc["families"]:
         assert family["stack"] in r.STACKS
         audit = family["moe_audit"]
-        assert audit is None or set(audit) == {"replay", "draw_floor", "base_draw_floor", "base_gap_tolerance", "inv_epsilon", "group_size",
+        assert audit is None or set(audit) == {"replay", "draw_floor", "base_draw_floor", "base_gap_tolerance", "base_far_rate", "inv_epsilon", "group_size",
                                                "group_threshold", "group_bands", "group_thresholds", "group_min_rows", "group_early_factor", "top_k",
                                                "reveal_deadline_s", "commitment_ttl_s"}
     json.dumps(doc)
@@ -357,7 +358,8 @@ def test_qwen4_adapters_are_published_in_vllm_form():
 def test_no_family_has_bands_and_qwen4_judges_the_base_model_apart():
     assert not [f.id for f in r.FAMILIES if f.moe_audit and f.moe_audit.group_bands]
     audit = r.family_by_id("qwen4-35b-a3b").moe_audit
-    assert (audit.draw_floor, audit.base_draw_floor, audit.base_gap_tolerance) == (0.95, 0.94, 8.0)
+    assert (audit.draw_floor, audit.base_draw_floor, audit.base_gap_tolerance, audit.base_far_rate) == (
+        0.95, 0.93, 20.0, 0.002)
 
 
 def test_no_bands_allow_cells_times_the_threshold():

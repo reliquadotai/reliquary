@@ -77,6 +77,24 @@ def test_two_far_misses_are_refused_and_charged_whatever_the_tolerance():
     assert not ok and detail["penalty"] is True
 
 
+def test_a_far_rate_scales_with_the_sample_and_never_charges_far_misses():
+    """FP8 on a customer's order (2026-12-29): 4,096 tokens at 0.96 with 2 to 6 far misses banned honest hotkeys."""
+    base = DrawJudge(0.93, 8, 20.0, 3.0, far_rate=0.002)
+    long = dict(n_positions=4096, n_stochastic=1600, n_drawn_exact_match=3935, max_cdf_miss=1 - math.exp(-9.0))
+    assert eval_draw.judge([_diag(**long, n_far_miss=8)], base)[0]
+    ok, detail = eval_draw.judge([_diag(**long, n_far_miss=9)], base)
+    assert not ok and detail["penalty"] is False
+    short = dict(n_positions=400, n_stochastic=200, n_drawn_exact_match=396, max_cdf_miss=1 - math.exp(-9.0))
+    assert eval_draw.judge([_diag(**short, n_far_miss=1)], base)[0]
+    assert not eval_draw.judge([_diag(**short, n_far_miss=2)], base)[0]
+    ok, detail = eval_draw.judge([_diag(**{**long, "n_drawn_exact_match": 3600})], base)       # 0.88: another model
+    assert not ok and detail["penalty"] is True
+
+
+def test_the_far_rate_stays_out_of_the_jobs_contract():
+    assert "far_rate" not in DrawJudge(0.93, 8, 20.0, 3.0, far_rate=0.002).to_contract()
+
+
 def test_the_auditor_judges_with_the_jobs_thresholds():
     from reliquary.validator.corpus_auditor import CorpusAuditor
 
