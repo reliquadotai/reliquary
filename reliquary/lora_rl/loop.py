@@ -14,6 +14,7 @@ the final save failed, 1 on any other error.
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import asyncio
 import dataclasses
 import json
@@ -643,6 +644,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     _unmute_after_bittensor()
+    faulthandler.enable(all_threads=True)    # a native crash leaves its stacks in the log
     try:
         from reliquary.eval.operator import AdminClient
 
@@ -658,6 +660,9 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:  # noqa: BLE001 - the supervisor reads the exit code
         logger.exception("the loop failed")
         return 1
+    except BaseException as exc:            # a cancellation or an exit raised in the loop: named, then let through
+        logger.exception("the loop ended on %s", type(exc).__name__)
+        raise
     logger.info("loop of %s ended: %s", spec.task_id, reason)
     return 0
 

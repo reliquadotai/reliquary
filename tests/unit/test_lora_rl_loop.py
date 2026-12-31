@@ -829,3 +829,20 @@ def test_the_loops_failure_reaches_the_log_after_bittensor_muted_it(tmp_path, mo
     with caplog.at_level(logging.INFO):
         assert loop.main(["--spec", str(path)]) == 1
     assert any(r.name == loop.logger.name and "the loop failed" in r.getMessage() for r in caplog.records)
+
+
+def test_a_cancellation_that_ends_the_loop_is_logged(tmp_path, monkeypatch, caplog):
+    # An exit code 1 with nothing in the log: a BaseException went past ``except Exception``.
+    import logging
+
+    path = tmp_path / "spec.json"
+    write_spec_file(path, _spec(tmp_path), admin_url="http://admin", admin_secret=b"s" * 40)
+    monkeypatch.setenv("TINKER_API_KEY", "tml-loop")
+
+    async def fake_run(spec, *, api_key, poll, every_s=15.0):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(loop, "run_loop", fake_run)
+    with caplog.at_level(logging.INFO), pytest.raises(asyncio.CancelledError):
+        loop.main(["--spec", str(path)])
+    assert any("the loop ended on CancelledError" in r.getMessage() for r in caplog.records)
