@@ -335,6 +335,20 @@ def test_capacity_is_fetched_only_at_the_directory_address(tmp_path):
     assert fleet.pick(now=NOW, **PICK) is None
 
 
+def test_a_machine_that_says_why_it_takes_no_session_is_logged_once(tmp_path, caplog):
+    caplog.set_level("WARNING", logger=fleet_module.logger.name)
+    fleet, machine, served, clock = make(tmp_path)
+    for why in (None, "provider_no_credit", "provider_no_credit", None):
+        clock.now += 30
+        extra = {"capacity": 0, "free": 0, "unavailable": why} if why else {}
+        served[ADDRESS] = capacity_report(machine, at=clock.now, **extra)
+        asyncio.run(fleet.poll_once())
+        assert (fleet.pick(now=clock.now, **PICK) is None) == bool(why)
+    said = [r.getMessage() for r in caplog.records if "session" in r.getMessage()]
+    assert said == [f"ALERT sandbox machine {MACHINE} takes no session: provider_no_credit",
+                    f"sandbox machine {MACHINE} takes sessions again"]
+
+
 def test_a_trailing_slash_on_the_report_address_is_the_same_address(tmp_path):
     fleet, machine, served, _ = make(tmp_path)
     served[ADDRESS] = capacity_report(machine, at=NOW, address=ADDRESS + "/")

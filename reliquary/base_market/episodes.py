@@ -6,7 +6,8 @@ job on the base's board (``turns.MarketGenerate``).
   have their own board and ledger ids.
 * **Starts:** each upkeep tops the running episodes up to ``min(max_live, per-order cap, our running + free
   sessions)``, and only while the base's pressed queue is under one batch (``START_BATCH_S``) of the fleet's
-  measured rate: episodes in progress are finished first.
+  measured rate: episodes in progress are finished first. After a gateway could not open an episode, one is started
+  at a time, the slot refused longest ago first, until one opens on any order of the base.
 * **Episode:** a session opened under the orchestrator's key (``open_session``), ``EpisodeRunner.run`` with the
   market-backed generate, then the session settled. A played episode is one trajectory submission record in the
   order's record store (the corpus path's v2 shape: tokens, ``turns[start, end]``, final diff, stop, transcript
@@ -15,7 +16,9 @@ job on the base's board (``turns.MarketGenerate``).
 * **Failures:** an episode that did not play (no session, a run error, an ungraded final) is not written; its slot
   is tried again. A refusal no retry changes counts (``PERMANENT_REFUSALS``, ``task_unavailable`` from its
   ``UNAVAILABLE_COUNTED``-th), another does not, but a slot refused ``MAX_REFUSALS`` times in a row (capacity
-  refusals aside, ``CAPACITY_REFUSALS``) or for ``REFUSED_SPEND_S`` is spent. Its delivered turns go to the audit (``on_unrecorded_turns``), judged and paid
+  refusals aside, ``CAPACITY_REFUSALS``) or for ``REFUSED_SPEND_S`` is spent. A gateway that cannot open the episode
+  is one of those times only if another episode opened since the slot's first refusal: when none opens, the machines
+  are down, not the task. Its delivered turns go to the audit (``on_unrecorded_turns``), judged and paid
   there per turn without a record; a turn job is paid only through a verdict, never twice.
 * **Unsettled episodes:** an unrecorded episode whose turn job a miner still holds (its wait cancelled: the wall
   budget, a stop) waits for it, and that delivery joins its turns; a queued one is withdrawn. Each running or
@@ -58,7 +61,9 @@ MAX_REFUSALS = 20            # uncounted refusals in a row that spend a slot (ca
 CAPACITY_REFUSALS = frozenset({"sandbox_capacity", "sandbox_saturated", "open_queue_full", "environment_unserved",
                                "live_cap", "job_live_cap", "prompt_live_cap", "aborted_cap", "open_rate_cap",
                                "open_refused_rate", "session_busy"})
+GATEWAY_UNAVAILABLE = "gateway_unavailable"   # a session granted, its machine could not open the episode
 GATEWAY_HOLD_S = 60.0        # no new episode for this long after a gateway could not open one
+PROBE_WAIT_S = 300.0         # while the gateways are down, an episode still opening holds the next start this long
 REFUSED_SPEND_S = 6 * 3600.0  # or refused this long since the first of them
 RESTORES_COUNTED = 2         # restores in a row of one slot from which the release counts
 START_BATCH_S = 10.0         # new episodes wait while the pressed queue holds more than this many seconds of work
@@ -198,7 +203,12 @@ class EpisodeSource(OrderSource):
         self._grading: asyncio.Task | None = None
         self._gens: dict[str, MarketGenerate] = {}              # running episode -> its generate, once it has one
         self._unsettled: dict[str, Unsettled] = {}              # ended, a turn job still out (or not handed yet)
-        self._refusals: dict[tuple[int, int], list] = {}        # slot -> [uncounted refusals, first at, unavailable]
+        # slot -> [uncounted refusals, since (its first refused attempt's start), unavailable, last at]
+        self._refusals: dict[tuple[int, int], list] = {}
+        self._opened_at = 0.0                                   # the last episode that opened
+        self._fault_at = 0.0                                    # the last one its gateway could not open
+        self._started_at = 0.0                                  # the last start
+        self._last_refusal: dict | None = None                  # the last episode that did not open: reason, at
         self._restores: dict[tuple[int, int], int] = {}         # slot -> restores in a row
         self._stale: set[str] = set()                           # episode files to remove after the next save
 
@@ -223,6 +233,28 @@ class EpisodeSource(OrderSource):
     def opening(self) -> int:
         return len(self._opening)
 
+    def unopened(self) -> int:
+        """The live episodes not open yet: waiting for their session or for their gateway."""
+        return sum(1 for e in self._running if e not in self._gens)
+
+    def opened_at(self) -> float:
+        """When an episode last opened in this process (0: none did)."""
+        return self._opened_at
+
+    def last_refusal(self) -> dict | None:
+        """The last episode that did not open: ``{"reason", "at"}``, the reason a code, never an error's text."""
+        return self._last_refusal
+
+    def _opened_anywhere(self) -> float:
+        """When an episode of any order of the market last opened."""
+        orders = getattr(self.market, "orders", None) or {}
+        return max([self._opened_at, *(o.source.opened_at() for o in orders.values()
+                                       if getattr(o.source, "episodic", False))])
+
+    def _gateways_down(self) -> bool:
+        """No episode of the market opened since a gateway could not open one of ours."""
+        return self._fault_at > self._opened_anywhere()
+
     def _opening_everywhere(self) -> int:
         """Episodes of every order of the market still waiting for their session (not in ``free()`` yet)."""
         orders = getattr(self.market, "orders", None)
@@ -242,6 +274,15 @@ class EpisodeSource(OrderSource):
                 if self._slot(p, s).status == TODO:
                     yield p, s
 
+    def _probe(self) -> list[tuple[int, int]]:
+        """The one slot to start while the gateways are down: never refused, else refused longest ago, so that a task
+        no gateway can open does not keep the others from being tried. None while an episode is still opening, for
+        ``PROBE_WAIT_S`` (an open that hangs is not waited for longer)."""
+        if self.unopened() and self.clock() - self._started_at < PROBE_WAIT_S:
+            return []
+        slot = min(self._todo(), key=lambda ps: self._refusals[ps][3] if ps in self._refusals else 0.0, default=None)
+        return [] if slot is None else [slot]
+
     async def upkeep(self) -> int:
         """Settle what it can of the unsettled episodes, then start episodes up to the caps (see the module doc);
         the episodes started."""
@@ -252,7 +293,7 @@ class EpisodeSource(OrderSource):
         target = min(self.max_live, int(sessions.per_order),
                      len(self._running) + int(sessions.free()) - self._opening_everywhere())
         started = 0
-        for p, s in self._todo():
+        for p, s in self._probe() if self._gateways_down() else self._todo():
             if len(self._running) >= target:
                 break
             self._start(p, s)
@@ -265,9 +306,11 @@ class EpisodeSource(OrderSource):
         slot = self._slot(p, s)
         slot.status, slot.attempts = ISSUED, slot.attempts + 1
         episode_id = uuid.uuid4().hex                     # fresh per attempt: its turn jobs are new ids
+        self._started_at = float(self.clock())
         self._running[episode_id] = (p, s)
         self._opening.add(episode_id)
-        self._tasks[episode_id] = asyncio.create_task(self._play(episode_id, p, s, frozenset(slot.refused)))
+        self._tasks[episode_id] = asyncio.create_task(
+            self._play(episode_id, p, s, frozenset(slot.refused), self._started_at))
         return episode_id
 
     def _release(self, episode_id: str, *, counted: bool, spend: bool = False) -> None:
@@ -350,10 +393,10 @@ class EpisodeSource(OrderSource):
         return handed
 
     # ---- one episode ---------------------------------------------------------------------------------------------
-    async def _play(self, episode_id: str, p: int, s: int, refused: frozenset[str]) -> None:
+    async def _play(self, episode_id: str, p: int, s: int, refused: frozenset[str], began: float) -> None:
         cancelled = False
         try:
-            await self._episode(episode_id, p, s, refused)
+            await self._episode(episode_id, p, s, refused, began)
         except asyncio.CancelledError:
             cancelled = True                     # shutdown: released by ``stop`` (or the restart)
             raise
@@ -369,7 +412,7 @@ class EpisodeSource(OrderSource):
             if not cancelled:
                 self._save()
 
-    async def _episode(self, episode_id: str, p: int, s: int, refused: frozenset[str]) -> None:
+    async def _episode(self, episode_id: str, p: int, s: int, refused: frozenset[str], began: float) -> None:
         try:
             grant = await self.open_session.open(self.job.job_id, p, episode_id)
         except Exception as exc:  # noqa: BLE001 - counted: a slot never retries forever
@@ -379,7 +422,7 @@ class EpisodeSource(OrderSource):
         why = _refusal(grant)
         if why is not None:
             reason = getattr(grant, "reason", None)
-            counted, spend = self._refused(p, s, reason)
+            counted, spend = self._refused(p, s, reason, began)
             logger.info("base market: order %s: no session for prompt %d (%s)%s", self.order_id, p, why,
                         "; its slot spent" if spend else "")
             self._hold_until = self.clock() + float(getattr(grant, "retry_after", None) or 10)
@@ -391,6 +434,7 @@ class EpisodeSource(OrderSource):
 
         def keep_renderer(renderer) -> None:
             self._refusals.pop((p, s), None)             # it opened: the slot's refusals in a row end
+            self._opened_at = float(self.clock())
             gen = holder["gen"] = self._gens[episode_id] = MarketGenerate(
                 self.market, order_id=self.order_id, renderer=renderer, episode_id=episode_id, prompt_index=p,
                 slot=s, nonce=nonce, draw=self.job.draw, max_tokens_per_turn=self.config.max_tokens_per_turn,
@@ -421,9 +465,13 @@ class EpisodeSource(OrderSource):
                 logger.warning("base market: order %s episode %s: its session ended %s, not submitted",
                                self.order_id, episode_id, state)
             gen = holder.get("gen")
-            counted, spend = self._refused(p, s, "gateway_unavailable") if unopened else (True, False)
+            counted, spend = self._refused(p, s, GATEWAY_UNAVAILABLE, began) if unopened else (True, False)
             if unopened:
-                self._hold_until = self.clock() + GATEWAY_HOLD_S
+                if not self._gateways_down():
+                    logger.warning("base market: order %s: a gateway could not open an episode; one is started at a "
+                                   "time until one opens", self.order_id)
+                self._fault_at = float(self.clock())
+                self._hold_until = self._fault_at + GATEWAY_HOLD_S
             self._release(episode_id, counted=counted, spend=spend)
             if gen is not None:
                 self._keep_unsettled(episode_id, Unsettled.of(gen, p))
@@ -431,13 +479,18 @@ class EpisodeSource(OrderSource):
             return
         self._deliver(episode_id, p, s, record)
 
-    def _refused(self, p: int, s: int, reason) -> tuple[bool, bool]:
-        """A refused session for slot (p, s): whether the attempt counts, and whether the slot is spent."""
+    def _refused(self, p: int, s: int, reason, began: float) -> tuple[bool, bool]:
+        """An attempt of slot (p, s), started at ``began``, whose episode did not open: whether the attempt counts,
+        and whether the slot is spent."""
+        now = float(self.clock())
+        self._last_refusal = {"reason": str(reason or "session_error"), "at": now}
         if reason is None or reason in PERMANENT_REFUSALS:
             return True, False
-        now = float(self.clock())
-        seen = self._refusals.setdefault((p, s), [0, now, 0])
-        if reason not in CAPACITY_REFUSALS:
+        seen = self._refusals.setdefault((p, s), [0, began, 0, now])
+        seen[3] = now
+        if reason == GATEWAY_UNAVAILABLE:
+            seen[0] += self._opened_anywhere() > seen[1]     # none opened: the machines are down, not this task
+        elif reason not in CAPACITY_REFUSALS:
             seen[0] += 1
         if reason == "task_unavailable":
             seen[2] += 1
@@ -622,7 +675,9 @@ class EpisodeSource(OrderSource):
         restored ``RESTORES_COUNTED`` times in a row) and its turns kept unsettled (``settle``)."""
         super().restore(doc)
         self._running, self._gens, self._unsettled = {}, {}, {}
-        self._refusals = {tuple(int(x) for x in k.split(":")): [int(v[0]), float(v[1]), int(v[2])]
+        # ``v[3]`` is absent from a state saved before it was kept: its first refusal stands for its last.
+        self._refusals = {tuple(int(x) for x in k.split(":")): [int(v[0]), float(v[1]), int(v[2]),
+                                                                float(v[3] if len(v) > 3 else v[1])]
                           for k, v in (doc.get("refusals") or {}).items()}
         self._restores = {tuple(int(x) for x in k.split(":")): int(n) for k, n in (doc.get("restores") or {}).items()}
         for episode_id in doc.get("unsettled") or ():

@@ -1139,13 +1139,19 @@ class BaseMarket:
             return cached[1]
         view = self.admission.view()
         audit = self._audit_demand()
+        episodic = [o.source for o in self.orders.values() if getattr(o.source, "episodic", False)]
         out = {"base": f"{self.model_id}@{self.revision}", "queued_units": self._queued_by_class(),
                "committed": {t: {"remaining_units": p.remaining_units, "deadline_at": p.deadline_at}
                              for t, p in self.paces().items()},
                "fleet_units_s": self._fleet(), "cutoff_usd_per_munits": view["cutoff_usd_per_munits"],
                "ceiling_usd_per_munits": view["ceiling_usd_per_munits"], **audit,
-               "episodes_live": sum(o.source.live() for o in self.orders.values()
-                                    if getattr(o.source, "episodic", False)),
+               # Of the live ones, those not open yet (no turn to mine); when one last opened (None: none since
+               # this process started), and the last that did not: its reason and when.
+               "episodes_live": sum(s.live() for s in episodic),
+               "episodes_opening": sum(s.unopened() for s in episodic),
+               "episodes_opened_at": max((s.opened_at() for s in episodic), default=0.0) or None,
+               "episodes_refused": max((r for s in episodic if (r := s.last_refusal())), key=lambda r: r["at"],
+                                       default=None),
                "episodes_cap": int(self.sessions.max_live) if self.sessions is not None else 0,
                "orchestrator": dict(self.orchestrator), "targets": self.targets.view(),
                "routing_strikes_observed": sum(b.observed() for b in (self.groups, self.misses) if b is not None),

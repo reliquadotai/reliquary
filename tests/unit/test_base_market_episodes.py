@@ -959,6 +959,9 @@ class _GatewayError(Exception):
         self.status = status
 
 
+_BOX_FAILED = _GatewayError(503, "the task box could not be prepared")
+
+
 def _outage(tmp_path, exc, down):
     runner = _DownRunner(exc, down)
     m = _market(tmp_path, sessions=Sessions(), runner=runner, records=Records())
@@ -980,12 +983,174 @@ def test_a_gateway_that_cannot_open_costs_the_slot_no_attempt(tmp_path, exc):
     assert src._hold_until >= before + GATEWAY_HOLD_S - 1, "no new episode right away"
 
 
-def test_a_gateway_that_never_opens_spends_the_slot_in_the_end(tmp_path):
-    from reliquary.base_market.episodes import MAX_REFUSALS
-    from reliquary.base_market.orders import SPENT
+def test_gateways_that_open_nothing_spend_a_slot_only_after_the_time_bound(tmp_path):
+    """When no episode of the base opens, the machines are down: the order is not closed with nothing played."""
+    from reliquary.base_market.episodes import MAX_REFUSALS, REFUSED_SPEND_S
+    from reliquary.base_market.orders import SPENT, TODO
 
-    _, slot, _ = _outage(tmp_path, _GatewayError(503, "the task box could not be prepared"), MAX_REFUSALS)
-    assert slot.status == SPENT
+    src, slot, _ = _outage(tmp_path, _BOX_FAILED, MAX_REFUSALS + 5)
+    assert (slot.status, slot.attempts) == (TODO, 0) and not src.complete
+    src.clock = lambda: time.time() + REFUSED_SPEND_S + 1
+
+    async def again():
+        src.runner_factory = _DownRunner(_BOX_FAILED, 1).factory
+        src._hold_until = 0.0
+        await src.market._source_upkeep()
+        await _until(lambda: src.live() == 0)
+
+    asyncio.run(again())
+    assert slot.status == SPENT and src.complete
+
+
+class _BrokenTask:
+    """Its gateway opens every prompt but ``broken``."""
+
+    def __init__(self, sessions, broken):
+        self.sessions, self.broken, self.inner, self.tried = sessions, broken, Runner(turns=1), []
+
+    def factory(self, grant, keep_renderer):
+        prompt = self.sessions.opened[int(grant.session_id[1:])][1]
+        self.tried.append(prompt)
+        if prompt != self.broken:
+            return self.inner.factory(grant, keep_renderer)
+        return _DownRunner(_BOX_FAILED, 1).factory(grant, keep_renderer)
+
+
+def test_a_task_no_gateway_can_open_is_spent_while_the_others_play(tmp_path):
+    from reliquary.base_market.episodes import MAX_REFUSALS
+    from reliquary.base_market.orders import DELIVERED, SPENT, TODO
+
+    sessions = Sessions()
+    runner = _BrokenTask(sessions, broken=2)               # the others open before it fails
+    m = _market(tmp_path, sessions=sessions, runner=runner, records=Records(), view=_view(prompts=3), audit=Audit())
+
+    async def go(rounds):
+        await m.refresh()
+        src, done = _source(m), asyncio.Event()
+        miner = asyncio.create_task(_miner(m, "5A", done))
+        for _ in range(rounds):
+            src._hold_until = 0.0
+            await m._source_upkeep()
+            await _until(lambda: src.live() == 0)
+        done.set()
+        await miner
+        return src
+
+    src = asyncio.run(go(MAX_REFUSALS - 1))
+    assert [src._slot(p, 0).status for p in range(3)] == [DELIVERED, DELIVERED, TODO]
+    src = asyncio.run(go(1))
+    assert src._slot(2, 0).status == SPENT, "spent after the others, though nothing else is left to open"
+    assert runner.tried.count(2) == MAX_REFUSALS
+
+
+def test_gateways_that_open_nothing_get_one_episode_at_a_time(tmp_path):
+    """A whole wave at each try only asks a provider that is down for as many boxes at once."""
+    sessions = Sessions(max_live=3)
+    tried, down = [], True
+
+    class Gateway:
+        def factory(self, grant, keep_renderer):
+            tried.append(sessions.opened[int(grant.session_id[1:])][1])
+            if down:
+                return _DownRunner(_BOX_FAILED, 1).factory(grant, keep_renderer)
+            return Runner(turns=2, gate=asyncio.Event()).factory(grant, keep_renderer)
+
+    m = _market(tmp_path, sessions=sessions, runner=Gateway(), records=Records(), view=_view(prompts=5))
+
+    async def go():
+        nonlocal down
+        await m.refresh()
+        src, done = _source(m), asyncio.Event()
+
+        async def upkeep():
+            src._hold_until = 0.0
+            before = len(tried)
+            await m._source_upkeep()
+            await asyncio.sleep(0.02)
+            return tried[before:]
+
+        assert await upkeep() == [0, 1, 2], "the first wave finds the gateways down"
+        assert [await upkeep() for _ in range(6)] == [[3], [4], [0], [1], [2], [3]], "refused longest ago first"
+        down = False
+        miner = asyncio.create_task(_miner(m, "5A", done))
+        assert await upkeep() == [4]
+        await _until(lambda: src.unopened() == 0 and src.live() == 1)
+        assert await upkeep() == [0, 1], "one opened: up to the caps again"
+        done.set()
+        await miner
+        await src.stop()
+
+    asyncio.run(go())
+
+
+def test_an_open_that_hangs_holds_the_next_try_for_a_while_only(tmp_path):
+    from reliquary.base_market.episodes import PROBE_WAIT_S
+
+    sessions = Sessions()
+    m = _market(tmp_path, sessions=sessions, runner=_DownRunner(_BOX_FAILED, 1), records=Records(),
+                view=_view(prompts=3))
+
+    async def go():
+        await m.refresh()
+        src = _source(m)
+        src.max_live = 1
+        await m._source_upkeep()
+        await _until(lambda: src.live() == 0)
+        src.max_live, sessions.gate = 8, asyncio.Event()       # the next opens hang
+        lives = []
+        for late in (0, 0, PROBE_WAIT_S + 1, PROBE_WAIT_S + 1):
+            src._hold_until, src.clock = 0.0, lambda late=late: time.time() + late
+            await m._source_upkeep()
+            lives.append(src.live())
+        await src.stop()
+        return lives
+
+    assert asyncio.run(go()) == [1, 1, 2, 2]
+
+
+def test_the_signals_say_that_no_episode_opens_and_why(tmp_path):
+    sessions = Sessions()
+    m = _market(tmp_path, sessions=sessions, runner=_DownRunner(_BOX_FAILED, 1), records=Records())
+    seen = ("episodes_live", "episodes_opening", "episodes_opened_at", "episodes_refused")
+
+    async def go():
+        def signals():
+            m._signals = None
+            out = m.signals()
+            return [out[k] for k in seen]
+
+        await m.refresh()
+        src, done = _source(m), asyncio.Event()
+        assert signals() == [0, 0, None, None]
+        sessions.gate = asyncio.Event()
+        await m._source_upkeep()
+        assert signals() == [1, 1, None, None], "live, and nothing to mine yet"
+        sessions.gate.set()
+        await _until(lambda: src.live() == 0)
+        live, opening, opened_at, refused = signals()
+        assert (live, opening, opened_at, refused["reason"]) == (0, 0, None, "gateway_unavailable")
+        sessions.refuse, src._hold_until = RuntimeError("https://host/with?a=secret"), 0.0
+        await m._source_upkeep()
+        await _until(lambda: src.live() == 0)
+        assert signals()[3]["reason"] == "session_error", "never an error's text"
+        sessions.refuse, src._hold_until = None, 0.0
+        await m._source_upkeep()
+        await _until(lambda: src.unopened() == 0)
+        live, opening, opened_at, _ = signals()
+        assert (live, opening) == (1, 0) and opened_at > refused["at"]
+        done.set()
+        await src.stop()
+
+    asyncio.run(go())
+
+
+def test_a_slots_refusals_survive_a_restart_and_an_older_state(tmp_path):
+    src, _, _ = _outage(tmp_path, _BOX_FAILED, 2)
+    saved = src.snapshot()
+    src.restore(saved)
+    assert src.snapshot()["refusals"] == saved["refusals"] and len(saved["refusals"]["0:0"]) == 4
+    src.restore({**saved, "refusals": {"0:0": [3, 50.0, 1]}})
+    assert src._refusals[(0, 0)] == [3, 50.0, 1, 50.0]
 
 
 def test_a_task_its_gateway_refuses_still_costs_an_attempt(tmp_path):

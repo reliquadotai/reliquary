@@ -41,7 +41,14 @@ once, every turn judged on its own draw and its own miner. The base market is se
     for a customer version. The orchestrator renders each task's prompt and resolves its image itself.
 - New episodes start only while the base's pressed queue is under about 10 s of the fleet's rate: episodes in
   progress finish first.
-- `GET /rl/<task>/market` shows `episodes_live` and `episodes_cap`.
+- `GET /rl/<task>/market` shows `episodes_live` and `episodes_cap`. An episode is live from its start, before its box
+  exists: `episodes_opening` counts the live ones not open yet, which have no turn to mine. `episodes_opened_at` is when
+  one last opened (`null`: none since the process started) and `episodes_refused` the last that did not, its `reason` and
+  `at`. `episodes_live` rising and falling back to 0 with an old `episodes_opened_at` means no episode opens:
+  - `gateway_unavailable`: the session was granted and the gateway could not prepare the box. The market's log has the
+    gateway's answer, the gateway's log its cause.
+  - `sandbox_capacity`: no machine takes a session. The market logs `ALERT sandbox machine <id> takes no session: <why>`
+    when a machine states a reason (e.g. its provider refuses for credit).
 - **Grading:** the same process grades each episode it writes (`SignedEpisodeGrader`, from the signed final). It
   runs with the order's source and needs no setting. The order control does not grade a market order. The admin's
   grading and the export read these grade documents.
@@ -54,6 +61,10 @@ once, every turn judged on its own draw and its own miner. The base market is se
   Capacity and rate refusals (`live_cap`, `sandbox_capacity` and the like) do not count toward the 20; only the
   6 h limit applies to them.
   `task_unplaceable` counts as an attempt at once, and `task_unavailable` from its third refusal.
+- A gateway that cannot open a granted episode costs the slot no attempt. It counts toward the 20 only if another
+  episode of the base opened since the slot's first refusal in a row: the task is at fault, not the machines. While none
+  opens, only the 6 h limit spends a slot, and each order starts one episode at a time, the slot refused longest ago
+  first, until one opens on any order of the base.
 
 ## 3. Audit executors
 
