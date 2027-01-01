@@ -479,6 +479,64 @@ def test_claim_groups_one_adapter(tmp_path):
                                      protocols=[AUDIT_PROTOCOL_V3]))
 
 
+def test_a_card_that_heartbeats_does_not_keep_a_lease_whose_result_was_lost(tmp_path):
+    """2027-01-01: the backlog stood still for hours with its one card up, holding a lease and giving no result."""
+    from reliquary.base_market.audit import AUDIT_LEASE_S
+
+    env = Env(tmp_path, kind="eval", samples=3)
+    env.deliver()
+    env.sweep()
+    lost = env.claim()
+    assert len(lost.items) == 3
+    for _ in range(int(AUDIT_LEASE_S / 20) + 1):
+        env.clock.t += 20
+        env.coord.heartbeat("ex1")
+        env.sweep()
+    assert env.coord.leased_by() == set()
+    for _ in range(3):                                 # each alone: the one that killed its card would be known
+        lease = env.claim()
+        assert len(lease.items) == 1
+        env.score(lease, GOOD)
+    assert [ok for _, ok in env.verdicts] == [True] * 3 and env.coord.backlog()["items"] == 0
+    with pytest.raises(LeaseRefused, match="unknown_lease"):
+        env.score(lost, GOOD)
+
+
+def test_a_heartbeat_keeps_the_leases_it_names(tmp_path):
+    env = Env(tmp_path, kind="eval", samples=1)
+    env.deliver()
+    env.sweep()
+    lease = env.claim()
+    for _ in range(40):
+        env.clock.t += 20
+        env.coord.heartbeat("ex1", [lease.lease_id, "0" * 32])
+        env.coord.heartbeat("ex2", [lease.lease_id])
+        env.sweep()
+    assert env.score(lease, GOOD)["passed"] == 1
+
+
+def test_an_item_that_kills_its_card_is_refused_uncharged_and_holds_no_other(tmp_path):
+    from reliquary.base_market.audit import AUDIT_LEASE_S, MAX_ITEM_ERRORS
+
+    env = Env(tmp_path, kind="eval", prompts=1, samples=3)
+    [(_, sids)] = env.deliver()
+    env.sweep()
+    killer, leases = [10, 11, 2], []                   # the first sequence's answer
+    while (lease := env.claim()) is not None:
+        leases.append([i.tokens[3:] for i in lease.items])
+        if killer in leases[-1]:
+            env.clock.t += AUDIT_LEASE_S + 1           # the card dies: no result
+            env.sweep()
+        else:
+            env.score(lease, GOOD)
+    assert [len(x) for x in leases] == [3] + [1] * (2 + MAX_ITEM_ERRORS)
+    assert leases[1] == [killer] and {tuple(x[0]) for x in leases[2:4]} == {(11, 12, 2), (12, 13, 2)}, \
+        "the others go on between its tries"
+    assert dict(env.verdicts) == {sids[0]: False, sids[1]: True, sids[2]: True}
+    verdict = env.records.verdicts[sids[0]]
+    assert verdict["reason"] == "audit_error" and env.records.miner("5Miner").get("failure_ids", []) == []
+
+
 def test_load_test_goes_first_and_alone(tmp_path):
     env = Env(tmp_path, kind="eval", samples=1)
     env.coord.load_tests = lambda: ["ef" * 32]
@@ -907,6 +965,22 @@ def test_episode_spans_judged_each_with_its_draw(tmp_path):
     assert all(env.ledger.verdict_of(s["board_job"], 0) is True for s in item["spans"])
     assert ep.calls == [(sid, True, False, ())]
     assert env.records.miner("5A")["audited_passed"] == 1 and env.records.miner("5B")["audited_passed"] == 1
+
+
+def test_an_episode_part_lost_with_its_card_every_time_ends_as_an_audit_error(tmp_path):
+    from reliquary.base_market.audit import AUDIT_LEASE_S, MAX_ITEM_ERRORS
+
+    env = Env(tmp_path, kind="eval")
+    ep = Episodes(env)
+    sid, _ = ep.deliver([("5A", 4), ("5B", 3)])
+    env.sweep()
+    for _ in range(MAX_ITEM_ERRORS):
+        assert len(ep.claim().items) == 1
+        env.clock.t += AUDIT_LEASE_S + 1
+        env.sweep()
+    assert ep.claim() is None
+    assert [t["reason"] for t in env.records.verdicts[sid]["turns"]] == ["audit_error"] * 2
+    assert ep.calls == [(sid, False, False, ())], "nobody is charged, the slot runs again"
 
 
 def test_failed_span_strikes_its_miner_pays_the_others_and_reruns(tmp_path):

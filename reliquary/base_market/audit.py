@@ -392,6 +392,9 @@ class AuditCoordinator:
                 break
             if (item["adapter"], draw_protocol(item["draw"])) != (adapter, protocol):
                 continue
+            alone = "lost" in item                   # its last lease was lost: leased by itself (``_lost``)
+            if alone and picked:
+                continue
             for part in self._open_parts(item):
                 size = len(item["tokens"]) if part is None else item["parts"][part]["end"]
                 if picked and (len(picked) >= MAX_LEASE_ITEMS or tokens + size > self.token_budget):
@@ -399,6 +402,9 @@ class AuditCoordinator:
                     break
                 picked.append((item, part))
                 tokens += size
+                if alone:
+                    full = True
+                    break
         lease_id = secrets.token_hex(16)
         expires = now + self.lease_s
         for item, part in picked:
@@ -424,9 +430,9 @@ class AuditCoordinator:
         return build
 
     def _turn(self, item: dict, now: float) -> tuple:
-        """A queued item's place in line."""
+        """A queued item's place in line: by its receipt, or by when its lease was last lost (``_lost``)."""
         base = not self.customers(item["order"]) and now - item["received_at"] < HOLD_S
-        return bool(item.get("spare")), base, item["received_at"]
+        return bool(item.get("spare")), base, item.get("lost", item["received_at"])
 
     @staticmethod
     def _open_parts(item: dict) -> list:
@@ -490,13 +496,15 @@ class AuditCoordinator:
         return None
 
     def heartbeat(self, executor_id: str, held: Iterable[str] | None = None) -> None:
-        """The executor is alive: the leases it names (all of its own when it names none) run on."""
+        """The executor is alive: the leases it names run on. One that names none holds none now: it scores a lease
+        before its next heartbeat. Were they all kept, one whose claim answer or result was lost would never run out
+        while its card is up, and its items would never be audited."""
         now = self.clock()
         if self.pool is not None:
             self.pool.seen(executor_id)
-        names = None if held is None else set(held)
-        for lease_id, lease in self._leases.items():
-            if lease["executor"] == executor_id and (names is None or lease_id in names):
+        for lease_id in set(held or ()):
+            lease = self._leases.get(lease_id)
+            if lease is not None and lease["executor"] == executor_id:
                 lease["expires"] = max(lease["expires"], now + self.lease_s)
 
     async def result(self, lease_id: str, result: AuditResult) -> dict:
@@ -663,10 +671,7 @@ class AuditCoordinator:
         ``finish`` False leaves the decided verdicts to ``finish_pending`` (the market runs it on its own task)."""
         now = self.clock()
         for lease_id in [k for k, v in self._leases.items() if v["expires"] <= now]:
-            for sid, part in self._leases.pop(lease_id).get("refs", ()):
-                item = self._items.get(sid)
-                if self._leased_by(item, part, lease_id):
-                    self._requeue(item, part)
+            self._lost(lease_id, self._leases.pop(lease_id), now)
             self._dirty = True
         for key in list(self._seen):
             kept = [t for t in self._seen[key] if now - t <= HOLD_S]
@@ -680,6 +685,30 @@ class AuditCoordinator:
         if finish:
             await self.finish_pending()
         await self.save_beside()
+
+    def _lost(self, lease_id: str, lease: dict, now: float) -> None:
+        """A lease that ran out without a result: its card died on it, or its answer was lost. Its items go back in
+        line from now, each to be leased alone: the one that kills its card is then known, and no longer holds the
+        others. Lost alone counts as an executor error (``MAX_ITEM_ERRORS``: refused, uncharged)."""
+        refs = lease.get("refs", ())
+        if refs:
+            logger.warning("base market audit: no result from card %s for its lease of %d items; back in the queue",
+                           lease["executor"], len(refs))
+        for sid, part in refs:
+            item = self._items.get(sid)
+            if not self._leased_by(item, part, lease_id):
+                continue
+            self._requeue(item, part)
+            item["lost"] = now
+            if len(refs) > 1:
+                continue
+            item["errors"] += 1
+            if item["errors"] >= MAX_ITEM_ERRORS:
+                logger.error("base market audit: item %s lost its card %d times; refused, uncharged", sid[:12],
+                             item["errors"])
+                item["state"], item["outcome"] = "verdict", (
+                    self._judge_episode(item, self.reveals is not None) if part is not None
+                    else {"passed": False, "audited": False, "reason": "audit_error", "charge": False})
 
     def _spare(self, now: float) -> None:
         """Customers' held sequences to the audit, the oldest first, up to ``SPARE_S`` of the live cards' time with what
