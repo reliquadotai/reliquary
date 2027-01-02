@@ -397,6 +397,7 @@ class Fleet:
             logger.warning("heartbeat of machine %s names another machine or address; refused",
                            machine_id)
             return False
+        self._note_unavailable(machine_id, document)
         self._reports[machine_id] = dict(document)
         self._images_of(machine_id, self._reports[machine_id])      # once per accepted report, never per request
         self._last_ok[machine_id] = now
@@ -410,6 +411,16 @@ class Fleet:
             self.drained.discard(machine_id)
             logger.info("machine %s heartbeats again; it gets sessions again", machine_id)
         return True
+
+    def _note_unavailable(self, machine_id: str, document: Mapping[str, Any]) -> None:
+        """Says once why a machine that answers takes no session (the report's ``unavailable``, with a capacity of 0:
+        e.g. its provider refuses for credit), and when it takes some again."""
+        why = document.get("unavailable")
+        before = (self._reports.get(machine_id) or {}).get("unavailable")
+        if why and why != before:
+            logger.error("ALERT sandbox machine %s takes no session: %s", machine_id, str(why)[:200])
+        elif before and not why:
+            logger.warning("sandbox machine %s takes sessions again", machine_id)
 
     async def poll_once(self) -> None:
         try:
